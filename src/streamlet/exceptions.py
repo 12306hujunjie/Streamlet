@@ -126,21 +126,3 @@ class MaxStepsExceededException(StreamletException):
         self.steps = steps
         self.max_steps = max_steps
         super().__init__(message, node_name, **kwargs)
-
-
-class NodeExecutionException(StreamletException):
-    """Temporary v1 compatibility shim dropped in v2 DSL switch."""
-
-    def __init__(
-        self,
-        message: str,
-        node_name: str | None = None,
-        original_exception: Exception | None = None,
-        **kwargs: Any,
-    ) -> None:
-        self.original_exception = original_exception
-        super().__init__(message, node_name, **kwargs)
-
-
-class LoopControlException(StreamletException):
-    """Temporary v1 compatibility shim dropped in v2 DSL switch."""

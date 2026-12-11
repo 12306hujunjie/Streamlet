@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -80,16 +79,3 @@ def get_func_name(func: Any, fallback_name: str | None = None) -> str:
     if fallback_name:
         return fallback_name
     return "unknown_function"
-
-
-def retry_decorator(
-    config: RetryConfig,
-    node_name: str | None = None,
-) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    """Temporary v1 compatibility shim dropped in v2 DSL switch."""
-    del config, node_name
-
-    def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
-        return func
-
-    return decorator

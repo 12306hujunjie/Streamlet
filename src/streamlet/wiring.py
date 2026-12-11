@@ -20,6 +20,7 @@ from .ir import (
     RouteTransition,
     SubflowVertex,
     TaskVertex,
+    Vertex,
     build_port_spec,
     extract_sequence_element_type,
     is_domain_type,
@@ -41,8 +42,10 @@ __all__ = [
     "WiringPlan",
     "canonical_domain_key",
     "compile_wiring",
+    "find_vertex_carry_port",
     "is_domain_type",
     "is_type_compatible",
+    "resolve_vertex_output_type",
 ]
 
 
@@ -274,7 +277,12 @@ def is_type_compatible(source_type: Any, target_type: Any) -> bool:
             return True
         return False
 
-    if isinstance(src, type) and isinstance(tgt, type):
+    if (
+        src_origin is None
+        and tgt_origin is None
+        and isinstance(src, type)
+        and isinstance(tgt, type)
+    ):
         if src is bool and tgt is int:
             return False
         return issubclass(src, tgt)
@@ -539,8 +547,17 @@ def _resolve_node_params(
         else:
             preliminary[p.name] = hoist.add(p)
 
+    regular_names = {p.name for p in regular_params}
     ordered_bindings = tuple(
-        ParamBinding(param=p, source=preliminary[p.name]) for p in regular_params
+        [ParamBinding(param=p, source=preliminary[p.name]) for p in regular_params]
+        + [
+            ParamBinding(
+                param=build_port_spec(extra_k, Any),
+                source=BoundValueSource(extra_v),
+            )
+            for extra_k, extra_v in spec.bound_kwargs.items()
+            if extra_k not in regular_names
+        ]
     )
     return VertexWiring(bindings=ordered_bindings), consumed_domains
 
@@ -552,6 +569,7 @@ def _resolve_map_vertex(
     *,
     allow_pipe: bool,
     loop_initial_names: frozenset[str] = frozenset(),
+    is_loop_entry: bool = False,
 ) -> tuple[VertexWiring, _ProducerSlot]:
     spec = vertex.spec
     regular_params = [
@@ -578,6 +596,7 @@ def _resolve_map_vertex(
         elem_type = Any
 
     bound_or_scoped: dict[str, BindingSource] = {}
+    loop_initial_candidates: list[PortSpec] = []
     remaining: list[PortSpec] = []
 
     for p in regular_params:
@@ -587,8 +606,9 @@ def _resolve_map_vertex(
         if p.name == vertex.over:
             remaining.append(p)
             continue
-        if p.name in loop_initial_names:
+        if is_loop_entry and p.name in loop_initial_names:
             bound_or_scoped[p.name] = HoistedInputSource(p.name)
+            loop_initial_candidates.append(p)
             continue
         if p.name in scope.named_producers:
             slot = scope.named_producers[p.name]
@@ -609,7 +629,22 @@ def _resolve_map_vertex(
                     domain_type=slots[0].output_type,
                 )
                 continue
+        if p.name in loop_initial_names:
+            bound_or_scoped[p.name] = HoistedInputSource(p.name)
+            loop_initial_candidates.append(p)
+            continue
         remaining.append(p)
+
+    if loop_initial_candidates and (
+        not remaining
+        or (
+            not has_upstream
+            and not vertex.has_bound_sequence
+            and all(p.has_default for p in remaining)
+            and any(not p.has_default for p in loop_initial_candidates)
+        )
+    ):
+        remaining = loop_initial_candidates
 
     mapped_param: PortSpec | None = None
     deferred_error: WiringError | None = None
@@ -688,19 +723,30 @@ def _resolve_map_vertex(
             elif has_upstream:
                 bindings.append(ParamBinding(param=p, source=PipeSource()))
             else:
-                seq_ann: Any = (
-                    cast("Any", Sequence)[p.annotation]
-                    if p.annotation not in (inspect.Parameter.empty, Any)
-                    else Sequence[Any]
-                )
-                seq_port = build_port_spec(p.name, seq_ann)
-                hoist.add(seq_port)
+                if p.name not in loop_initial_names:
+                    seq_ann: Any = (
+                        cast("Any", Sequence)[p.annotation]
+                        if p.annotation not in (inspect.Parameter.empty, Any)
+                        else Sequence[Any]
+                    )
+                    seq_port = build_port_spec(p.name, seq_ann)
+                    hoist.add(seq_port)
                 mapped_from_hoisted = p.name
                 bindings.append(ParamBinding(param=p, source=PipeSource()))
         elif p.name in bound_or_scoped:
             bindings.append(ParamBinding(param=p, source=bound_or_scoped[p.name]))
         else:
             bindings.append(ParamBinding(param=p, source=hoist.add(p)))
+
+    regular_names = {p.name for p in regular_params}
+    for extra_k, extra_v in spec.bound_kwargs.items():
+        if extra_k not in regular_names:
+            bindings.append(
+                ParamBinding(
+                    param=build_port_spec(extra_k, Any),
+                    source=BoundValueSource(extra_v),
+                )
+            )
 
     item_out, _ = _effective_node_output(spec, try_mode=False)
     list_ann: Any = (
@@ -847,7 +893,7 @@ def _join_branch_scopes(
             joined.last_output = _ProducerSlot(
                 producer_name=first.producer_name,
                 output_type=joined_type,
-                is_domain=False,
+                is_domain=is_domain_type(joined_type),
                 try_mode=any(o.try_mode for o in concrete),
             )
     else:
@@ -863,41 +909,44 @@ def _merge_parallel_scopes(
 ) -> tuple[_ScopeState, Literal["homogeneous", "heterogeneous"], Any]:
     """Merge parallel branch outputs into scope and detect homogeneous list[T]."""
     merged = pre_scope.clone()
-    pre_domain_names = {
-        k: {s.producer_name for s in slots}
-        for k, slots in pre_scope.domain_producers.items()
-    }
-    pre_named_keys = set(pre_scope.named_producers.keys())
+    if not vertex.try_mode:
+        pre_domain_names = {
+            k: {s.producer_name for s in slots}
+            for k, slots in pre_scope.domain_producers.items()
+        }
+        pre_named_keys = set(pre_scope.named_producers.keys())
 
-    for sc in branch_scopes:
-        for key, slots in sc.domain_producers.items():
-            pre_names = pre_domain_names.get(key, set())
-            new_slots = [s for s in slots if s.producer_name not in pre_names]
-            if not new_slots:
-                continue
-            target = merged.domain_producers.setdefault(key, [])
-            for ns in new_slots:
-                if not any(t.producer_name == ns.producer_name for t in target):
-                    target.append(ns)
-            if len(new_slots) == 1 and len(target) > 1:
-                touched_branches = sum(
-                    1
-                    for bsc in branch_scopes
-                    if any(
-                        s.producer_name not in pre_names
-                        for s in bsc.domain_producers.get(key, ())
+        for sc in branch_scopes:
+            for key, slots in sc.domain_producers.items():
+                pre_names = pre_domain_names.get(key, set())
+                new_slots = [s for s in slots if s.producer_name not in pre_names]
+                if not new_slots:
+                    continue
+                target = merged.domain_producers.setdefault(key, [])
+                for ns in new_slots:
+                    if not any(t.producer_name == ns.producer_name for t in target):
+                        target.append(ns)
+                if len(new_slots) == 1 and len(target) > 1:
+                    touched_branches = sum(
+                        1
+                        for bsc in branch_scopes
+                        if any(
+                            s.producer_name not in pre_names
+                            for s in bsc.domain_producers.get(key, ())
+                        )
                     )
-                )
-                if touched_branches == 1:
-                    merged.domain_producers[key] = list(new_slots)
+                    if touched_branches == 1:
+                        merged.domain_producers[key] = list(new_slots)
 
-        for name, slot in sc.named_producers.items():
-            if name in pre_named_keys and slot == pre_scope.named_producers.get(name):
-                continue
-            if name in merged.named_producers and name not in pre_named_keys:
-                merged.named_producers[name] = None
-            else:
-                merged.named_producers[name] = slot
+            for name, slot in sc.named_producers.items():
+                if name in pre_named_keys and slot == pre_scope.named_producers.get(
+                    name
+                ):
+                    continue
+                if name in merged.named_producers and name not in pre_named_keys:
+                    merged.named_producers[name] = None
+                else:
+                    merged.named_producers[name] = slot
 
     branch_outs = [sc.last_output for sc in branch_scopes]
     non_none = [o for o in branch_outs if o is not None]
@@ -907,7 +956,8 @@ def _merge_parallel_scopes(
             not _is_void_type(first_tp)
             and first_tp is not inspect.Parameter.empty
             and all(
-                is_type_compatible(o.output_type, first_tp)
+                o.output_type is not inspect.Parameter.empty
+                and is_type_compatible(o.output_type, first_tp)
                 and is_type_compatible(first_tp, o.output_type)
                 for o in non_none[1:]
             )
@@ -918,16 +968,313 @@ def _merge_parallel_scopes(
             )
             if vertex.try_mode:
                 agg_type = wrap_result_annotation(agg_type)
-            merged.last_output = _ProducerSlot(
+            slot = _ProducerSlot(
                 producer_name=f"parallel_{vertex.id}",
                 output_type=agg_type,
                 is_domain=is_domain_type(agg_type),
                 try_mode=vertex.try_mode,
             )
+            if vertex.try_mode:
+                merged.register_output(slot)
+            else:
+                merged.last_output = slot
             return merged, "homogeneous", agg_type
+
+    if vertex.try_mode:
+        last_tp = (
+            branch_scopes[-1].last_output.output_type
+            if (branch_scopes and branch_scopes[-1].last_output is not None)
+            else Any
+        )
+        if last_tp is inspect.Parameter.empty:
+            last_tp = Any
+        try_type: Any = wrap_result_annotation(last_tp)
+        merged.register_output(
+            _ProducerSlot(
+                producer_name=f"parallel_{vertex.id}",
+                output_type=try_type,
+                is_domain=is_domain_type(try_type),
+                try_mode=True,
+            )
+        )
+        return merged, "heterogeneous", try_type
 
     merged.last_output = None
     return merged, "heterogeneous", inspect.Parameter.empty
+
+
+def _eff_binding_port(v: Vertex, vw: VertexWiring, b: ParamBinding) -> PortSpec:
+    if (
+        isinstance(v, MapVertex)
+        and not v.has_bound_sequence
+        and vw.mapped_param is not None
+        and b.param.name == vw.mapped_param.name
+    ):
+        seq_ann: Any = (
+            cast("Any", Sequence)[b.param.annotation]
+            if b.param.annotation not in (inspect.Parameter.empty, Any)
+            else Sequence[Any]
+        )
+        return build_port_spec(
+            b.param.name,
+            seq_ann,
+            default=b.param.default,
+            param_kind=b.param.param_kind,
+        )
+    return b.param
+
+
+def _vertex_has_incompatible_pipe(
+    graph: GraphSpec,
+    plan: WiringPlan,
+    vertex_id: str,
+    exit_type: Any,
+) -> bool:
+    v = graph.vertices.get(vertex_id)
+    if v is None:
+        return False
+    if isinstance(v, (TaskVertex, SubflowVertex, MapVertex)):
+        vw = plan.vertex_wiring.get(vertex_id)
+        if vw is None:
+            return False
+        for b in vw.bindings:
+            if isinstance(b.source, PipeSource):
+                eff_port = _eff_binding_port(v, vw, b)
+                return not is_type_compatible(exit_type, eff_port.annotation)
+        return False
+    if isinstance(v, LoopVertex):
+        lp = plan.loop_plans.get(vertex_id)
+        return lp is not None and _vertex_has_incompatible_pipe(
+            v.body, lp, v.body.entry_id, exit_type
+        )
+    return any(
+        _vertex_has_incompatible_pipe(branch, bp, branch.entry_id, exit_type)
+        for branch, bp in zip(
+            v.branches,
+            plan.parallel_plans.get(vertex_id, ()),
+            strict=True,
+        )
+    )
+
+
+def _collect_graph_producer_names(graph: GraphSpec) -> set[str]:
+    names: set[str] = set()
+    for vid, v in graph.vertices.items():
+        if isinstance(v, (TaskVertex, SubflowVertex, MapVertex)):
+            names.add(v.spec.name)
+        elif isinstance(v, ParallelVertex):
+            names.add(f"parallel_{vid}")
+            for branch in v.branches:
+                if branch.try_mode:
+                    names.add(branch.name or "flow")
+                else:
+                    names.update(_collect_graph_producer_names(branch))
+        elif isinstance(v, LoopVertex):
+            if v.try_mode:
+                names.add(v.body.name or "loop")
+            else:
+                names.update(_collect_graph_producer_names(v.body))
+    return names
+
+
+def _collect_external_carry_candidates(
+    graph: GraphSpec,
+    plan: WiringPlan,
+    internal_producers: set[str],
+    *,
+    skip_vid: str | None = None,
+) -> dict[str, PortSpec]:
+    candidates: dict[str, PortSpec] = {}
+
+    def _record(port: PortSpec) -> None:
+        existing = candidates.get(port.name)
+        if existing is None or (existing.has_default and not port.has_default):
+            candidates[port.name] = port
+
+    for vid, v in graph.vertices.items():
+        if vid == skip_vid:
+            continue
+        if isinstance(v, (TaskVertex, SubflowVertex, MapVertex)):
+            vw = plan.vertex_wiring.get(vid)
+            if vw is None:
+                continue
+            for b in vw.bindings:
+                is_mapped_hoisted = (
+                    isinstance(v, MapVertex)
+                    and not v.has_bound_sequence
+                    and vw.mapped_from_hoisted is not None
+                    and vw.mapped_param is not None
+                    and b.param.name == vw.mapped_param.name
+                )
+                is_external_domain = (
+                    isinstance(b.source, DomainSource)
+                    and b.source.producer_name not in internal_producers
+                )
+                if (
+                    isinstance(b.source, HoistedInputSource)
+                    or is_external_domain
+                    or is_mapped_hoisted
+                ):
+                    _record(_eff_binding_port(v, vw, b))
+        elif isinstance(v, ParallelVertex):
+            for branch, bp in zip(
+                v.branches,
+                plan.parallel_plans.get(vid, ()),
+                strict=True,
+            ):
+                for port in _collect_external_carry_candidates(
+                    branch,
+                    bp,
+                    internal_producers,
+                ).values():
+                    _record(port)
+        elif isinstance(v, LoopVertex):
+            lp = plan.loop_plans.get(vid)
+            if lp is not None:
+                for port in _collect_external_carry_candidates(
+                    v.body,
+                    lp,
+                    internal_producers,
+                ).values():
+                    if port.name not in v.initial_kwargs:
+                        _record(port)
+    return candidates
+
+
+def resolve_vertex_output_type(
+    graph: GraphSpec,
+    plan: WiringPlan,
+    vertex_id: str,
+) -> Any:
+    """Resolve the compiled output annotation of `vertex_id` within `graph`."""
+    v = graph.vertices.get(vertex_id)
+    if v is None:
+        return inspect.Parameter.empty
+    if isinstance(v, (TaskVertex, SubflowVertex)):
+        return _effective_node_output(v.spec, v.try_mode)[0]
+    if isinstance(v, MapVertex):
+        item_out, _ = _effective_node_output(v.spec, try_mode=False)
+        list_ann: Any = (
+            cast("Any", list)[item_out]
+            if item_out not in (inspect.Parameter.empty, Any)
+            else list[Any]
+        )
+        return wrap_result_annotation(list_ann) if v.try_mode else list_ann
+    if isinstance(v, ParallelVertex):
+        vw = plan.vertex_wiring.get(vertex_id)
+        if vw is not None and vw.parallel_output_type is not inspect.Parameter.empty:
+            return vw.parallel_output_type
+        bplans = plan.parallel_plans.get(vertex_id, ())
+        return bplans[-1].output_type if bplans else Any
+    lp = plan.loop_plans.get(vertex_id)
+    body_out = lp.output_type if lp is not None else Any
+    return wrap_result_annotation(body_out) if v.try_mode else body_out
+
+
+def find_vertex_carry_port(
+    graph: GraphSpec,
+    plan: WiringPlan,
+    target_id: str,
+    exit_type: Any,
+    *,
+    allow_non_entry_fallback: bool = False,
+) -> tuple[PortSpec | None, tuple[str, ...]]:
+    """Locate the unique carry-over port on `target_id` without order sensitivity."""
+    if exit_type is not inspect.Parameter.empty and _is_void_type(exit_type):
+        return None, ()
+    target_v = graph.vertices.get(target_id)
+    if target_v is None:
+        return None, ()
+
+    if isinstance(target_v, (TaskVertex, SubflowVertex, MapVertex)):
+        vw = plan.vertex_wiring.get(target_v.id)
+        if vw is None:
+            return None, ()
+        for b in vw.bindings:
+            if isinstance(b.source, PipeSource):
+                eff_port = _eff_binding_port(target_v, vw, b)
+                if is_type_compatible(exit_type, eff_port.annotation):
+                    return eff_port, ()
+                return None, ()
+        compat = [
+            eff
+            for b in vw.bindings
+            if isinstance(b.source, (DomainSource, HoistedInputSource))
+            and is_type_compatible(
+                exit_type,
+                (eff := _eff_binding_port(target_v, vw, b)).annotation,
+            )
+        ]
+        if compat:
+            if len(compat) == 1:
+                return compat[0], ()
+            req = [p for p in compat if not p.has_default]
+            if len(req) == 1:
+                return req[0], ()
+            cands = req if len(req) > 1 else compat
+            return None, tuple(p.name for p in cands)
+    elif isinstance(target_v, LoopVertex):
+        inner_ambig = plan.loop_ambiguous_carry.get(target_v.id)
+        if inner_ambig:
+            return None, inner_ambig
+        inner_port = plan.loop_carry_port.get(target_v.id)
+        if (
+            inner_port is not None
+            and inner_port.name not in target_v.initial_kwargs
+            and is_type_compatible(exit_type, inner_port.annotation)
+        ):
+            return inner_port, ()
+        if _vertex_has_incompatible_pipe(graph, plan, target_id, exit_type):
+            return None, ()
+    else:
+        ports: dict[str, PortSpec] = {}
+        for branch, bp in zip(
+            target_v.branches,
+            plan.parallel_plans.get(target_v.id, ()),
+            strict=True,
+        ):
+            found, ambig = find_vertex_carry_port(
+                branch,
+                bp,
+                branch.entry_id,
+                exit_type,
+                allow_non_entry_fallback=allow_non_entry_fallback,
+            )
+            if ambig:
+                return None, ambig
+            if found is not None:
+                ports.setdefault(found.name, found)
+        if len(ports) == 1:
+            return next(iter(ports.values())), ()
+        if len(ports) > 1:
+            return None, tuple(ports.keys())
+        if _vertex_has_incompatible_pipe(graph, plan, target_id, exit_type):
+            return None, ()
+
+    if not allow_non_entry_fallback:
+        return None, ()
+
+    internal_producers = _collect_graph_producer_names(graph)
+    ext_candidates = _collect_external_carry_candidates(
+        graph,
+        plan,
+        internal_producers,
+        skip_vid=target_id,
+    )
+    ext_compat = [
+        port
+        for port in ext_candidates.values()
+        if is_type_compatible(exit_type, port.annotation)
+    ]
+    if not ext_compat:
+        return None, ()
+    if len(ext_compat) == 1:
+        return ext_compat[0], ()
+    ext_req = [port for port in ext_compat if not port.has_default]
+    if len(ext_req) == 1:
+        return ext_req[0], ()
+    ext_cands = ext_req if len(ext_req) > 1 else ext_compat
+    return None, tuple(port.name for port in ext_cands)
 
 
 def _find_entry_carry_port(
@@ -936,63 +1283,13 @@ def _find_entry_carry_port(
     exit_type: Any,
 ) -> tuple[PortSpec | None, tuple[str, ...]]:
     """Locate the unique loop carry-over port without depending on parameter order."""
-    if exit_type is not inspect.Parameter.empty and _is_void_type(exit_type):
-        return None, ()
-    entry_v = graph.vertices.get(graph.entry_id)
-    if entry_v is None:
-        return None, ()
-    if isinstance(entry_v, (TaskVertex, SubflowVertex, MapVertex)):
-        vw = plan.vertex_wiring.get(entry_v.id)
-        if vw is None:
-            return None, ()
-        for b in vw.bindings:
-            if isinstance(b.source, PipeSource):
-                if is_type_compatible(exit_type, b.param.annotation):
-                    return b.param, ()
-                return None, ()
-        compat = [
-            b.param
-            for b in vw.bindings
-            if isinstance(b.source, (DomainSource, HoistedInputSource))
-            and is_type_compatible(exit_type, b.param.annotation)
-        ]
-        if not compat:
-            return None, ()
-        if len(compat) == 1:
-            return compat[0], ()
-        req = [p for p in compat if not p.has_default]
-        if len(req) == 1:
-            return req[0], ()
-        cands = req if len(req) > 1 else compat
-        return None, tuple(p.name for p in cands)
-    if isinstance(entry_v, LoopVertex):
-        inner_ambig = plan.loop_ambiguous_carry.get(entry_v.id)
-        if inner_ambig:
-            return None, inner_ambig
-        inner_port = plan.loop_carry_port.get(entry_v.id)
-        if (
-            inner_port is not None
-            and inner_port.name not in entry_v.initial_kwargs
-            and is_type_compatible(exit_type, inner_port.annotation)
-        ):
-            return inner_port, ()
-        return None, ()
-    ports: dict[str, PortSpec] = {}
-    for branch, bp in zip(
-        entry_v.branches,
-        plan.parallel_plans.get(entry_v.id, ()),
-        strict=True,
-    ):
-        found, ambig = _find_entry_carry_port(branch, bp, exit_type)
-        if ambig:
-            return None, ambig
-        if found is not None:
-            ports.setdefault(found.name, found)
-    if not ports:
-        return None, ()
-    if len(ports) == 1:
-        return next(iter(ports.values())), ()
-    return None, tuple(ports.keys())
+    return find_vertex_carry_port(
+        graph,
+        plan,
+        graph.entry_id,
+        exit_type,
+        allow_non_entry_fallback=True,
+    )
 
 
 def _compile_subgraph(
@@ -1012,6 +1309,11 @@ def _compile_subgraph(
     loop_carry_port: dict[str, PortSpec | None] = {}
     loop_ambiguous_carry: dict[str, tuple[str, ...]] = {}
     map_body_plans: dict[str, WiringPlan] = {}
+
+    eff_initial = loop_initial_names | frozenset(graph.bound_inputs)
+    back_target_ids = {
+        t.to_id for t in graph.transitions if isinstance(t, BackEdgeTransition)
+    }
 
     next_edges: dict[str, list[str]] = {}
     route_edges: dict[str, RouteTransition] = {}
@@ -1050,7 +1352,9 @@ def _compile_subgraph(
         visited.add(vid)
         vertex = graph.vertices[vid]
         in_scope, can_pipe = state_by_vertex[vid]
-        vid_is_loop_entry = is_loop_entry and vid == graph.entry_id
+        vid_is_loop_entry = (is_loop_entry and vid == graph.entry_id) or (
+            bool(graph.bound_inputs) and vid in back_target_ids and not can_pipe
+        )
 
         out_scope = in_scope.clone()
         if isinstance(vertex, (TaskVertex, SubflowVertex)):
@@ -1059,7 +1363,7 @@ def _compile_subgraph(
                 out_scope,
                 hoist,
                 allow_pipe=can_pipe,
-                loop_initial_names=loop_initial_names,
+                loop_initial_names=eff_initial,
                 is_loop_entry=vid_is_loop_entry,
             )
             vertex_wiring[vid] = vw
@@ -1079,7 +1383,8 @@ def _compile_subgraph(
                 out_scope,
                 hoist,
                 allow_pipe=can_pipe,
-                loop_initial_names=loop_initial_names,
+                loop_initial_names=eff_initial,
+                is_loop_entry=vid_is_loop_entry,
             )
             vertex_wiring[vid] = vw
             if vertex.body_graph is not None:
@@ -1094,7 +1399,7 @@ def _compile_subgraph(
                     in_scope.clone(),
                     hoist,
                     allow_entry_pipe=can_pipe,
-                    loop_initial_names=loop_initial_names,
+                    loop_initial_names=eff_initial,
                     is_loop_entry=vid_is_loop_entry,
                 )
                 b_plans.append(bp)
@@ -1108,14 +1413,15 @@ def _compile_subgraph(
                 parallel_output_type=p_type,
             )
         elif isinstance(vertex, LoopVertex):
-            merged_initial = loop_initial_names | frozenset(vertex.initial_kwargs)
+            merged_initial = eff_initial | frozenset(vertex.initial_kwargs)
             body_plan, body_exit = _compile_subgraph(
                 vertex.body,
                 in_scope.clone(),
                 hoist,
                 allow_entry_pipe=can_pipe,
                 loop_initial_names=merged_initial,
-                is_loop_entry=bool(merged_initial),
+                is_loop_entry=bool(vertex.initial_kwargs)
+                or (bool(merged_initial) and not can_pipe),
             )
             loop_plans[vid] = body_plan
             if body_exit.last_output is None or (
@@ -1209,6 +1515,16 @@ def _compile_subgraph(
     )
     if graph.try_mode:
         out_type = wrap_result_annotation(out_type)
+        try_scope = initial_scope.clone()
+        try_scope.register_output(
+            _ProducerSlot(
+                producer_name=graph.name or "flow",
+                output_type=out_type,
+                is_domain=is_domain_type(out_type),
+                try_mode=True,
+            )
+        )
+        final_scope = try_scope
     ordered_hoisted, signature = hoist.build_signature(out_type)
 
     deferred_error = next(
@@ -1228,6 +1544,11 @@ def _compile_subgraph(
     if deferred_error is None:
         deferred_error = next(
             (lp.deferred_error for lp in loop_plans.values() if lp.deferred_error),
+            None,
+        )
+    if deferred_error is None:
+        deferred_error = next(
+            (mp.deferred_error for mp in map_body_plans.values() if mp.deferred_error),
             None,
         )
 

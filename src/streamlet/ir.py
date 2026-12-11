@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import collections.abc
 import dataclasses
 import inspect
@@ -16,6 +17,7 @@ from typing import (
     Any,
     Generic,
     Literal,
+    TypeAlias,
     TypeVar,
     Union,
     cast,
@@ -32,7 +34,9 @@ from pydantic import (
     PydanticUserError,
     TypeAdapter,
 )
+from pydantic_core import core_schema
 
+from . import exceptions as _streamlet_exc
 from .exceptions import WiringError
 from .retry import RetryConfig, get_func_name
 
@@ -268,13 +272,77 @@ def is_domain_type(tp: Any) -> bool:
     return False
 
 
+def _deserialize_exception(raw: Any) -> Exception:
+    """Reconstruct an Exception from a `{'type': ..., 'message': ...}` mapping."""
+    if isinstance(raw, Exception):
+        return raw
+    if isinstance(raw, Mapping):
+        tname = raw.get("type")
+        msg = raw.get("message")
+        if isinstance(tname, str) and isinstance(msg, str):
+            cls = getattr(_streamlet_exc, tname, None) or getattr(builtins, tname, None)
+            if isinstance(cls, type) and issubclass(cls, Exception):
+                try:
+                    return cls(msg)
+                except Exception:
+                    return RuntimeError(f"{tname}: {msg}")
+            return RuntimeError(f"{tname}: {msg}")
+    raise ValueError(
+        f"Expected an Exception or {{'type', 'message'}} dict, got {raw!r}"
+    )
+
+
+def _serialize_exception(exc: Exception) -> dict[str, str]:
+    return {"type": type(exc).__name__, "message": str(exc)}
+
+
+class _ExceptionPydanticAnnotation:
+    """Pydantic core-schema annotation for Exception JSON round-trips."""
+
+    @classmethod
+    def __get_pydantic_core_schema__(
+        cls,
+        _source_type: Any,
+        _handler: Any,
+    ) -> core_schema.CoreSchema:
+        dict_to_exc = core_schema.no_info_after_validator_function(
+            _deserialize_exception,
+            core_schema.typed_dict_schema(
+                {
+                    "type": core_schema.typed_dict_field(core_schema.str_schema()),
+                    "message": core_schema.typed_dict_field(core_schema.str_schema()),
+                }
+            ),
+        )
+        return core_schema.json_or_python_schema(
+            json_schema=dict_to_exc,
+            python_schema=core_schema.union_schema(
+                [
+                    core_schema.is_instance_schema(Exception),
+                    dict_to_exc,
+                ]
+            ),
+            serialization=core_schema.plain_serializer_function_ser_schema(
+                _serialize_exception,
+                info_arg=False,
+                return_schema=core_schema.dict_schema(
+                    core_schema.str_schema(), core_schema.str_schema()
+                ),
+                when_used="json",
+            ),
+        )
+
+
+_SerializableException: TypeAlias = Annotated[Exception, _ExceptionPydanticAnnotation]
+
+
 @dataclass(frozen=True)
 class Result(Generic[T]):
     """Fault-isolation container produced by `.try_()`."""
 
     ok: bool
     value: T | None = None
-    error: Exception | None = None
+    error: _SerializableException | None = None
     node_name: str | None = None
 
     def unwrap(self) -> T:
@@ -384,12 +452,82 @@ def build_node_signature(
             annotation=p.annotation,
         )
         for p in spec.params
-        if not (exclude_bound and p.name in spec.bound_kwargs)
+        if not (
+            exclude_bound
+            and p.param_kind
+            not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+            and p.name in spec.bound_kwargs
+        )
     ]
     return inspect.Signature(
         parameters=params,
         return_annotation=spec.output.annotation,
     )
+
+
+def merge_bound_call(
+    spec: NodeSpec,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    *,
+    isolate: Callable[[Any], Any] | None = None,
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    """Merge `spec.bound_kwargs` into runtime `(args, kwargs)` preserving ParamKind."""
+    if not spec.bound_kwargs:
+        return args, kwargs
+    unbound_sig = build_node_signature(spec, exclude_bound=True)
+    bound = unbound_sig.bind(*args, **kwargs)
+    explicit_args = set(bound.arguments)
+    bound.apply_defaults()
+    merged_kwargs: dict[str, Any] = {}
+    pos_args: list[Any] = []
+    has_var_pos = any(
+        p.param_kind == inspect.Parameter.VAR_POSITIONAL for p in spec.params
+    )
+    seen_var_pos = False
+    regular_param_names = {
+        p.name
+        for p in spec.params
+        if p.param_kind
+        not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+    }
+
+    for p in spec.params:
+        is_var = p.param_kind in (
+            inspect.Parameter.VAR_POSITIONAL,
+            inspect.Parameter.VAR_KEYWORD,
+        )
+        if not is_var and p.name in spec.bound_kwargs:
+            val = spec.bound_kwargs[p.name]
+            if isolate is not None:
+                val = isolate(val)
+        else:
+            val = bound.arguments[p.name]
+            if p.name not in explicit_args and isolate is not None:
+                val = isolate(val)
+        if p.param_kind == inspect.Parameter.POSITIONAL_ONLY:
+            pos_args.append(val)
+        elif p.param_kind == inspect.Parameter.VAR_POSITIONAL:
+            seen_var_pos = True
+            pos_args.extend(val)
+        elif p.param_kind == inspect.Parameter.VAR_KEYWORD:
+            overlap = set(val) & set(spec.bound_kwargs)
+            if overlap:
+                raise TypeError(
+                    f"{spec.name}() got multiple values for bound keyword "
+                    f"argument(s): {sorted(overlap)!r}"
+                )
+            merged_kwargs.update(val)
+        elif has_var_pos and not seen_var_pos:
+            pos_args.append(val)
+        else:
+            merged_kwargs[p.name] = val
+
+    for k, v in spec.bound_kwargs.items():
+        if k not in regular_param_names:
+            merged_kwargs[k] = isolate(v) if isolate is not None else v
+
+    return tuple(pos_args), merged_kwargs
 
 
 def build_port_spec(
@@ -646,6 +784,7 @@ class GraphSpec:
     output_vertex_ids: tuple[str, ...]
     name: str | None = None
     try_mode: bool = False
+    bound_inputs: dict[str, Any] = field(default_factory=dict)
 
     def with_back_edge(
         self,
@@ -681,6 +820,7 @@ class GraphSpec:
             output_vertex_ids=self.output_vertex_ids,
             name=self.name,
             try_mode=self.try_mode,
+            bound_inputs=dict(self.bound_inputs),
         )
 
     def to_mermaid(self) -> str:

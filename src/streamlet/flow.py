@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any, Generic, ParamSpec, TypeAlias, TypeVar, cast, overload
 
-from .engine import Engine, LocalRunner
+from .engine import Engine, LocalRunner, _isolate_value
 from .exceptions import WiringError
 from .ir import (
     BackEdgeTransition,
@@ -30,10 +30,19 @@ from .ir import (
     build_port_spec,
     inspect_callable,
     is_domain_type,
+    merge_bound_call,
     next_vertex_id,
     normalize_tags,
 )
-from .wiring import HoistedInputSource, WiringPlan, compile_wiring
+from .wiring import (
+    DomainSource,
+    HoistedInputSource,
+    PipeSource,
+    WiringPlan,
+    compile_wiring,
+    find_vertex_carry_port,
+    resolve_vertex_output_type,
+)
 
 __all__ = [
     "Flow",
@@ -225,7 +234,66 @@ def _clone_graph(graph: GraphSpec) -> GraphSpec:
         output_vertex_ids=tuple(_remap(oid) for oid in graph.output_vertex_ids),
         name=graph.name,
         try_mode=graph.try_mode,
+        bound_inputs=dict(graph.bound_inputs),
     )
+
+
+def _plan_uses_hoisted(graph: GraphSpec, plan: WiringPlan, name: str) -> bool:
+    for vid, v in graph.vertices.items():
+        vw = plan.vertex_wiring.get(vid)
+        if vw is not None:
+            if vw.mapped_from_hoisted == name:
+                return True
+            if any(
+                isinstance(b.source, HoistedInputSource) and b.source.input_name == name
+                for b in vw.bindings
+            ):
+                return True
+        if isinstance(v, LoopVertex) and vid in plan.loop_plans:
+            if _plan_uses_hoisted(v.body, plan.loop_plans[vid], name):
+                return True
+        elif isinstance(v, ParallelVertex):
+            for b, bp in zip(v.branches, plan.parallel_plans.get(vid, ()), strict=True):
+                if _plan_uses_hoisted(b, bp, name):
+                    return True
+        elif (
+            isinstance(v, MapVertex)
+            and v.body_graph is not None
+            and vid in plan.map_body_plans
+            and _plan_uses_hoisted(v.body_graph, plan.map_body_plans[vid], name)
+        ):
+            return True
+    return False
+
+
+def _vertex_fed_by_upstream_pipe_or_domain(
+    graph: GraphSpec,
+    plan: WiringPlan,
+    vid: str,
+    param_name: str,
+) -> bool:
+    v = graph.vertices.get(vid)
+    if v is None:
+        return False
+    if isinstance(v, (TaskVertex, SubflowVertex, MapVertex)):
+        vw = plan.vertex_wiring.get(vid)
+        if vw is None or vw.mapped_from_hoisted == param_name:
+            return False
+        return any(
+            b.param.name == param_name
+            and isinstance(b.source, (PipeSource, DomainSource))
+            for b in vw.bindings
+        )
+    if isinstance(v, LoopVertex) and vid in plan.loop_plans:
+        return _vertex_fed_by_upstream_pipe_or_domain(
+            v.body, plan.loop_plans[vid], v.body.entry_id, param_name
+        )
+    if isinstance(v, ParallelVertex):
+        return any(
+            _vertex_fed_by_upstream_pipe_or_domain(b, bp, b.entry_id, param_name)
+            for b, bp in zip(v.branches, plan.parallel_plans.get(vid, ()), strict=True)
+        )
+    return False
 
 
 def _bake_flow_binds(
@@ -237,16 +305,47 @@ def _bake_flow_binds(
     if not bound_kwargs:
         return graph
 
+    back_edges = [t for t in graph.transitions if isinstance(t, BackEdgeTransition)]
+    back_carry_names: set[str] = set()
+    new_bound_inputs = dict(graph.bound_inputs)
+    for be in back_edges:
+        src_out_type = resolve_vertex_output_type(graph, plan, be.from_id)
+        c_port, c_ambig = find_vertex_carry_port(
+            graph,
+            plan,
+            be.to_id,
+            src_out_type,
+            allow_non_entry_fallback=True,
+        )
+        if c_ambig and all(name in bound_kwargs for name in c_ambig):
+            raise WiringError(
+                f"Ambiguous back-edge carry-over between parameters "
+                f"{list(c_ambig)!r} on vertex {be.to_id!r}; bind constant "
+                "parameter(s) first"
+            )
+        if c_port is not None and c_port.name in bound_kwargs:
+            if not _vertex_fed_by_upstream_pipe_or_domain(
+                graph, plan, be.to_id, c_port.name
+            ):
+                back_carry_names.add(c_port.name)
+                new_bound_inputs[c_port.name] = bound_kwargs[c_port.name]
+
+    vertex_kwargs = (
+        {k: val for k, val in bound_kwargs.items() if k not in back_carry_names}
+        if back_carry_names
+        else bound_kwargs
+    )
+
     new_vertices: dict[str, Vertex] = {}
     for vid, v in graph.vertices.items():
         vw = plan.vertex_wiring.get(vid)
         if isinstance(v, (TaskVertex, SubflowVertex)):
             extra = (
                 {
-                    b.source.input_name: bound_kwargs[b.source.input_name]
+                    b.source.input_name: vertex_kwargs[b.source.input_name]
                     for b in vw.bindings
                     if isinstance(b.source, HoistedInputSource)
-                    and b.source.input_name in bound_kwargs
+                    and b.source.input_name in vertex_kwargs
                 }
                 if vw is not None
                 else {}
@@ -261,7 +360,7 @@ def _bake_flow_binds(
         elif isinstance(v, LoopVertex):
             ambig = plan.loop_ambiguous_carry.get(vid, ())
             if ambig:
-                remaining_ambig = [name for name in ambig if name not in bound_kwargs]
+                remaining_ambig = [name for name in ambig if name not in vertex_kwargs]
                 if not remaining_ambig:
                     raise WiringError(
                         f"Ambiguous loop carry-over between parameters {list(ambig)!r} "
@@ -270,27 +369,37 @@ def _bake_flow_binds(
                     )
             carry = plan.loop_carry_param.get(vid)
             new_initial = dict(v.initial_kwargs)
-            if carry is not None and carry in bound_kwargs:
-                new_initial[carry] = bound_kwargs[carry]
-            sub_binds = {k: val for k, val in bound_kwargs.items() if k != carry}
-            new_body = _bake_flow_binds(v.body, plan.loop_plans[vid], sub_binds)
+            body_plan = plan.loop_plans[vid]
+            carry_is_hoisted = (
+                carry is not None
+                and carry in vertex_kwargs
+                and _plan_uses_hoisted(v.body, body_plan, carry)
+            )
+            if carry is not None and carry_is_hoisted:
+                new_initial[carry] = vertex_kwargs[carry]
+            sub_binds = (
+                {k: val for k, val in vertex_kwargs.items() if k != carry}
+                if carry_is_hoisted
+                else vertex_kwargs
+            )
+            new_body = _bake_flow_binds(v.body, body_plan, sub_binds)
             new_vertices[vid] = replace(v, body=new_body, initial_kwargs=new_initial)
         elif isinstance(v, MapVertex):
             mapped_hoist = vw.mapped_from_hoisted if vw is not None else None
             has_seq = v.has_bound_sequence
             bound_seq = v.bound_sequence
             over_name = v.over
-            if mapped_hoist is not None and mapped_hoist in bound_kwargs:
+            if mapped_hoist is not None and mapped_hoist in vertex_kwargs:
                 has_seq = True
-                bound_seq = bound_kwargs[mapped_hoist]
+                bound_seq = vertex_kwargs[mapped_hoist]
                 if over_name is None and vw is not None and vw.mapped_param is not None:
                     over_name = vw.mapped_param.name
             extra = (
                 {
-                    b.source.input_name: bound_kwargs[b.source.input_name]
+                    b.source.input_name: vertex_kwargs[b.source.input_name]
                     for b in vw.bindings
                     if isinstance(b.source, HoistedInputSource)
-                    and b.source.input_name in bound_kwargs
+                    and b.source.input_name in vertex_kwargs
                     and b.source.input_name != mapped_hoist
                 }
                 if vw is not None
@@ -299,7 +408,7 @@ def _bake_flow_binds(
             new_body_graph = v.body_graph
             if v.body_graph is not None and vid in plan.map_body_plans:
                 sub_binds = {
-                    k: val for k, val in bound_kwargs.items() if k != mapped_hoist
+                    k: val for k, val in vertex_kwargs.items() if k != mapped_hoist
                 }
                 new_body_graph = _bake_flow_binds(
                     v.body_graph, plan.map_body_plans[vid], sub_binds
@@ -321,7 +430,7 @@ def _bake_flow_binds(
         elif isinstance(v, ParallelVertex):
             bplans = plan.parallel_plans.get(vid, ())
             new_branches = tuple(
-                _bake_flow_binds(branch, bplan, bound_kwargs)
+                _bake_flow_binds(branch, bplan, vertex_kwargs)
                 for branch, bplan in zip(v.branches, bplans, strict=True)
             )
             new_vertices[vid] = ParallelVertex(
@@ -330,7 +439,7 @@ def _bake_flow_binds(
                 try_mode=v.try_mode,
             )
 
-    return replace(graph, vertices=new_vertices)
+    return replace(graph, vertices=new_vertices, bound_inputs=new_bound_inputs)
 
 
 def _coerce_to_graph(item: Any) -> GraphSpec:
@@ -370,7 +479,66 @@ def _coerce_to_graph(item: Any) -> GraphSpec:
     raise TypeError(f"Expected Node, Flow, or list of steps, got {type(item).__name__}")
 
 
+def _isolate_subgraph_for_pipe(graph: GraphSpec) -> GraphSpec:
+    if not graph.try_mode and not graph.bound_inputs:
+        return graph
+    inner_graph = replace(graph, try_mode=False)
+    inner_flow: Flow[Any] = Flow(inner_graph)
+    hp_params = tuple(
+        build_port_spec(
+            hp.name,
+            hp.annotation,
+            default=hp.default,
+            param_kind=inspect.Parameter.KEYWORD_ONLY,
+        )
+        for hp in inner_flow.wiring.hoisted_params
+    )
+
+    def _wrapped_subflow(**kwargs: Any) -> Flow[Any]:
+        if not kwargs:
+            return inner_flow
+        return Flow(
+            replace(
+                _clone_graph(inner_flow.graph),
+                bound_inputs={**inner_flow.graph.bound_inputs, **kwargs},
+            )
+        )
+
+    out_ann = inner_flow.wiring.output_type
+    sub_ann: Any = (
+        cast("Any", Flow)[out_ann]
+        if out_ann not in (inspect.Parameter.empty, Any)
+        else Flow[Any]
+    )
+    sub_out_port = PortSpec(
+        name="return",
+        annotation=sub_ann,
+        is_subflow=True,
+        subflow_output_type=out_ann,
+        is_domain=is_domain_type(out_ann),
+    )
+    sub_spec = NodeSpec(
+        name=inner_flow.name,
+        fn=_wrapped_subflow,
+        qualname=inner_flow.name,
+        kind="sync",
+        params=hp_params,
+        output=sub_out_port,
+        try_mode=graph.try_mode,
+    )
+    vid = next_vertex_id()
+    sv = SubflowVertex(id=vid, spec=sub_spec, try_mode=graph.try_mode)
+    return GraphSpec(
+        vertices={vid: sv},
+        transitions=(),
+        entry_id=vid,
+        output_vertex_ids=(vid,),
+        name=graph.name,
+    )
+
+
 def _pipe_graphs(left: GraphSpec, right: Any) -> GraphSpec:
+    left = _isolate_subgraph_for_pipe(left)
     if isinstance(right, Mapping):
         if not right:
             raise WiringError("Conditional branch dict cannot be empty")
@@ -383,7 +551,7 @@ def _pipe_graphs(left: GraphSpec, right: Any) -> GraphSpec:
         new_outputs: list[str] = []
 
         for key, target in right.items():
-            bg = _coerce_to_graph(target)
+            bg = _isolate_subgraph_for_pipe(_coerce_to_graph(target))
             merged_vertices.update(bg.vertices)
             merged_transitions.extend(bg.transitions)
             new_outputs.extend(bg.output_vertex_ids)
@@ -413,7 +581,7 @@ def _pipe_graphs(left: GraphSpec, right: Any) -> GraphSpec:
             name=left.name,
         )
 
-    rg = _coerce_to_graph(right)
+    rg = _isolate_subgraph_for_pipe(_coerce_to_graph(right))
     merged_vertices = {**left.vertices, **rg.vertices}
     merged_transitions = list(left.transitions) + list(rg.transitions)
     for out_id in left.output_vertex_ids:
@@ -500,7 +668,15 @@ class Flow(Generic[OutT]):
         )
 
         def _wrapped_subflow(**kwargs: Any) -> Flow[OutT]:
-            return inner_flow.bind(**kwargs) if kwargs else inner_flow
+            if not kwargs:
+                return inner_flow
+            return Flow(
+                replace(
+                    _clone_graph(inner_flow.graph),
+                    bound_inputs={**inner_flow.graph.bound_inputs, **kwargs},
+                ),
+                engine=inner_flow.engine,
+            )
 
         out_ann = self.wiring.output_type
         sub_ann: Any = (
@@ -589,12 +765,12 @@ class Flow(Generic[OutT]):
 
     def run(self, *args: Any, **kwargs: Any) -> OutT:
         """Execute this flow synchronously (outside any running event loop)."""
-        eng = self.engine or Engine()
+        eng = self.engine if self.engine is not None else Engine()
         return eng.run(self, *args, **kwargs)  # type: ignore[no-any-return]
 
     async def arun(self, *args: Any, **kwargs: Any) -> OutT:
         """Execute this flow asynchronously."""
-        eng = self.engine or Engine()
+        eng = self.engine if self.engine is not None else Engine()
         return await eng.arun(self, *args, **kwargs)  # type: ignore[no-any-return]
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
@@ -701,41 +877,7 @@ class Node(Generic[P, R]):
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-        if not self.spec.bound_kwargs:
-            return args, kwargs
-        bound = self.__signature__.bind(*args, **kwargs)
-        bound.apply_defaults()
-        merged_kwargs: dict[str, Any] = {}
-        pos_args: list[Any] = []
-        has_var_pos = any(
-            p.param_kind == inspect.Parameter.VAR_POSITIONAL for p in self.spec.params
-        )
-        seen_var_pos = False
-        named_params = {p.name for p in self.spec.params}
-
-        for p in self.spec.params:
-            val = (
-                self.spec.bound_kwargs[p.name]
-                if p.name in self.spec.bound_kwargs
-                else bound.arguments[p.name]
-            )
-            if p.param_kind == inspect.Parameter.POSITIONAL_ONLY:
-                pos_args.append(val)
-            elif p.param_kind == inspect.Parameter.VAR_POSITIONAL:
-                seen_var_pos = True
-                pos_args.extend(val)
-            elif p.param_kind == inspect.Parameter.VAR_KEYWORD:
-                merged_kwargs.update(val)
-            elif has_var_pos and not seen_var_pos:
-                pos_args.append(val)
-            else:
-                merged_kwargs[p.name] = val
-
-        for k, v in self.spec.bound_kwargs.items():
-            if k not in named_params:
-                merged_kwargs[k] = v
-
-        return tuple(pos_args), merged_kwargs
+        return merge_bound_call(self.spec, args, kwargs, isolate=_isolate_value)
 
     def _run_sync_direct(self, *args: Any, **kwargs: Any) -> Any:
         call_args, call_kwargs = self._merge_bound_call(args, kwargs)

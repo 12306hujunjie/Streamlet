@@ -1,23 +1,34 @@
-"""异常类型体系。"""
+"""Exception hierarchy for Streamlet v2."""
+
+from __future__ import annotations
 
 from typing import Any
 
 
 class StreamletException(Exception):
-    """Streamlet 框架基础异常类"""
+    """Base exception for all Streamlet framework errors."""
 
-    retryable = False
+    retryable: bool = False
 
     def __init__(
-        self, message: str, node_name: str | None = None, **kwargs: Any
+        self,
+        message: str,
+        node_name: str | None = None,
+        **kwargs: Any,
     ) -> None:
         self.node_name = node_name
-        self.context = kwargs
+        self.context: dict[str, Any] = kwargs
         super().__init__(message)
 
 
+class WiringError(StreamletException):
+    """Build-time or resolution-time dataflow wiring error."""
+
+    retryable = False
+
+
 class ValidationInputException(StreamletException):
-    """参数验证异常——validate_call 前置校验失败"""
+    """Input validation failed before executing a node."""
 
     retryable = False
 
@@ -33,7 +44,7 @@ class ValidationInputException(StreamletException):
 
 
 class ValidationOutputException(StreamletException):
-    """返回值验证异常——validate_call 返回值校验失败"""
+    """Output validation failed after executing a node."""
 
     retryable = False
 
@@ -49,7 +60,7 @@ class ValidationOutputException(StreamletException):
 
 
 class UserBusinessException(StreamletException):
-    """用户业务异常基类——用户可自定义重试策略"""
+    """Base exception for user business errors with configurable retryability."""
 
     retryable = True
 
@@ -65,22 +76,10 @@ class UserBusinessException(StreamletException):
         super().__init__(message, node_name, **kwargs)
 
 
-class NodeExecutionException(StreamletException):
-    """节点执行异常"""
+class NodeTimeoutException(StreamletException):
+    """Node execution exceeded its configured timeout budget."""
 
-    def __init__(
-        self,
-        message: str,
-        node_name: str | None = None,
-        original_exception: Exception | None = None,
-        **kwargs: Any,
-    ) -> None:
-        self.original_exception = original_exception
-        super().__init__(message, node_name, **kwargs)
-
-
-class NodeTimeoutException(NodeExecutionException):
-    """节点执行超时异常"""
+    retryable = False
 
     def __init__(
         self,
@@ -93,8 +92,10 @@ class NodeTimeoutException(NodeExecutionException):
         super().__init__(message, node_name, **kwargs)
 
 
-class NodeRetryExhaustedException(NodeExecutionException):
-    """节点重试次数耗尽异常"""
+class NodeRetryExhaustedException(StreamletException):
+    """Node still failed after exhausting all configured retries."""
+
+    retryable = False
 
     def __init__(
         self,
@@ -106,12 +107,22 @@ class NodeRetryExhaustedException(NodeExecutionException):
     ) -> None:
         self.retry_count = retry_count
         self.last_exception = last_exception
-        super().__init__(
-            message, node_name, original_exception=last_exception, **kwargs
-        )
+        super().__init__(message, node_name, **kwargs)
 
 
-class LoopControlException(StreamletException):
-    """循环控制异常基类"""
+class MaxStepsExceededException(StreamletException):
+    """Graph execution exceeded configured max_steps or back-edge max_jumps."""
 
-    pass
+    retryable = False
+
+    def __init__(
+        self,
+        message: str,
+        node_name: str | None = None,
+        steps: int | None = None,
+        max_steps: int | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self.steps = steps
+        self.max_steps = max_steps
+        super().__init__(message, node_name, **kwargs)

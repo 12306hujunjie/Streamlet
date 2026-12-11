@@ -1,29 +1,21 @@
-"""重试配置与装饰器。"""
+"""Retry configuration and retryability policy."""
 
-import asyncio
-import functools
-import inspect
-import logging
-import time
-from collections.abc import Callable
+from __future__ import annotations
+
+from dataclasses import dataclass
 from typing import Any
-
-from .exceptions import NodeRetryExhaustedException
-
-logger = logging.getLogger("streamlet")
 
 
 def _validate_exception_types(exception_types: tuple[type[Exception], ...]) -> None:
     if not isinstance(exception_types, tuple):
         raise TypeError(
-            f"exception_types must be a tuple of Exception subclasses, "
+            "exception_types must be a tuple of Exception subclasses, "
             f"got {type(exception_types).__name__}"
         )
     invalid_types = [
-        exception_type
-        for exception_type in exception_types
-        if not isinstance(exception_type, type)
-        or not issubclass(exception_type, Exception)
+        exc_type
+        for exc_type in exception_types
+        if not isinstance(exc_type, type) or not issubclass(exc_type, Exception)
     ]
     if invalid_types:
         raise TypeError(
@@ -35,8 +27,8 @@ def _validate_exception_types(exception_types: tuple[type[Exception], ...]) -> N
 def _validate_retry_count(retry_count: int) -> None:
     if isinstance(retry_count, bool) or not isinstance(retry_count, int):
         raise TypeError(f"retry_count must be an int, got {type(retry_count).__name__}")
-    if retry_count < 0:
-        raise ValueError(f"retry_count must be >= 0, got {retry_count}")
+    if retry_count < 1:
+        raise ValueError(f"retry_count must be >= 1, got {retry_count}")
 
 
 def _validate_non_negative_number(name: str, value: float) -> None:
@@ -46,139 +38,44 @@ def _validate_non_negative_number(name: str, value: float) -> None:
         raise ValueError(f"{name} must be >= 0, got {value}")
 
 
+@dataclass(frozen=True)
 class RetryConfig:
-    """重试配置类"""
+    """Immutable retry policy configuration."""
 
-    def __init__(
-        self,
-        retry_count: int = 3,
-        retry_delay: float = 1.0,
-        exception_types: tuple[type[Exception], ...] = (Exception,),
-        backoff_factor: float = 1.0,
-        max_delay: float = 60.0,
-    ) -> None:
-        _validate_retry_count(retry_count)
-        _validate_non_negative_number("retry_delay", retry_delay)
-        _validate_non_negative_number("backoff_factor", backoff_factor)
-        _validate_non_negative_number("max_delay", max_delay)
-        _validate_exception_types(exception_types)
-        self.retry_count = retry_count
-        self.retry_delay = retry_delay
-        self.exception_types = exception_types
-        self.backoff_factor = backoff_factor
-        self.max_delay = max_delay
+    retry_count: int = 3
+    retry_delay: float = 1.0
+    exception_types: tuple[type[Exception], ...] = (Exception,)
+    backoff_factor: float = 1.0
+    max_delay: float = 60.0
+
+    def __post_init__(self) -> None:
+        _validate_retry_count(self.retry_count)
+        _validate_non_negative_number("retry_delay", self.retry_delay)
+        _validate_non_negative_number("backoff_factor", self.backoff_factor)
+        _validate_non_negative_number("max_delay", self.max_delay)
+        _validate_exception_types(self.exception_types)
 
     def should_retry(self, exception: Exception) -> bool:
-        if hasattr(exception, "retryable"):
-            return bool(exception.retryable)
+        """Return whether an exception should trigger another retry attempt."""
+        retryable = getattr(exception, "retryable", None)
+        if retryable is not None:
+            return bool(retryable)
         return isinstance(exception, self.exception_types)
 
     def get_delay(self, attempt: int) -> float:
-        delay = self.retry_delay * (self.backoff_factor**attempt)
-        return min(delay, self.max_delay)
+        """Compute backoff delay in seconds for the given zero-based attempt."""
+        delay = float(self.retry_delay) * (float(self.backoff_factor) ** attempt)
+        return min(delay, float(self.max_delay))
 
 
 def get_func_name(func: Any, fallback_name: str | None = None) -> str:
-    """安全获取函数名称"""
+    """Resolve a human-readable callable name."""
     if hasattr(func, "__name__"):
         return str(func.__name__)
-    elif hasattr(func, "func") and hasattr(func.func, "__name__"):
+    if hasattr(func, "func") and hasattr(func.func, "__name__"):
         return str(func.func.__name__)
-    elif hasattr(func, "name"):
+    if hasattr(func, "name"):
         return str(func.name)
-    elif fallback_name:
+    if fallback_name:
         return fallback_name
-    else:
-        return "unknown_function"
-
-
-def _log_retry_attempt(config: RetryConfig, func_name: str, attempt: int) -> None:
-    logger.debug(f"执行节点 {func_name}，尝试 {attempt + 1}/{config.retry_count + 1}")
-
-
-def _log_retry_success(func_name: str, attempt: int) -> None:
-    if attempt > 0:
-        logger.info(f"节点 {func_name} 在第 {attempt + 1} 次尝试后成功")
-
-
-def _handle_retry_failure(
-    config: RetryConfig,
-    func_name: str,
-    attempt: int,
-    exception: Exception,
-) -> float | None:
-    if not config.should_retry(exception):
-        logger.debug(
-            f"节点 {func_name} 异常不支持重试: {type(exception).__name__}: {exception}"
-        )
-        return None
-
-    if attempt == config.retry_count:
-        logger.error(
-            f"节点 {func_name} 重试 {config.retry_count} 次后仍失败: "
-            f"{type(exception).__name__}: {exception}"
-        )
-        raise NodeRetryExhaustedException(
-            message=f"节点 {func_name} 重试次数耗尽",
-            node_name=func_name,
-            retry_count=config.retry_count,
-            last_exception=exception,
-        ) from exception
-
-    delay = config.get_delay(attempt)
-    logger.warning(
-        f"节点 {func_name} 第 {attempt + 1} 次尝试失败: "
-        f"{exception}，{delay:.2f}秒后重试"
-    )
-    return delay
-
-
-def retry_decorator(
-    config: RetryConfig,
-    node_name: str | None = None,
-) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    """重试装饰器"""
-
-    def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
-        func_name = node_name or get_func_name(func)
-
-        if inspect.iscoroutinefunction(func):
-
-            @functools.wraps(func)
-            async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-                for attempt in range(config.retry_count + 1):
-                    try:
-                        _log_retry_attempt(config, func_name, attempt)
-                        result = await func(*args, **kwargs)
-                        _log_retry_success(func_name, attempt)
-                        return result
-                    except (KeyboardInterrupt, SystemExit):
-                        raise
-                    except Exception as e:
-                        delay = _handle_retry_failure(config, func_name, attempt, e)
-                        if delay is None:
-                            raise
-                        await asyncio.sleep(delay)
-
-            return async_wrapper
-        else:
-
-            @functools.wraps(func)
-            def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
-                for attempt in range(config.retry_count + 1):
-                    try:
-                        _log_retry_attempt(config, func_name, attempt)
-                        result = func(*args, **kwargs)
-                        _log_retry_success(func_name, attempt)
-                        return result
-                    except (KeyboardInterrupt, SystemExit):
-                        raise
-                    except Exception as e:
-                        delay = _handle_retry_failure(config, func_name, attempt, e)
-                        if delay is None:
-                            raise
-                        time.sleep(delay)
-
-            return sync_wrapper
-
-    return decorator
+    return "unknown_function"

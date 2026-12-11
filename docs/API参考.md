@@ -98,7 +98,7 @@ def loop(
 
 | 算符 / 组合 | 行为契约 |
 |------------|---------|
-| `a >> b` | 顺序边；复用 `Flow` 时深克隆顶点 ID 并保留 `.bind()` / `.with_engine()`，组合不同 `Engine` 实例抛 `WiringError`；多顶点 `.try_()` 封装为原子 `SubflowVertex`，`loop(...).try_()` 直接启用 `LoopVertex(try_mode=True)` 隔离为 `Result[T]` |
+| `a >> b` | 顺序边；复用 `Flow` 时深克隆顶点 ID 并保留 `.bind()` / `.with_engine()`，组合不同 `Engine` 实例抛 `WiringError`；流级 `.bind()` / `.try_()` 统一经 `ScopeVertex` 提供词法作用域与 `Result[T]` 故障隔离 |
 | `[a, b]` | 并行分支：隔离克隆可变状态（`dict`/`list`/`set`/`bytearray`/`BaseModel`/`dataclass`），任一异常立即取消 sibling；同构输出 `T` 聚为 `list[T]`，异构输出合并各自命名与 Domain 产出到父作用域 |
 | `a >> {k: b, ...: d}` | 按 `a` 输出值路由；`...` 为默认分支，未命中、无默认或路由键不可哈希均抛 `LookupError`；未选中分支发出 `TaskStatus.SKIPPED` |
 | `step * n` / `loop(...)` | 最多迭代 `max_steps`（`>= 1`）轮；每轮后求值 `until`（支持同步/异步/Node），兼容产出仅在循环内结转，不覆盖下游流输入；流级 `loop(...).bind(...)` 仅为第 1 轮提供初始种子并保持后续轮次结转，节点级 `loop(fn.bind(...))` 每轮固定常量；多参数同类型循环入口须先用 `.bind(...)` 固定常量参数（否则抛 `WiringError`），且对已消除全部入参的 0 参闭环流再重复（`bound_loop * n`）时每轮从该绑定种子重新执行 |

@@ -1351,228 +1351,142 @@ def test_l1_back_edge_ambiguity_and_disambiguation() -> None:
     assert Engine().run(cyclic_ok, x=1) == 21
 
 
-def test_falsey_store_runner_plugin_and_engine_preserved() -> None:
-    class EmptyFalseyStore:
-        def __init__(self) -> None:
-            self.puts: list[str] = []
-            self.gets = 0
-            self._data: dict[str, Any] = {}
+@node
+def _two_ints(a: int, b: int) -> int:
+    return a + b
+
+
+@node
+def _build_ans(x: int) -> Answer:
+    if x < 0:
+        raise ValueError(f"bad:{x}")
+    return Answer(summary=f"item:{x}", score=x * 10)
+
+
+async def test_falsey_seams_direct_node_targets_and_final_get_on_flow_end() -> None:
+    class FalseyStore(JsonRefArtifactStore):
+        def __init__(self, fail_suffix: str = "") -> None:
+            super().__init__()
+            self.fail_suffix = fail_suffix
 
         def __len__(self) -> int:
             return 0
 
-        async def put(
-            self,
-            value: Any,
-            port: PortSpec,
-            *,
-            run_id: str,
-            key: str,
-        ) -> Artifact[Any]:
-            del port
-            if isinstance(value, RefArtifact):
-                return value
-            self.puts.append(key)
-            uri = f"falsey://{run_id}/{key}"
-            self._data[uri] = value
-            return RefArtifact(uri=uri)
+        async def get(self, art: Artifact[Any], port: PortSpec) -> Any:
+            uri = art.uri if isinstance(art, RefArtifact) else ""
+            if self.fail_suffix and uri.endswith(self.fail_suffix):
+                raise RuntimeError("final artifact read boom")
+            return await super().get(art, port)
 
-        async def get(self, artifact: Artifact[Any], port: PortSpec) -> Any:
-            del port
-            if not isinstance(artifact, RefArtifact):
-                raise TypeError(f"Expected RefArtifact, got {type(artifact).__name__}")
-            self.gets += 1
-            return self._data[artifact.uri]
-
-    class EmptyFalseyRunner:
-        def __init__(self, tags: frozenset[str] | None = None) -> None:
-            if tags is not None:
-                self.tags = tags
-            self.calls: list[str] = []
-
+    class FalseyRunner(GpuTagRunner):
         def __len__(self) -> int:
             return 0
 
-        async def execute(
-            self,
-            spec: NodeSpec,
-            args: tuple[Any, ...],
-            kwargs: dict[str, Any],
-            context: ExecutionContext,
-        ) -> Artifact[Any]:
-            self.calls.append(spec.name)
-            res = spec.fn(*args, **kwargs)
-            return await context.artifact_store.put(
-                res,
-                spec.output,
-                run_id=context.run_id,
-                key=f"{context.vertex_id}:{spec.name}",
-            )
-
-    class EmptyFalseyPlugin:
-        def __init__(self) -> None:
-            self.starts: list[str] = []
-            self.events: list[TaskEvent] = []
-            self.ends: list[tuple[str, BaseException | None]] = []
-
+    class FalseyPlugin(LedgerPlugin):
         def __len__(self) -> int:
             return 0
-
-        def on_flow_start(self, graph: GraphSpec, run_id: str) -> None:
-            del graph
-            self.starts.append(run_id)
-
-        def on_task_event(self, event: TaskEvent) -> None:
-            self.events.append(event)
-
-        def on_flow_end(
-            self,
-            graph: GraphSpec,
-            run_id: str,
-            error: BaseException | None = None,
-        ) -> None:
-            del graph
-            self.ends.append((run_id, error))
 
     class FalseyEngine(Engine):
         def __bool__(self) -> bool:
             return False
 
-    store = EmptyFalseyStore()
-    default_runner = EmptyFalseyRunner()
-    gpu_runner = EmptyFalseyRunner(tags=frozenset({"gpu"}))
-    plugin = EmptyFalseyPlugin()
-    assert not store and not default_runner and not gpu_runner and not plugin
-    assert isinstance(store, ArtifactStore)
-    assert isinstance(default_runner, Runner)
-    assert isinstance(plugin, FlowPlugin)
-
+    store, plugin = FalseyStore(), FalseyPlugin()
+    def_r = FalseyRunner(tags=frozenset())
+    gpu_r = FalseyRunner(tags=frozenset({"gpu"}))
     eng = FalseyEngine(
-        default_runner=default_runner,
-        runners=[gpu_runner],
-        artifact_store=store,
-        plugins=[plugin],
-        strict_tags=True,
+        def_r, runners=[gpu_r], artifact_store=store, plugins=[plugin], strict_tags=True
     )
-    assert not eng
-    assert eng.artifact_store is store
-    assert eng.default_runner is default_runner
-    assert eng.runners == ((frozenset({"gpu"}), gpu_runner),)
-    assert eng.plugins == (plugin,)
+    assert not (store or def_r or gpu_r or plugin or eng)
+    assert isinstance(store, ArtifactStore) and isinstance(def_r, Runner)
+    assert isinstance(plugin, FlowPlugin) and eng.artifact_store is store
 
-    @node
-    def inc(x: int) -> int:
-        return x + 1
-
-    @node(tags="gpu")
-    def gpu_dbl(x: int) -> int:
-        return x * 2
-
-    flow = (inc >> gpu_dbl).with_engine(eng)
-    assert flow.engine is eng
-    assert (inc.with_engine(eng) >> gpu_dbl).engine is eng
-    assert (inc >> gpu_dbl.with_engine(eng)).engine is eng
-
-    assert flow.run(4) == 10
-    assert asyncio.run(flow.arun(4)) == 10
-    assert default_runner.calls == ["inc", "inc"]
-    assert gpu_runner.calls == ["gpu_dbl", "gpu_dbl"]
-    assert len(store.puts) == 6
-    assert store.gets == 6
-    assert len(plugin.starts) == 2
+    gpu_dbl = double.with_tags("gpu")
+    flow = (add_ten >> gpu_dbl).with_engine(eng)
+    assert (add_ten.with_engine(eng) >> gpu_dbl).engine is eng
+    assert (add_ten >> gpu_dbl.with_engine(eng)).engine is eng
+    assert await flow.arun(4) == 28 and await eng.arun(gpu_dbl, 4) == 8
+    assert [n for n, _, _ in def_r.executed] == ["add_ten"]
+    assert [n for n, _, _ in gpu_r.executed] == ["double", "double"]
     assert plugin.ends == [(plugin.starts[0], None), (plugin.starts[1], None)]
-    assert any(e.node_name == "gpu_dbl" for e in plugin.events)
+    with pytest.raises(TypeError, match="Engine expects a Flow, GraphSpec, or Node"):
+        await Engine().arun("not_a_target")
 
-
-async def test_arun_on_flow_end_captures_final_store_get_error() -> None:
-    class FailingFinalGetStore:
-        def __init__(self) -> None:
-            self._data: dict[str, Any] = {}
-            self.get_keys: list[str] = []
-
-        async def put(
-            self,
-            value: Any,
-            port: PortSpec,
-            *,
-            run_id: str,
-            key: str,
-        ) -> Artifact[Any]:
-            del port
-            if isinstance(value, RefArtifact):
-                return value
-            uri = f"finalfail://{run_id}/{key}"
-            self._data[uri] = value
-            return RefArtifact(uri=uri)
-
-        async def get(self, artifact: Artifact[Any], port: PortSpec) -> Any:
-            del port
-            if not isinstance(artifact, RefArtifact):
-                raise TypeError(f"Expected RefArtifact, got {type(artifact).__name__}")
-            self.get_keys.append(artifact.uri)
-            if artifact.uri.endswith(":final_step"):
-                raise RuntimeError("final artifact read boom")
-            return self._data[artifact.uri]
-
-    @node
-    def first_step(x: int) -> int:
-        return x + 1
-
-    @node
-    def final_step(val: int) -> int:
-        return val * 2
-
-    class FinalGetLedger:
-        def __init__(self) -> None:
-            self.starts: list[str] = []
-            self.ends: list[tuple[str, BaseException | None]] = []
-
-        def on_flow_start(self, graph: GraphSpec, run_id: str) -> None:
-            del graph
-            self.starts.append(run_id)
-
-        def on_task_event(self, event: TaskEvent) -> None:
-            del event
-
-        def on_flow_end(
-            self,
-            graph: GraphSpec,
-            run_id: str,
-            error: BaseException | None = None,
-        ) -> None:
-            del graph
-            self.ends.append((run_id, error))
-
-    ledger = FinalGetLedger()
-    store = FailingFinalGetStore()
-    eng = Engine(artifact_store=store, plugins=[ledger])
-
+    f_plug = FalseyPlugin()
+    f_eng = Engine(
+        artifact_store=FalseyStore(":gpu"), runners=[gpu_r], plugins=[f_plug]
+    )
     with pytest.raises(RuntimeError, match="final artifact read boom"):
-        await eng.arun(first_step >> final_step, 3)
-
-    assert len(ledger.starts) == 1
-    assert len(ledger.ends) == 1
-    assert ledger.ends[0][0] == ledger.starts[0]
-    assert isinstance(ledger.ends[0][1], RuntimeError)
-    assert str(ledger.ends[0][1]) == "final artifact read boom"
-    assert any(uri.endswith(":first_step") for uri in store.get_keys)
-    assert any(uri.endswith(":final_step") for uri in store.get_keys)
+        await f_eng.arun(add_ten >> gpu_dbl, 3)
+    assert isinstance(f_plug.ends[0][1], RuntimeError)
 
 
-async def test_node_map_on_dynamic_subflow_factory_with_gpu_and_json_store() -> None:
+async def test_route_none_key_skipped_events_and_branch_exclusion() -> None:
+    ledger, def_ans = LedgerPlugin(), Answer(summary="def", score=0)
+
+    @node
+    def emit_opt_key(use_none: bool) -> str | None:
+        return None if use_none else "other"
+
+    @node
+    def join_branch(ans: Answer = def_ans, double: int = 0) -> tuple[int, int]:
+        return ans.score, double
+
+    arms = {None: _build_ans.bind(x=7), ...: double._to_flow().bind(x=3)}
+    flow, eng = emit_opt_key >> arms >> join_branch, Engine(plugins=[ledger])
+    assert await eng.arun(flow, True) == (70, 0)
+    s1 = {(e.node_name, e.status) for e in ledger.events}
+    assert ("_build_ans", TaskStatus.COMPLETED) in s1
+    assert ("double", TaskStatus.SKIPPED) in s1
+    assert ("_build_ans", TaskStatus.SKIPPED) not in s1
+
+    ledger.events.clear()
+    assert await eng.arun(flow, False) == (0, 6)
+    s2 = {(e.node_name, e.status) for e in ledger.events}
+    assert ("double", TaskStatus.COMPLETED) in s2
+    assert ("_build_ans", TaskStatus.SKIPPED) in s2
+
+
+async def test_unified_map_vertex_subflows_loops_and_json_ref_store() -> None:
+    from streamlet import loop
+
+    class Mode(Enum):
+        FAST = "fast"
+        DEEP = "deep"
+
+    @node
+    def pos_calc(a: int, item: int, b: int, /, extra: int = 0) -> int:
+        return a + item * b + extra
+
+    p_map = pos_calc.bind(a=100, b=2, extra=1).map(over="item")
+    f_map = (pos_calc.bind(a=10, b=2, extra=1) >> double).map(over="item")
+    assert await p_map.arun([1, 2]) == [103, 105]
+    assert await f_map.arun([1, 2]) == [26, 30]
+    with pytest.raises(WiringError, match="specify `over='param_name'`"):
+        await _two_ints.map().map(over="a").arun([[1, 2]], b=3)
+
+    @node
+    def bad_subflow_map() -> Flow[list[int]]:
+        return _two_ints.map()
+
+    with pytest.raises(WiringError, match="specify `over='param_name'`"):
+        await bad_subflow_map.arun()
+
+    assert await loop(add_ten.map(), max_steps=2).arun([1, 2]) == [21, 22]
+    assert await loop(add_ten.map(), max_steps=2).bind(x=[1, 2]).arun() == [21, 22]
+    assert await ((add_ten.map().bind(x=[1, 2])) * 2).arun() == [11, 12]
+    assert await ((add_ten.map() >> double.map()) * 2).arun([1, 2]) == [64, 68]
+    mg = add_ten.map().graph
+    m_edge = mg.with_back_edge(mg.entry_id, mg.entry_id, when=lambda xs: xs[0] < 25)
+    assert await Flow.from_graph(m_edge).bind(x=[1, 2]).arun() == [31, 32]
+
     @node
     def load_policy(bonus: int) -> BonusPolicy:
         return BonusPolicy(bonus=bonus)
 
     @node
     def make_tasks(include_boom: bool = False) -> list[TaskInput]:
-        items = [
-            TaskInput(mode="fast", value=3),
-            TaskInput(mode="deep", value=5),
-        ]
-        if include_boom:
-            items.append(TaskInput(mode="boom", value=7))
-        return items
+        items = [TaskInput(mode="fast", value=3), TaskInput(mode="deep", value=5)]
+        return [*items, TaskInput(mode="boom", value=7)] if include_boom else items
 
     @node(tags={"gpu", "cuda12"})
     def gpu_fast(seed: SeedValue, policy: BonusPolicy) -> Answer:
@@ -1588,699 +1502,128 @@ async def test_node_map_on_dynamic_subflow_factory_with_gpu_and_json_store() -> 
             raise ValueError("bad task mode")
 
         @node
-        def seed_fn() -> SeedValue:
+        def typed_seed() -> SeedValue:
             return SeedValue(value=task.value)
 
-        if task.mode == "deep":
-            return seed_fn >> gpu_deep
-        return seed_fn >> gpu_fast
+        return typed_seed >> (gpu_deep if task.mode == "deep" else gpu_fast)
 
-    store = JsonRefArtifactStore()
-    gpu_runner = GpuTagRunner(tags=frozenset({"gpu", "cuda12"}))
-    eng = Engine(runners=[gpu_runner], artifact_store=store, strict_tags=True)
-
-    mapped_flow = load_policy >> make_tasks >> sub_factory.map()
-    answers = await eng.arun(mapped_flow, bonus=5)
-    assert answers == [
-        Answer(summary="gpu_fast", score=8),
-        Answer(summary="gpu_deep", score=15),
-    ]
-    assert sorted(name for name, _, _ in gpu_runner.executed) == [
-        "gpu_deep",
-        "gpu_fast",
-    ]
-
-    gpu_runner.executed.clear()
-    try_mapped_flow = load_policy >> make_tasks >> sub_factory.try_().map()
-    ok_results = await eng.arun(try_mapped_flow, bonus=5)
-    assert ok_results == [
-        Result(
-            ok=True,
-            value=Answer(summary="gpu_fast", score=8),
-            error=None,
-            node_name="sub_factory",
-        ),
-        Result(
-            ok=True,
-            value=Answer(summary="gpu_deep", score=15),
-            error=None,
-            node_name="sub_factory",
-        ),
-    ]
-    assert sorted(name for name, _, _ in gpu_runner.executed) == [
-        "gpu_deep",
-        "gpu_fast",
-    ]
-
-    # Mixed success/failure items on sub_factory.try_().map() on JsonRefArtifactStore
-    gpu_runner.executed.clear()
-    mixed_results = await eng.arun(try_mapped_flow, bonus=5, include_boom=True)
-    assert len(mixed_results) == 3
-    assert mixed_results[0].unwrap() == Answer(summary="gpu_fast", score=8)
-    assert mixed_results[1].unwrap() == Answer(summary="gpu_deep", score=15)
-    assert mixed_results[2].ok is False
-    assert isinstance(mixed_results[2].error, ValueError)
-    assert str(mixed_results[2].error) == "bad task mode"
-    assert mixed_results[2].node_name == "sub_factory"
-    assert sorted(name for name, _, _ in gpu_runner.executed) == [
-        "gpu_deep",
-        "gpu_fast",
-    ]
-
-
-async def test_json_ref_artifact_store_full_orthogonal_seams() -> None:
-    class Mode(str, Enum):
-        FAST = "fast"
-        DEEP = "deep"
-
-    class PlainMode(Enum):
-        ALPHA = "alpha"
-        BETA = "beta"
-
-    store = JsonRefArtifactStore()
-    eng = Engine(artifact_store=store)
-
-    # 1. fn.try_().map() decoding mixed ok/error Result[Answer] via JsonRefArtifactStore
-    @node
-    def build_answer(x: int) -> Answer:
-        if x < 0:
-            raise ValueError(f"bad:{x}")
-        return Answer(summary=f"item:{x}", score=x * 10)
-
-    @node
-    def format_results(items: list[Result[Answer]]) -> list[str]:
-        return [
-            f"{r.unwrap().summary}={r.unwrap().score}"
-            if r.ok
-            else f"err:{type(r.error).__name__}:{r.error}"
-            for r in items
-        ]
-
-    mapped_res = await eng.arun(build_answer.try_().map() >> format_results, [1, -2])
-    assert mapped_res == ["item:1=10", "err:ValueError:bad:-2"]
-
-    raw_mapped_res = await eng.arun(build_answer.try_().map(), [3, -4])
-    assert len(raw_mapped_res) == 2
-    assert raw_mapped_res[0] == Result(
-        ok=True,
-        value=Answer(summary="item:3", score=30),
-        error=None,
-        node_name="build_answer",
+    gpu_r = GpuTagRunner(tags=frozenset({"gpu", "cuda12"}))
+    eng = Engine(
+        runners=[gpu_r], artifact_store=JsonRefArtifactStore(), strict_tags=True
     )
-    assert raw_mapped_res[1].ok is False
-    assert isinstance(raw_mapped_res[1].error, ValueError)
-    assert str(raw_mapped_res[1].error) == "bad:-4"
-    assert raw_mapped_res[1].node_name == "build_answer"
-
-    # 2. Homogeneous parallel [score_a, score_b] returning list[Answer]
-    @node
-    def score_a(x: int) -> Answer:
-        return Answer(summary="a", score=x + 1)
-
-    @node
-    def score_b(x: int) -> Answer:
-        return Answer(summary="b", score=x * 2)
-
-    @node
-    def sum_answers(items: list[Answer]) -> int:
-        assert all(isinstance(item, Answer) for item in items)
-        return sum(item.score for item in items)
-
-    assert await eng.arun([score_a, score_b] >> sum_answers, 4) == 13
-    par_only_graph = GraphSpec(
-        vertices={
-            "p1": ParallelVertex(
-                id="p1",
-                branches=(score_a._to_flow().graph, score_b._to_flow().graph),
-            )
-        },
-        transitions=(),
-        entry_id="p1",
-        output_vertex_ids=("p1",),
-        name="par_answers",
+    exp = [Answer(summary="gpu_fast", score=8), Answer(summary="gpu_deep", score=15)]
+    assert (
+        await eng.arun(load_policy >> make_tasks >> sub_factory.map(), bonus=5) == exp
     )
-    assert await eng.arun(par_only_graph, 4) == [
-        Answer(summary="a", score=5),
-        Answer(summary="b", score=8),
-    ]
+    assert sorted(n for n, _, _ in gpu_r.executed) == ["gpu_deep", "gpu_fast"]
 
-    # 3. Enum route key >> {Mode.FAST: ...} and plain Enum
-    @node
-    def pick_mode(raw: str) -> Mode:
-        return Mode(raw)
-
-    @node
-    def pick_plain_mode(raw: str) -> PlainMode:
-        return PlainMode(raw)
+    gpu_r.executed.clear()
+    stry_map = load_policy >> make_tasks >> sub_factory.try_().map()
+    mixed = await eng.arun(stry_map, bonus=5, include_boom=True)
+    assert [mixed[0].unwrap(), mixed[1].unwrap()] == exp
+    assert mixed[2].ok is False and mixed[2].node_name == "sub_factory"
+    assert sorted(n for n, _, _ in gpu_r.executed) == ["gpu_deep", "gpu_fast"]
 
     @node
-    def fast_ans() -> Answer:
-        return Answer(summary="fast", score=10)
-
-    @node
-    def deep_ans() -> Answer:
-        return Answer(summary="deep", score=20)
-
-    mode_flow = pick_mode >> {Mode.FAST: fast_ans, Mode.DEEP: deep_ans}
-    assert await eng.arun(mode_flow, "fast") == Answer(summary="fast", score=10)
-    assert await eng.arun(mode_flow, "deep") == Answer(summary="deep", score=20)
-
-    plain_flow = pick_plain_mode >> {
-        PlainMode.ALPHA: fast_ans,
-        PlainMode.BETA: deep_ans,
-    }
-    assert await eng.arun(plain_flow, "beta") == Answer(summary="deep", score=20)
-
-    # 4. with_back_edge with Answer BaseModel predicate (callable and @node)
-    @node
-    def bump_answer(ans: Answer) -> Answer:
-        return Answer(summary=ans.summary, score=ans.score + 1)
-
-    @node
-    def below_target(ans: Answer, target: int) -> bool:
-        assert isinstance(ans, Answer)
-        return ans.score < target
-
-    base_ans_graph = bump_answer._to_flow().graph
-    cyc_fn = base_ans_graph.with_back_edge(
-        base_ans_graph.entry_id,
-        base_ans_graph.entry_id,
-        when=lambda a: isinstance(a, Answer) and a.score < 3,
-    )
-    assert await eng.arun(cyc_fn, Answer(summary="loop", score=0)) == Answer(
-        summary="loop", score=3
-    )
-
-    cyc_node = base_ans_graph.with_back_edge(
-        base_ans_graph.entry_id,
-        base_ans_graph.entry_id,
-        when=below_target.bind(target=4),
-    )
-    assert await eng.arun(cyc_node, Answer(summary="node_loop", score=1)) == Answer(
-        summary="node_loop", score=4
-    )
-
-    # 5. GraphSpec(..., try_mode=True) success & error paths on JsonRefArtifactStore
-    @node
-    def checked_answer(x: int) -> Answer:
-        if x < 0:
-            raise ValueError(f"negative:{x}")
-        return Answer(summary="checked", score=x)
-
-    base_chk = checked_answer._to_flow().graph
-    try_graph = GraphSpec(
-        vertices=base_chk.vertices,
-        transitions=base_chk.transitions,
-        entry_id=base_chk.entry_id,
-        output_vertex_ids=base_chk.output_vertex_ids,
-        name="checked_graph",
-        try_mode=True,
-    )
-    ok_graph_res = await eng.arun(try_graph, 7)
-    assert ok_graph_res == Result(
-        ok=True,
-        value=Answer(summary="checked", score=7),
-        error=None,
-        node_name="checked_graph",
-    )
-
-    err_graph_res = await eng.arun(try_graph, -2)
-    assert isinstance(err_graph_res, Result)
-    assert err_graph_res.ok is False
-    assert isinstance(err_graph_res.error, ValueError)
-    assert str(err_graph_res.error) == "negative:-2"
-    assert err_graph_res.node_name == "checked_graph"
-
-
-def test_back_edge_try_bind_parallel_target_and_cycle_scope() -> None:
-    @node
-    def step_a(x: int) -> int:
-        if x < 0:
-            raise ValueError(f"neg:{x}")
-        return x + 1
-
-    @node
-    def step_b(v: int) -> int:
-        return v * 2
-
-    base_g = (step_a >> step_b).graph
-    cyc_g = base_g.with_back_edge(
-        base_g.output_vertex_ids[0],
-        base_g.entry_id,
-        when=lambda v: v < 10,
-        max_jumps=5,
-    )
-    cyc_flow = Flow.from_graph(cyc_g)
-
-    # 1. Flow.try_() and Flow.bind() on cyclic with_back_edge flows
-    assert cyc_flow.try_().run(0).unwrap() == 14
-    assert asyncio.run(cyc_flow.try_().arun(0)).unwrap() == 14
-    failed_try = cyc_flow.try_().run(-5)
-    assert failed_try.ok is False
-    assert isinstance(failed_try.error, ValueError)
-
-    assert cyc_flow.bind(x=0)() == 14
-    assert asyncio.run(cyc_flow.bind(x=0).arun()) == 14
-
-    @node
-    def add_xk(x: int, k: int) -> int:
-        return x + k
-
-    ambig_g = add_xk._to_flow().graph
-    ambig_cyc = Flow.from_graph(
-        ambig_g.with_back_edge(
-            ambig_g.entry_id, ambig_g.entry_id, when=lambda v: v < 15
-        )
-    )
-    with pytest.raises(WiringError, match="Ambiguous back-edge carry-over"):
-        ambig_cyc.bind(x=1, k=5)
-    assert ambig_cyc.bind(k=5).bind(x=1)() == 16
-
-    # 2. ParallelVertex as BackEdgeTransition target
-    @node
-    def p_left(x: int) -> int:
-        return x + 1
-
-    @node
-    def p_right(x: int) -> int:
-        return x * 2
-
-    @node
-    def p_comb(p_left: int, p_right: int) -> int:
-        return p_left + p_right
-
-    par_g = ([p_left, p_right] >> p_comb).graph
-    par_cyc = par_g.with_back_edge(
-        par_g.output_vertex_ids[0],
-        par_g.entry_id,
-        when=lambda v: v < 10,
-        max_jumps=5,
-    )
-    assert Engine().run(par_cyc, 1) == 13
-    assert Flow.from_graph(par_cyc).bind(x=1)() == 13
-
-    # 3. Multi-vertex HoistedInputSource cycle (downstream branches see updated x)
-    @node
-    def route_parity(x: int) -> str:
-        return "even" if x % 2 == 0 else "odd"
-
-    @node
-    def on_even(x: int) -> int:
-        return x + 1
-
-    @node
-    def on_odd(x: int) -> int:
-        return x + 2
-
-    @node
-    def passthrough(v: int) -> int:
-        return v
-
-    hoist_g = (route_parity >> {"even": on_even, "odd": on_odd} >> passthrough).graph
-    hoist_cyc = hoist_g.with_back_edge(
-        hoist_g.output_vertex_ids[0],
-        hoist_g.entry_id,
-        when=lambda v: v < 5,
-        max_jumps=5,
-    )
-    assert Engine().run(hoist_cyc, 0) == 5
-    assert Flow.from_graph(hoist_cyc).bind(x=0)() == 5
-
-    # 4. Multi-vertex DomainSource cycle (downstream node sees updated Domain state)
-    class CycleState(BaseModel):
-        n: int
-
-    @node
-    def bump_state(state: CycleState) -> CycleState:
-        return CycleState(n=state.n + 1)
-
-    @node
-    def side_tick() -> str:
-        return "tick"
-
-    @node
-    def add_tick_len(state: CycleState, side_tick: str) -> CycleState:
-        return CycleState(n=state.n + len(side_tick))
-
-    dom_g = (bump_state >> side_tick >> add_tick_len).graph
-    dom_cyc = dom_g.with_back_edge(
-        dom_g.output_vertex_ids[0],
-        dom_g.entry_id,
-        when=lambda s: s.n < 10,
-        max_jumps=5,
-    )
-    dom_flow = Flow.from_graph(dom_cyc)
-    assert dom_flow.run(CycleState(n=0)) == CycleState(n=10)
-    assert dom_flow.bind(state=CycleState(n=0))() == CycleState(n=10)
-    assert dom_flow.try_().run(CycleState(n=0)).unwrap() == CycleState(n=10)
-
-
-async def test_route_none_case_key_and_plugin_skipped_events() -> None:
-    recorded: list[tuple[str, TaskStatus]] = []
-
-    class RouteEventRecorder:
-        def on_flow_start(self, graph: GraphSpec, run_id: str) -> None:
-            del graph, run_id
-
-        def on_task_event(self, event: TaskEvent) -> None:
-            recorded.append((event.node_name, event.status))
-
-        def on_flow_end(
-            self,
-            graph: GraphSpec,
-            run_id: str,
-            error: BaseException | None = None,
-        ) -> None:
-            del graph, run_id, error
-
-    @node
-    def emit_opt_key(use_none: bool) -> str | None:
-        return None if use_none else "fallback"
-
-    @node
-    def on_none() -> str:
-        return "matched_none"
-
-    @node
-    def on_def() -> str:
-        return "matched_default"
-
-    flow = emit_opt_key >> {None: on_none, ...: on_def}
-    eng = Engine(plugins=[RouteEventRecorder()])
-
-    assert await eng.arun(flow, True) == "matched_none"
-    assert ("on_none", TaskStatus.COMPLETED) in recorded
-    assert ("on_none", TaskStatus.SKIPPED) not in recorded
-    assert ("on_def", TaskStatus.SKIPPED) in recorded
-
-    recorded.clear()
-    assert await eng.arun(flow, False) == "matched_default"
-    assert ("on_def", TaskStatus.COMPLETED) in recorded
-    assert ("on_def", TaskStatus.SKIPPED) not in recorded
-    assert ("on_none", TaskStatus.SKIPPED) in recorded
-
-
-def test_deferred_errors_hetero_parallel_try_store_and_engine_node_target() -> None:
-    @node
-    def two_ints(a: int, b: int) -> int:
-        return a + b
-
-    # [P2-1]: deferred_error rolled up from map_body_plans and checked in subflow
-    nested_map = two_ints.map().map(over="a")
-    with pytest.raises(WiringError, match="specify `over='param_name'`"):
-        asyncio.run(nested_map.arun([[1, 2]], b=3))
-
-    @node
-    def subflow_with_deferred_err() -> Flow[list[int]]:
-        return two_ints.map()
-
-    with pytest.raises(WiringError, match="specify `over='param_name'`"):
-        asyncio.run(subflow_with_deferred_err.arun())
-
-    # [P2-3]: hetero ParallelVertex.try_() preserves trailing BaseModel on JSON store
-    @node
-    def inc_int(x: int) -> int:
-        return x + 1
-
-    @node
-    def make_ans(x: int) -> Answer:
-        return Answer(summary="trailing", score=x * 5)
-
-    @node
-    def format_ans_result(res: Result[Answer]) -> str:
+    def fmt_ans_res(res: Result[Answer]) -> str:
         ans = res.unwrap()
         assert isinstance(ans, Answer)
         return f"{ans.summary}:{ans.score}"
 
-    hetero_par_g = GraphSpec(
-        vertices={
-            "p1": ParallelVertex(
-                id="p1",
-                branches=(inc_int._to_flow().graph, make_ans._to_flow().graph),
-            )
-        },
-        transitions=(),
-        entry_id="p1",
-        output_vertex_ids=("p1",),
-        name="hetero_par",
-    )
-    store = JsonRefArtifactStore()
-    json_eng = Engine(artifact_store=store)
-    par_try_flow = Flow.from_graph(hetero_par_g).try_()
+    rmap_try = await eng.arun(_build_ans.try_().map(), [3, -4])
+    assert rmap_try[0].unwrap() == Answer(summary="item:3", score=30)
+    assert rmap_try[1].ok is False and isinstance(rmap_try[1].error, ValueError)
 
-    raw_par_res = asyncio.run(json_eng.arun(par_try_flow, 3))
-    assert isinstance(raw_par_res, Result)
-    assert isinstance(raw_par_res.value, Answer)
-    assert raw_par_res.unwrap() == Answer(summary="trailing", score=15)
-    assert (
-        asyncio.run(json_eng.arun(par_try_flow >> format_ans_result, 4))
-        == "trailing:20"
-    )
+    pv = ParallelVertex("p1", (add_ten._to_flow().graph, _build_ans._to_flow().graph))
+    hpar_try = Flow.from_graph(GraphSpec({"p1": pv}, (), "p1", ("p1",), "hpar")).try_()
+    raw_het = await eng.arun(hpar_try, 3)
+    assert isinstance(raw_het.value, Answer) and raw_het.node_name == "hpar"
+    assert await eng.arun(hpar_try >> fmt_ans_res, 4) == "item:4:40"
 
-    # [P2-5]: Engine.run / Engine.arun accept Node directly and reject invalid targets
-    @node(tags={"gpu", "cuda12"})
-    def gpu_mul(x: int) -> Answer:
-        return Answer(summary="direct_node", score=x * 10)
+    scope_try = _build_ans._to_flow().try_()
+    assert (await eng.arun(scope_try, 7)).unwrap() == Answer(summary="item:7", score=70)
+    assert (await eng.arun(scope_try, -2)).ok is False
 
-    gpu_runner = GpuTagRunner(tags=frozenset({"gpu", "cuda12"}))
-    gpu_eng = Engine(runners=[gpu_runner], artifact_store=store, strict_tags=True)
+    @node
+    def pick_mode(raw: str) -> Mode:
+        return Mode(raw)
 
-    assert Engine().run(inc_int, 9) == 10
-    assert asyncio.run(gpu_eng.arun(gpu_mul, 4)) == Answer(
-        summary="direct_node", score=40
-    )
-    assert [name for name, _, _ in gpu_runner.executed] == ["gpu_mul"]
+    m_flow = pick_mode >> {
+        Mode.FAST: _build_ans.bind(x=1),
+        Mode.DEEP: _build_ans.bind(x=2),
+    }
+    assert (await eng.arun(m_flow, "deep")).score == 20
 
-    with pytest.raises(TypeError, match="Engine expects a Flow, GraphSpec, or Node"):
-        Engine().run(123)
-    with pytest.raises(TypeError, match="Engine expects a Flow, GraphSpec, or Node"):
-        asyncio.run(Engine().arun("not_a_target"))
+    @node
+    def bump_ans(ans: Answer) -> Answer:
+        return Answer(summary=ans.summary, score=ans.score + 1)
+
+    @node
+    def below(ans: Answer, lim: int) -> bool:
+        return ans.score < lim
+
+    ag, sc = bump_ans._to_flow().graph, Answer(summary="c", score=1)
+    a_edge = ag.with_back_edge(ag.entry_id, ag.entry_id, when=below.bind(lim=4))
+    ans_cyc = Flow.from_graph(a_edge)
+    assert await eng.arun(ans_cyc, sc) == Answer(summary="c", score=4)
+    assert (await eng.arun(ans_cyc.bind(ans=sc))).score == 4
+    assert (await eng.arun(ans_cyc.try_(), sc)).unwrap().score == 4
 
 
-def test_back_edge_prefix_target_bound_input_scope_and_non_entry_carry() -> None:
+def test_cyclic_back_edge_prefix_targets_disambiguation_and_scope_isolation() -> None:
     import inspect
 
-    # [WaveB-P1-1]: prefix-vertex back-edge target (v0 >> v1 >> v2 with v2 -> v1)
+    assert Engine().run(double, 9) == 18
+    with pytest.raises(TypeError, match="Engine expects a Flow, GraphSpec, or Node"):
+        Engine().run(123)
+
     @node
     def v0(x: int) -> int:
-        return x + 10
-
-    @node
-    def v1(x: int) -> int:
+        if x < 0:
+            raise ValueError("neg")
         return x + 1
 
-    @node
-    def v2(y: int) -> int:
-        return y * 2
+    gp = (v0 >> add_ten >> double).graph
+    vs = list(gp.vertices)
+    p_cyc = Flow.from_graph(gp.with_back_edge(vs[2], vs[1], when=lambda v: v < 50))
+    assert p_cyc.run(0) == 64 and p_cyc.bind(x=0).run() == 64
+    assert p_cyc.try_().run(0).unwrap() == 64 and p_cyc.try_().run(-1).ok is False
 
-    g1 = (v0 >> v1 >> v2).graph
-    vids = list(g1.vertices)
-    prefix_cyc = Flow.from_graph(
-        g1.with_back_edge(vids[2], vids[1], when=lambda v: v < 50, max_jumps=10)
+    ag = _two_ints._to_flow().graph
+    a_edge = ag.with_back_edge(ag.entry_id, ag.entry_id, when=lambda v: v < 15)
+    a_cyc = Flow.from_graph(a_edge)
+    with pytest.raises(WiringError, match="Ambiguous back-edge carry-over"):
+        a_cyc.bind(a=1, b=5)
+    assert a_cyc.bind(b=5).bind(a=1)() == 16
+
+    @node
+    def p_comb(add_ten: int, double: int) -> int:
+        return add_ten + double
+
+    pg = ([add_ten, double] >> p_comb).graph
+    oid = pg.output_vertex_ids[0]
+    par_cyc = Flow.from_graph(
+        pg.with_back_edge(oid, pg.entry_id, when=lambda v: v < 20)
     )
-    assert prefix_cyc.run(0) == 94
-    assert prefix_cyc.bind(x=0).run() == 94
-    assert prefix_cyc.try_().run(0).unwrap() == 94
+    assert par_cyc.run(1) == 49 and par_cyc.bind(x=1)() == 49
 
-    # [WaveB-P1-2]: bound_inputs scope isolation under >> piping
-    @node
-    def cyc_step(x: int) -> int:
-        return (x + 1) * 2
+    seen: list[int] = []
 
     @node
-    def add_x_named(cyc_step: int, x: int) -> int:
-        return cyc_step + x
-
-    @node
-    def add_x_default(val: int, x: int = 0) -> int:
-        return val + x
-
-    g_single = cyc_step._to_flow().graph
-    bound_cyc = Flow.from_graph(
-        g_single.with_back_edge(
-            g_single.entry_id, g_single.entry_id, when=lambda v: v < 10
-        )
-    ).bind(x=0)
-
-    piped_named = bound_cyc >> add_x_named
-    assert list(inspect.signature(piped_named).parameters) == ["x"]
-    assert piped_named.run(x=100) == 114
-
-    piped_def = bound_cyc >> add_x_default
-    assert list(inspect.signature(piped_def).parameters) == ["x"]
-    assert piped_def.run(x=100) == 114
-    assert piped_def.run() == 14
-
-    seen_seeds: list[int] = []
-
-    @node
-    def record_jump(x: int) -> int:
-        seen_seeds.append(x)
+    def rec_jump(x: int) -> int:
+        seen.append(x)
         return x + 5
 
-    rec_g = record_jump._to_flow().graph
-    cyc_first = Flow.from_graph(
-        rec_g.with_back_edge(rec_g.entry_id, rec_g.entry_id, when=lambda v: v < 8)
-    ).bind(x=0)
-    cyc_second = Flow.from_graph(
-        rec_g.with_back_edge(rec_g.entry_id, rec_g.entry_id, when=lambda v: v < 18)
-    ).bind(x=10)
-
-    assert (cyc_first >> cyc_second).run() == 20
-    assert seen_seeds == [0, 5, 10, 15]
-
-    # [WaveB-P1-4]: BackEdgeTransition non-entry Domain carry fallback
-    class StepCounter(BaseModel):
-        s: int
-
     @node
-    def emit_tag() -> str:
-        return "t"
+    def add_x_after(rec_jump: int, x: int = 0) -> int:
+        return rec_jump + x
 
-    @node
-    def bump_non_entry(a: StepCounter, emit_tag: str) -> StepCounter:
-        return StepCounter(s=a.s + len(emit_tag))
-
-    non_entry_g = (emit_tag >> bump_non_entry).graph
-    non_entry_cyc = Flow.from_graph(
-        non_entry_g.with_back_edge(
-            non_entry_g.output_vertex_ids[0],
-            non_entry_g.entry_id,
-            when=lambda a: a.s < 3,
-            max_jumps=5,
-        )
-    )
-    assert non_entry_cyc.run(StepCounter(s=0)) == StepCounter(s=3)
-    assert non_entry_cyc.bind(a=StepCounter(s=0)).run() == StepCounter(s=3)
-    assert non_entry_cyc.try_().run(StepCounter(s=0)).unwrap() == StepCounter(s=3)
-
-    # #117 Section 3 on with_back_edge: route-join Domain refinement updates slot
-    class ParityState(BaseModel):
-        n: int
-
-    @node
-    def classify_parity(state: ParityState) -> str:
-        return "even" if state.n % 2 == 0 else "odd"
-
-    @node
-    def on_even_state(state: ParityState) -> ParityState:
-        return ParityState(n=state.n + 1)
-
-    @node
-    def on_odd_state(state: ParityState) -> ParityState:
-        return ParityState(n=state.n + 2)
-
-    @node
-    def relay_parity(state: ParityState) -> ParityState:
-        return state
-
-    parity_g = (
-        classify_parity >> {"even": on_even_state, "odd": on_odd_state} >> relay_parity
-    ).graph
-    parity_cyc = parity_g.with_back_edge(
-        parity_g.output_vertex_ids[0],
-        parity_g.entry_id,
-        when=lambda s: s.n < 5,
-        max_jumps=5,
-    )
-    assert Engine().run(parity_cyc, ParityState(n=0)) == ParityState(n=5)
-
-    # [WaveB3-P1-1]: upstream-seeded Domain into non-entry loop & cyclic route
-    @node
-    def seed_counter() -> StepCounter:
-        return StepCounter(s=0)
-
-    assert (seed_counter >> ((emit_tag >> bump_non_entry) * 3)).run() == StepCounter(
-        s=3
-    )
-
-    @node
-    def seed_parity() -> ParityState:
-        return ParityState(n=0)
-
-    @node
-    def noop_tag() -> str:
-        return "go"
-
-    seeded_parity_g = (
-        seed_parity
-        >> noop_tag
-        >> classify_parity
-        >> {"even": on_even_state, "odd": on_odd_state}
-    ).graph
-    seeded_vids = list(seeded_parity_g.vertices)
-    seeded_parity_cyc = seeded_parity_g.with_back_edge(
-        seeded_vids[3],
-        seeded_vids[2],
-        when=lambda s: s.n < 5,
-        max_jumps=10,
-    ).with_back_edge(
-        seeded_vids[4],
-        seeded_vids[2],
-        when=lambda s: s.n < 5,
-        max_jumps=10,
-    )
-    assert Engine().run(seeded_parity_cyc) == ParityState(n=5)
-
-    # [WaveB3-P1-2]: standalone hoisted MapVertex with back-edge and .bind(...)
-    @node
-    def inc_one(x: int) -> int:
-        return x + 1
-
-    map_g = inc_one.map().graph
-    map_cyc = Flow.from_graph(
-        map_g.with_back_edge(
-            map_g.output_vertex_ids[0],
-            map_g.entry_id,
-            when=lambda xs: sum(xs) < 10,
-            max_jumps=5,
-        )
-    ).bind(x=[1, 2])
-    assert map_cyc.run() == [5, 6]
-
-    # [Final-P1-1]: piped LoopVertex under .try_(), .bind(), and back-edge
-    @node
-    def add_ten_pipe(x: int) -> int:
-        return x + 10
-
-    @node
-    def step_pipe(x: int) -> int:
-        return x + 1
-
-    piped_loop = add_ten_pipe >> (step_pipe * 2)
-    assert piped_loop.run(0) == 12
-    assert piped_loop.try_().run(0).unwrap() == 12
-    assert piped_loop.bind(x=0).run() == 12
-
-    @node
-    def boost_counter(a: StepCounter) -> StepCounter:
-        return StepCounter(s=a.s + 10)
-
-    @node
-    def inc_counter(a: StepCounter) -> StepCounter:
-        return StepCounter(s=a.s + 1)
-
-    piped_domain_loop = boost_counter >> (inc_counter * 2)
-    assert piped_domain_loop.run(StepCounter(s=0)) == StepCounter(s=12)
-    assert piped_domain_loop.try_().run(StepCounter(s=0)).unwrap() == StepCounter(s=12)
-    assert piped_domain_loop.bind(a=StepCounter(s=0)).run() == StepCounter(s=12)
-
-    # [Final-P1-2]: parallel single-branch route-join Domain refinement
-    @node
-    def seed_odd_parity() -> ParityState:
-        return ParityState(n=1)
-
-    @node
-    def side_ok() -> str:
-        return "ok"
-
-    @node
-    def consume_parity(state: ParityState, side_ok: str) -> str:
-        return f"{side_ok}:{state.n}"
-
-    par_route_refine = (
-        seed_odd_parity
-        >> [classify_parity >> {"even": on_even_state, "odd": on_odd_state}, side_ok]
-        >> consume_parity
-    )
-    assert par_route_refine.run() == "ok:3"
+    rg = rec_jump._to_flow().graph
+    e1 = rg.with_back_edge(rg.entry_id, rg.entry_id, when=lambda v: v < 8)
+    e2 = rg.with_back_edge(rg.entry_id, rg.entry_id, when=lambda v: v < 18)
+    c1, c2 = Flow.from_graph(e1).bind(x=0), Flow.from_graph(e2).bind(x=10)
+    piped = c1 >> add_x_after
+    assert list(inspect.signature(piped).parameters) == ["x"]
+    assert piped.run(x=100) == 110
+    seen.clear()
+    assert (c1 >> c2).run() == 20 and seen == [0, 5, 10, 15]

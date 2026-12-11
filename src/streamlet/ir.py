@@ -666,11 +666,21 @@ def inspect_callable(
 
 @dataclass(frozen=True)
 class TaskVertex:
-    """Single executable node vertex."""
+    """Single executable node vertex (regular callable or dynamic `-> Flow` factory)."""
 
     id: str
     spec: NodeSpec
+
+
+@dataclass(frozen=True)
+class ScopeVertex:
+    """Nested graph scope handling `.bind()` inputs and/or `.try_()` fault isolation."""
+
+    id: str
+    body: GraphSpec
     try_mode: bool = False
+    bound_inputs: dict[str, Any] = field(default_factory=dict)
+    name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -679,29 +689,16 @@ class ParallelVertex:
 
     id: str
     branches: tuple[GraphSpec, ...]
-    try_mode: bool = False
 
 
 @dataclass(frozen=True)
 class MapVertex:
-    """Dynamic N-way parallel map vertex over an upstream sequence."""
+    """Dynamic N-way parallel map vertex executing `body` over each element."""
 
     id: str
-    spec: NodeSpec
+    body: GraphSpec
     over: str | None = None
-    try_mode: bool = False
-    body_graph: GraphSpec | None = None
-    has_bound_sequence: bool = False
-    bound_sequence: Any = None
-
-
-@dataclass(frozen=True)
-class SubflowVertex:
-    """Dynamic sub-flow vertex whose callable returns a `Flow[OutT]`."""
-
-    id: str
-    spec: NodeSpec
-    try_mode: bool = False
+    name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -712,11 +709,9 @@ class LoopVertex:
     body: GraphSpec
     max_steps: int
     until: Callable[[Any], Any] | NodeSpec | None = None
-    try_mode: bool = False
-    initial_kwargs: dict[str, Any] = field(default_factory=dict)
 
 
-Vertex = TaskVertex | ParallelVertex | MapVertex | SubflowVertex | LoopVertex
+Vertex = TaskVertex | ScopeVertex | ParallelVertex | MapVertex | LoopVertex
 
 
 @dataclass(frozen=True)
@@ -759,16 +754,18 @@ def _vertex_label(vertex: Vertex) -> str:
     if isinstance(vertex, ParallelVertex):
         return "parallel"
     if isinstance(vertex, LoopVertex):
-        suffix = " [try]" if vertex.try_mode else ""
-        return f"loop max {vertex.max_steps}{suffix}"
+        return f"loop max {vertex.max_steps}"
+    if isinstance(vertex, ScopeVertex):
+        base = vertex.name or vertex.body.name or "scope"
+        return _escape_label(f"{base} [try]" if vertex.try_mode else base)
+    if isinstance(vertex, MapVertex):
+        return _escape_label(f"map:{vertex.name or vertex.body.name or 'map'}")
     base = vertex.spec.name
     markers: list[str] = []
     if vertex.spec.tags:
         markers.extend(f"@{t}" for t in sorted(vertex.spec.tags))
-    if vertex.try_mode or vertex.spec.try_mode:
+    if vertex.spec.try_mode:
         markers.append("try")
-    if isinstance(vertex, MapVertex):
-        base = f"map:{base}"
     if markers:
         base = f"{base} [{' '.join(markers)}]"
     return _escape_label(base)
@@ -783,8 +780,6 @@ class GraphSpec:
     entry_id: str
     output_vertex_ids: tuple[str, ...]
     name: str | None = None
-    try_mode: bool = False
-    bound_inputs: dict[str, Any] = field(default_factory=dict)
 
     def with_back_edge(
         self,
@@ -819,8 +814,6 @@ class GraphSpec:
             entry_id=self.entry_id,
             output_vertex_ids=self.output_vertex_ids,
             name=self.name,
-            try_mode=self.try_mode,
-            bound_inputs=dict(self.bound_inputs),
         )
 
     def to_mermaid(self) -> str:
@@ -844,6 +837,11 @@ class GraphSpec:
                 for branch in vertex.branches:
                     _render_graph(branch, indent + "    ")
                 lines.append(f"{indent}end")
+            elif isinstance(vertex, ScopeVertex):
+                lines.append(f'{indent}subgraph {vertex.id}["{_vertex_label(vertex)}"]')
+                lines.append(f"{indent}    direction TB")
+                _render_graph(vertex.body, indent + "    ")
+                lines.append(f"{indent}end")
             elif isinstance(vertex, LoopVertex):
                 lines.append(f'{indent}subgraph {vertex.id}["{_vertex_label(vertex)}"]')
                 lines.append(f"{indent}    direction TB")
@@ -854,7 +852,7 @@ class GraphSpec:
                         f"{vertex.body.entry_id}"
                     )
                 lines.append(f"{indent}end")
-            elif isinstance(vertex, SubflowVertex):
+            elif isinstance(vertex, TaskVertex) and vertex.spec.output.is_subflow:
                 lines.append(f'{indent}{vertex.id}[["{_vertex_label(vertex)}"]]')
             else:
                 lines.append(f'{indent}{vertex.id}["{_vertex_label(vertex)}"]')

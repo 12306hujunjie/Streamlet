@@ -66,7 +66,7 @@ flowchart TD
 - **Carrier vs Domain 与 `Result[T]` 校验**：`is_domain_type` 识别结构化领域类型及其包装，`str`/`int`/`dict` 等 Carrier 跨步复用须同名或 `.bind()`；`is_type_compatible` 拒绝 `bool` 匹配 `int`；含 `Result[T]` 的类型适配器须启用 `revalidate_instances="always"` 以校验内部 `T`；提升参数只要任一消费者无默认值即保持必填。
 - **同步返回 awaitable 拒绝**：`_reject_sync_awaitable` 在重试循环之外关闭泄漏协程并直接抛 `TypeError`，绝不触发重试。
 - **预留缝（Cyclic & Streaming）**：`GraphSpec.with_back_edge` + `BackEdgeTransition` 受 `max_jumps` 与 `Engine.max_steps` 约束（越界抛 `MaxStepsExceededException`）；`StreamArtifact` 与 `sync_stream`/`async_stream` 在 `LocalRunner` 中显式抛 `NotImplementedError`，由自定义 `Runner` 承接。
-- **自包含 IR 与组合不变式**：`GraphSpec` 完全自包含（无 `Flow._bound_kwargs`），`Flow.bind()` 经 `_bake_flow_binds` 结构化烘焙至 `Task`/`Subflow`、`LoopVertex.initial_kwargs`（`loop_initial_names` 覆盖整棵循环体，结转后 `finally:` 恢复 `hoisted_artifacts`）与 `MapVertex.has_bound_sequence`；`LoopVertex` 为一等顶点支持 `LoopVertex.try_()` 独立作用域及后接 `RouteTransition`（单源 `branch_vertex_ids`/`default_vertex_ids`），多顶点 `Flow.try_()` 封装为 `SubflowVertex`；组合传播 `.with_engine()`（冲突抛 `WiringError`），`Flow.map()` 经 `MapVertex.body_graph` 复用当前 `Engine`，`@node` 安全解析局部注解，`Node`/`Flow` 均禁止 pickle。
+- **自包含 IR 与组合不变式**：`GraphSpec` 自包含（无 `Flow._bound_kwargs`）且由 `TaskVertex`（普通节点与 `-> Flow` 动态子流）、`ScopeVertex`（统一承接 `Flow.bind()` 与 `Flow.try_()` 作用域隔离）、`ParallelVertex`、`MapVertex(body)`（统一 `Node.map()` / `Flow.map()` 并复用当前 `Engine`）、`LoopVertex`（仅入口显式结转，结转后 `finally:` 恢复 `hoisted_artifacts`，支持后接单源 `branch_vertex_ids`/`default_vertex_ids` 的 `RouteTransition`）组成；组合传播 `.with_engine()`（冲突抛 `WiringError`），`@node` 安全解析局部注解，`Node`/`Flow` 均禁止 pickle。
 
 ## 编码与测试规范
 

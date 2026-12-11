@@ -35,7 +35,7 @@ from .ir import (
     PortSpec,
     Result,
     RouteTransition,
-    SubflowVertex,
+    ScopeVertex,
     TaskVertex,
     Vertex,
     build_node_signature,
@@ -62,6 +62,7 @@ from .wiring import (
     DomainSource,
     HoistedInputSource,
     OptionalScopeSource,
+    ParamBinding,
     PipeSource,
     ProducerNameSource,
     VertexWiring,
@@ -549,70 +550,15 @@ def _vertex_name(vertex: Vertex) -> str:
         return "parallel"
     if isinstance(vertex, LoopVertex):
         return vertex.body.name or "loop"
+    if isinstance(vertex, ScopeVertex):
+        return vertex.name or vertex.body.name or "scope"
+    if isinstance(vertex, MapVertex):
+        return vertex.name or vertex.body.name or "map"
     return vertex.spec.name
 
 
 def _vertex_tags(vertex: Vertex) -> frozenset[str]:
-    if isinstance(vertex, (ParallelVertex, LoopVertex)):
-        return frozenset()
-    return vertex.spec.tags
-
-
-def _find_bound_input_port_or_none(
-    graph: GraphSpec,
-    plan: WiringPlan,
-    name: str,
-) -> PortSpec | None:
-    for vid, vw in plan.vertex_wiring.items():
-        v = graph.vertices.get(vid)
-        if (
-            isinstance(v, MapVertex)
-            and not v.has_bound_sequence
-            and vw.mapped_from_hoisted == name
-            and vw.mapped_param is not None
-        ):
-            seq_ann: Any = (
-                cast("Any", Sequence)[vw.mapped_param.annotation]
-                if vw.mapped_param.annotation not in (inspect.Parameter.empty, Any)
-                else Sequence[Any]
-            )
-            return build_port_spec(
-                name,
-                seq_ann,
-                default=vw.mapped_param.default,
-                param_kind=vw.mapped_param.param_kind,
-            )
-        for b in vw.bindings:
-            if b.param.name == name and isinstance(
-                b.source, (HoistedInputSource, DomainSource)
-            ):
-                return b.param
-    for vid, bplans in plan.parallel_plans.items():
-        pv = graph.vertices.get(vid)
-        if isinstance(pv, ParallelVertex):
-            for branch, bp in zip(pv.branches, bplans, strict=True):
-                found = _find_bound_input_port_or_none(branch, bp, name)
-                if found is not None:
-                    return found
-    for vid, lp in plan.loop_plans.items():
-        cport = plan.loop_carry_port.get(vid)
-        if cport is not None and cport.name == name:
-            return cport
-        lv = graph.vertices.get(vid)
-        if isinstance(lv, LoopVertex):
-            found = _find_bound_input_port_or_none(lv.body, lp, name)
-            if found is not None:
-                return found
-    return None
-
-
-def _find_bound_input_port(
-    graph: GraphSpec,
-    plan: WiringPlan,
-    name: str,
-) -> PortSpec:
-    found = _find_bound_input_port_or_none(graph, plan, name)
-    return found if found is not None else build_port_spec(name, Any)
+    return vertex.spec.tags if isinstance(vertex, TaskVertex) else frozenset()
 
 
 def _collect_vertices_by_ids(
@@ -627,7 +573,7 @@ def _collect_vertices_by_ids(
         if isinstance(v, ParallelVertex):
             for branch in v.branches:
                 items.extend(_collect_vertices_by_ids(branch, branch.vertices.keys()))
-        elif isinstance(v, LoopVertex):
+        elif isinstance(v, (LoopVertex, ScopeVertex)):
             items.extend(_collect_vertices_by_ids(v.body, v.body.vertices.keys()))
         else:
             items.append(v)
@@ -877,6 +823,68 @@ class Engine:
         await self._emit_plugin_hook("on_flow_end", graph, run_id, None)
         return final_val
 
+    async def _resolve_binding(
+        self,
+        binding: ParamBinding,
+        scope: _RunScope,
+        *,
+        override_pipe_name: str | None = None,
+    ) -> Any:
+        param = binding.param
+        src = binding.source
+        if override_pipe_name is not None and param.name == override_pipe_name:
+            if scope.last_artifact is None:
+                raise WiringError(f"Missing loop carry-over value for {param.name!r}")
+            return await self.artifact_store.get(scope.last_artifact[0], param)
+        if isinstance(src, BoundValueSource):
+            return _isolate_value(src.value)
+        if isinstance(src, PipeSource):
+            if scope.last_artifact is None:
+                raise WiringError(
+                    f"Missing upstream pipe output for parameter {param.name!r}"
+                )
+            return await self.artifact_store.get(scope.last_artifact[0], param)
+        if isinstance(src, DomainSource):
+            key = canonical_domain_key(src.domain_type)
+            slots = scope.domain_artifacts.get(key, {})
+            art = slots.get(src.producer_name)
+            if art is None and len(slots) == 1:
+                art = next(iter(slots.values()))
+            if art is None:
+                raise WiringError(
+                    f"Missing Domain artifact {src.domain_type!r} for {param.name!r}"
+                )
+            return await self.artifact_store.get(art, param)
+        if isinstance(src, ProducerNameSource):
+            art = scope.named_artifacts.get(src.producer_name)
+            if art is None:
+                raise WiringError(
+                    f"Missing named artifact {src.producer_name!r} for {param.name!r}"
+                )
+            return await self.artifact_store.get(art, param)
+        if isinstance(src, HoistedInputSource):
+            art = scope.hoisted_artifacts.get(src.input_name)
+            if art is None:
+                raise WiringError(
+                    f"Missing flow argument {src.input_name!r} for {param.name!r}"
+                )
+            return await self.artifact_store.get(art, param)
+        if isinstance(src, OptionalScopeSource):
+            art = None
+            if src.producer_name is not None:
+                art = scope.named_artifacts.get(src.producer_name)
+            if art is None and src.domain_type is not None:
+                key = canonical_domain_key(src.domain_type)
+                slots = scope.domain_artifacts.get(key, {})
+                if slots:
+                    art = next(reversed(slots.values()))
+            return (
+                await self.artifact_store.get(art, param)
+                if art is not None
+                else _isolate_value(param.default)
+            )
+        raise WiringError(f"Unsupported binding source {src!r} for {param.name!r}")
+
     async def _resolve_args(
         self,
         vw: VertexWiring,
@@ -887,69 +895,13 @@ class Engine:
         args: list[Any] = []
         kwargs: dict[str, Any] = {}
         for binding in vw.bindings:
-            param = binding.param
-            src = binding.source
-            if override_pipe_name is not None and param.name == override_pipe_name:
-                if scope.last_artifact is None:
-                    raise WiringError(
-                        f"Missing loop carry-over value for {param.name!r}"
-                    )
-                val = await self.artifact_store.get(scope.last_artifact[0], param)
-            elif isinstance(src, BoundValueSource):
-                val = _isolate_value(src.value)
-            elif isinstance(src, PipeSource):
-                if scope.last_artifact is None:
-                    raise WiringError(
-                        f"Missing upstream pipe output for parameter {param.name!r}"
-                    )
-                val = await self.artifact_store.get(scope.last_artifact[0], param)
-            elif isinstance(src, DomainSource):
-                key = canonical_domain_key(src.domain_type)
-                slots = scope.domain_artifacts.get(key, {})
-                art = slots.get(src.producer_name)
-                if art is None and len(slots) == 1:
-                    art = next(iter(slots.values()))
-                if art is None:
-                    raise WiringError(
-                        f"Missing Domain artifact {src.domain_type!r} "
-                        f"for {param.name!r}"
-                    )
-                val = await self.artifact_store.get(art, param)
-            elif isinstance(src, ProducerNameSource):
-                art = scope.named_artifacts.get(src.producer_name)
-                if art is None:
-                    raise WiringError(
-                        f"Missing named artifact {src.producer_name!r} "
-                        f"for {param.name!r}"
-                    )
-                val = await self.artifact_store.get(art, param)
-            elif isinstance(src, HoistedInputSource):
-                art = scope.hoisted_artifacts.get(src.input_name)
-                if art is None:
-                    raise WiringError(
-                        f"Missing flow argument {src.input_name!r} for {param.name!r}"
-                    )
-                val = await self.artifact_store.get(art, param)
-            elif isinstance(src, OptionalScopeSource):
-                art = None
-                if src.producer_name is not None:
-                    art = scope.named_artifacts.get(src.producer_name)
-                if art is None and src.domain_type is not None:
-                    key = canonical_domain_key(src.domain_type)
-                    slots = scope.domain_artifacts.get(key, {})
-                    if slots:
-                        art = next(reversed(slots.values()))
-                val = (
-                    await self.artifact_store.get(art, param)
-                    if art is not None
-                    else _isolate_value(param.default)
-                )
-
-            if param.param_kind == inspect.Parameter.POSITIONAL_ONLY:
+            val = await self._resolve_binding(
+                binding, scope, override_pipe_name=override_pipe_name
+            )
+            if binding.param.param_kind == inspect.Parameter.POSITIONAL_ONLY:
                 args.append(val)
             else:
-                kwargs[param.name] = val
-
+                kwargs[binding.param.name] = val
         return tuple(args), kwargs
 
     async def _run_with_lifecycle(
@@ -1081,9 +1033,8 @@ class Engine:
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
         run_id: str,
-        try_mode: bool,
     ) -> Artifact[Any]:
-        eff_try = try_mode or spec.try_mode
+        eff_try = spec.try_mode
         result_port = (
             build_port_spec("return", wrap_result_annotation(spec.output.annotation))
             if eff_try
@@ -1128,9 +1079,8 @@ class Engine:
         scope: _RunScope,
         run_id: str,
         counter: _StepCounter,
-        try_mode: bool,
     ) -> Artifact[Any]:
-        eff_try = try_mode or spec.try_mode
+        eff_try = spec.try_mode
         sub_out_port = build_port_spec("return", spec.output.subflow_output_type)
         result_port = (
             build_port_spec(
@@ -1240,29 +1190,117 @@ class Engine:
             result_port=result_port,
         )
 
-    async def _execute_subflow_vertex(
+    async def _execute_scope_vertex(
         self,
-        vertex: SubflowVertex,
-        vw: VertexWiring,
+        vertex: ScopeVertex,
+        scope_plan: WiringPlan,
         scope: _RunScope,
         *,
         run_id: str,
         counter: _StepCounter,
         override_pipe_name: str | None = None,
     ) -> Artifact[Any]:
-        args, kwargs = await self._resolve_args(
-            vw, scope, override_pipe_name=override_pipe_name
+        exec_scope = scope.clone() if vertex.try_mode else scope
+        saved_hoisted = dict(exec_scope.hoisted_artifacts)
+        seeded_domains: list[tuple[Any, str]] = []
+        scope_name = vertex.name or vertex.body.name or "scope"
+        wrapped_ann = (
+            wrap_result_annotation(scope_plan.output_type) if vertex.try_mode else None
         )
-        return await self._run_subflow_spec(
-            vertex_id=vertex.id,
-            spec=vertex.spec,
-            args=args,
-            kwargs=kwargs,
-            scope=scope,
-            run_id=run_id,
-            counter=counter,
-            try_mode=vertex.try_mode,
+        try_port = (
+            build_port_spec(scope_name, wrapped_ann)
+            if wrapped_ann is not None
+            else _RESULT_PORT
         )
+
+        if vertex.bound_inputs:
+            hp_by_name = {hp.name: hp for hp in scope_plan.hoisted_params}
+            for k, val in vertex.bound_inputs.items():
+                if k == override_pipe_name:
+                    continue
+                port = hp_by_name.get(k) or build_port_spec(k, Any)
+                art = await self.artifact_store.put(
+                    _isolate_value(val),
+                    port,
+                    run_id=run_id,
+                    key=f"{vertex.id}:bound:{k}",
+                )
+                exec_scope.hoisted_artifacts[k] = art
+                if port.is_domain:
+                    d_key = canonical_domain_key(port.annotation)
+                    if not exec_scope.domain_artifacts.get(d_key):
+                        exec_scope.domain_artifacts[d_key] = {k: art}
+                        seeded_domains.append((d_key, k))
+
+        try:
+            body_art = await self._execute_graph(
+                vertex.body,
+                scope_plan,
+                exec_scope,
+                run_id=run_id,
+                counter=counter,
+                initial_override_pipe=override_pipe_name,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if vertex.try_mode:
+                err_art = await self._store_try_result(
+                    ok=False,
+                    error=exc,
+                    node_name=scope_name,
+                    run_id=run_id,
+                    key=f"{vertex.id}:{scope_name}",
+                    result_port=try_port,
+                )
+                scope.record_output(
+                    scope_name,
+                    err_art,
+                    try_port,
+                    effective_type=wrapped_ann,
+                    is_domain=is_domain_type(wrapped_ann),
+                )
+                return err_art
+            raise
+        finally:
+            if not vertex.try_mode:
+                exec_scope.hoisted_artifacts = saved_hoisted
+                for d_key, k in seeded_domains:
+                    if (d_key, k) not in exec_scope.written_domain:
+                        slots = exec_scope.domain_artifacts.get(d_key)
+                        if slots is not None and k in slots:
+                            slots.pop(k, None)
+                            if not slots:
+                                exec_scope.domain_artifacts.pop(d_key, None)
+
+        if vertex.try_mode:
+            inner_port = (
+                scope_plan.output_port
+                if scope_plan.output_port.annotation is not inspect.Parameter.empty
+                else (
+                    exec_scope.last_artifact[1]
+                    if exec_scope.last_artifact is not None
+                    else _ANY_PORT
+                )
+            )
+            ok_art = await self._wrap_try_success(
+                body_art,
+                inner_port,
+                node_name=scope_name,
+                run_id=run_id,
+                key=f"{vertex.id}:{scope_name}",
+                result_port=try_port,
+            )
+            scope.record_output(
+                scope_name,
+                ok_art,
+                try_port,
+                effective_type=wrapped_ann,
+                is_domain=is_domain_type(wrapped_ann),
+            )
+            return ok_art
+
+        return body_art
 
     async def _run_concurrent_tasks(
         self,
@@ -1306,17 +1344,6 @@ class Engine:
         counter: _StepCounter,
         override_pipe_name: str | None = None,
     ) -> Artifact[Any]:
-        par_try_port = (
-            build_port_spec(
-                "parallel",
-                vw.parallel_output_type
-                if vw.parallel_output_type is not inspect.Parameter.empty
-                else Result[Any],
-            )
-            if vertex.try_mode
-            else _RESULT_PORT
-        )
-
         async def _run_branch(
             branch: GraphSpec, bplan: WiringPlan
         ) -> tuple[Artifact[Any], _RunScope]:
@@ -1331,76 +1358,38 @@ class Engine:
             )
             return art, branch_scope
 
-        try:
-            results = await self._run_concurrent_tasks(
-                [
-                    _run_branch(b, bp)
-                    for b, bp in zip(vertex.branches, branch_plans, strict=True)
-                ]
-            )
-        except Exception as exc:
-            if vertex.try_mode:
-                err_art = await self._store_try_result(
-                    ok=False,
-                    error=exc,
-                    node_name="parallel",
-                    run_id=run_id,
-                    key=f"{vertex.id}:parallel",
-                    result_port=par_try_port,
-                )
-                scope.record_output(
-                    f"parallel_{vertex.id}",
-                    err_art,
-                    par_try_port,
-                    effective_type=par_try_port.annotation,
-                    is_domain=is_domain_type(par_try_port.annotation),
-                )
-                return err_art
-            raise
+        results = await self._run_concurrent_tasks(
+            [
+                _run_branch(b, bp)
+                for b, bp in zip(vertex.branches, branch_plans, strict=True)
+            ]
+        )
 
-        if not vertex.try_mode:
-            domain_branch_writers: dict[Any, list[tuple[int, str, Artifact[Any]]]] = {}
-            for b_idx, (_, bscope) in enumerate(results):
-                for k in bscope.written_named:
-                    scope.named_artifacts[k] = bscope.named_artifacts[k]
-                    scope.written_named.add(k)
-                for dk, pn in bscope.written_domain:
-                    domain_branch_writers.setdefault(dk, []).append(
-                        (b_idx, pn, bscope.domain_artifacts[dk][pn])
-                    )
-            for dk, entries in domain_branch_writers.items():
-                touched_branches = {b_idx for b_idx, _, _ in entries}
-                unique_prods = {pn for _, pn, _ in entries}
-                if len(touched_branches) == 1 and len(unique_prods) == 1:
-                    _, pn, art = entries[-1]
-                    scope.replace_domain_artifact(dk, pn, art)
-                else:
-                    for _, pn, art in entries:
-                        scope.domain_artifacts.setdefault(dk, {})[pn] = art
-                        scope.written_domain.add((dk, pn))
+        domain_branch_writers: dict[Any, list[tuple[int, str, Artifact[Any]]]] = {}
+        for b_idx, (_, bscope) in enumerate(results):
+            for k in bscope.written_named:
+                scope.named_artifacts[k] = bscope.named_artifacts[k]
+                scope.written_named.add(k)
+            for dk, pn in bscope.written_domain:
+                domain_branch_writers.setdefault(dk, []).append(
+                    (b_idx, pn, bscope.domain_artifacts[dk][pn])
+                )
+        for dk, entries in domain_branch_writers.items():
+            touched_branches = {b_idx for b_idx, _, _ in entries}
+            unique_prods = {pn for _, pn, _ in entries}
+            if len(touched_branches) == 1 and len(unique_prods) == 1:
+                _, pn, art = entries[-1]
+                scope.replace_domain_artifact(dk, pn, art)
+            else:
+                for _, pn, art in entries:
+                    scope.domain_artifacts.setdefault(dk, {})[pn] = art
+                    scope.written_domain.add((dk, pn))
 
         if vw.parallel_mode == "homogeneous":
             values = [
                 await self.artifact_store.get(art, bp.output_port)
                 for (art, _), bp in zip(results, branch_plans, strict=True)
             ]
-            if vertex.try_mode:
-                ok_art = await self._store_try_result(
-                    ok=True,
-                    value=values,
-                    node_name="parallel",
-                    run_id=run_id,
-                    key=f"{vertex.id}:parallel",
-                    result_port=par_try_port,
-                )
-                scope.record_output(
-                    f"parallel_{vertex.id}",
-                    ok_art,
-                    par_try_port,
-                    effective_type=par_try_port.annotation,
-                    is_domain=is_domain_type(par_try_port.annotation),
-                )
-                return ok_art
             agg_port = build_port_spec("parallel", vw.parallel_output_type)
             agg_art = await self.artifact_store.put(
                 values,
@@ -1412,25 +1401,7 @@ class Engine:
             return agg_art
 
         scope.last_artifact = None
-        last_art = results[-1][0]
-        if vertex.try_mode:
-            hetero_art = await self._wrap_try_success(
-                last_art,
-                branch_plans[-1].output_port,
-                node_name="parallel",
-                run_id=run_id,
-                key=f"{vertex.id}:parallel",
-                result_port=par_try_port,
-            )
-            scope.record_output(
-                f"parallel_{vertex.id}",
-                hetero_art,
-                par_try_port,
-                effective_type=par_try_port.annotation,
-                is_domain=is_domain_type(par_try_port.annotation),
-            )
-            return hetero_art
-        return last_art
+        return results[-1][0]
 
     async def _execute_map_vertex(
         self,
@@ -1447,194 +1418,104 @@ class Engine:
         if mapped_param is None:
             raise WiringError(f"MapVertex {vertex.id!r} missing mapped_param")
 
+        map_name = vertex.name or vertex.body.name or "map"
+        body_plan = plan.map_body_plans[vertex.id]
+
         if override_pipe_name == mapped_param.name and scope.last_artifact is not None:
             seq_art, seq_port = scope.last_artifact
-            items_raw = await self.artifact_store.get(seq_art, seq_port)
-        elif vertex.has_bound_sequence:
-            items_raw = vertex.bound_sequence
+        elif vw.mapped_from_hoisted is not None:
+            seq_art = scope.hoisted_artifacts[vw.mapped_from_hoisted]
+            seq_ann: Any = (
+                cast("Any", Sequence)[mapped_param.annotation]
+                if mapped_param.annotation not in (inspect.Parameter.empty, Any)
+                else Sequence[Any]
+            )
+            seq_port = next(
+                (hp for hp in plan.hoisted_params if hp.name == vw.mapped_from_hoisted),
+                None,
+            ) or build_port_spec(mapped_param.name, seq_ann)
+        elif scope.last_artifact is not None:
+            seq_art, seq_port = scope.last_artifact
         else:
-            if vw.mapped_from_hoisted is not None:
-                seq_art = scope.hoisted_artifacts[vw.mapped_from_hoisted]
-                seq_ann: Any = (
-                    cast("Any", Sequence)[mapped_param.annotation]
-                    if mapped_param.annotation not in (inspect.Parameter.empty, Any)
-                    else Sequence[Any]
-                )
-                seq_port = next(
-                    (
-                        hp
-                        for hp in plan.hoisted_params
-                        if hp.name == vw.mapped_from_hoisted
-                    ),
-                    None,
-                ) or build_port_spec(mapped_param.name, seq_ann)
-            elif scope.last_artifact is not None:
-                seq_art, seq_port = scope.last_artifact
-            else:
-                raise WiringError(
-                    f".map() on {vertex.spec.name!r} missing upstream sequence"
-                )
-            items_raw = await self.artifact_store.get(seq_art, seq_port)
+            raise WiringError(f".map() on {map_name!r} missing upstream sequence")
 
+        items_raw = await self.artifact_store.get(seq_art, seq_port)
         if not isinstance(items_raw, Iterable):
             raise TypeError(
-                f".map() on {vertex.spec.name!r} requires an Iterable, "
+                f".map() on {map_name!r} requires an Iterable, "
                 f"got {type(items_raw).__name__}"
             )
         items = list(items_raw)
 
-        base_args, base_kwargs = await self._resolve_args(
-            VertexWiring(
-                bindings=tuple(
-                    b for b in vw.bindings if b.param.name != mapped_param.name
-                )
-            ),
-            scope,
-            override_pipe_name=(
-                override_pipe_name if override_pipe_name != mapped_param.name else None
-            ),
+        non_mapped_override = (
+            override_pipe_name if override_pipe_name != mapped_param.name else None
         )
+        base_by_name = {
+            b.param.name: await self._resolve_binding(
+                b, scope, override_pipe_name=non_mapped_override
+            )
+            for b in vw.bindings
+            if b.param.name != mapped_param.name
+        }
 
-        raw_item_ann = (
-            vertex.spec.output.subflow_output_type
-            if vertex.spec.output.is_subflow
-            else vertex.spec.output.annotation
-        )
-        item_out = (
-            wrap_result_annotation(raw_item_ann)
-            if vertex.spec.try_mode
-            else raw_item_ann
-        )
-        item_out_port = (
-            build_port_spec("return", item_out)
-            if (vertex.spec.try_mode or vertex.spec.output.is_subflow)
-            else vertex.spec.output
-        )
+        item_out = body_plan.output_type
         list_ann: Any = (
-            list[item_out]  # type: ignore[valid-type]
+            cast("Any", list)[item_out]
             if item_out not in (inspect.Parameter.empty, Any)
             else list[Any]
         )
-        agg_ann = wrap_result_annotation(list_ann) if vertex.try_mode else list_ann
-        out_port = build_port_spec(vertex.spec.name, agg_ann)
-
-        body_graph = vertex.body_graph
-        body_plan = (
-            plan.map_body_plans.get(vertex.id) if body_graph is not None else None
-        )
+        out_port = build_port_spec(map_name, list_ann)
 
         async def _run_item(idx: int, item: Any) -> Any:
-            if body_graph is not None and body_plan is not None:
-                item_scope = scope.clone()
-                pos_iter = iter(base_args)
-                for p in vertex.spec.params:
-                    if p.name == mapped_param.name:
-                        val = _isolate_value(item)
-                    elif p.param_kind == inspect.Parameter.POSITIONAL_ONLY:
-                        val = _isolate_value(next(pos_iter))
-                    else:
-                        val = _isolate_value(base_kwargs[p.name])
-                    item_scope.hoisted_artifacts[
-                        p.name
-                    ] = await self.artifact_store.put(
-                        val,
-                        p,
-                        run_id=run_id,
-                        key=f"{vertex.id}[{idx}]:{p.name}",
-                    )
-                art = await self._execute_graph(
-                    body_graph,
-                    body_plan,
-                    item_scope,
-                    run_id=run_id,
-                    counter=counter,
-                )
-                return await self.artifact_store.get(art, body_plan.output_port)
-
-            counter.step(vertex.spec.name)
-            item_kwargs = {k: _isolate_value(v) for k, v in base_kwargs.items()}
-            if mapped_param.param_kind == inspect.Parameter.POSITIONAL_ONLY:
-                pos_iter = iter(base_args)
-                pos_args: list[Any] = []
-                for b in vw.bindings:
-                    if b.param.param_kind == inspect.Parameter.POSITIONAL_ONLY:
-                        if b.param.name == mapped_param.name:
-                            pos_args.append(_isolate_value(item))
-                        else:
-                            pos_args.append(_isolate_value(next(pos_iter)))
-                call_args = tuple(pos_args)
-            else:
-                call_args = tuple(_isolate_value(a) for a in base_args)
-                item_kwargs[mapped_param.name] = _isolate_value(item)
-
-            if vertex.spec.output.is_subflow:
-                art = await self._run_subflow_spec(
-                    vertex_id=f"{vertex.id}[{idx}]",
-                    spec=vertex.spec,
-                    args=call_args,
-                    kwargs=item_kwargs,
-                    scope=scope.clone(),
-                    run_id=run_id,
-                    counter=counter,
-                    try_mode=vertex.spec.try_mode,
-                )
-            else:
-                art = await self._run_node_spec(
-                    vertex_id=f"{vertex.id}[{idx}]",
-                    spec=vertex.spec,
-                    args=call_args,
-                    kwargs=item_kwargs,
-                    run_id=run_id,
-                    try_mode=vertex.spec.try_mode,
-                )
-            return await self.artifact_store.get(art, item_out_port)
-
-        try:
-            mapped_values = await self._run_concurrent_tasks(
-                [_run_item(i, item) for i, item in enumerate(items)]
+            item_scope = scope.clone()
+            item_art = await self.artifact_store.put(
+                _isolate_value(item),
+                mapped_param,
+                run_id=run_id,
+                key=f"{vertex.id}[{idx}]:{mapped_param.name}",
             )
-        except Exception as exc:
-            if vertex.try_mode:
-                err_art = await self._store_try_result(
-                    ok=False,
-                    error=exc,
-                    node_name=vertex.spec.name,
+            item_scope.hoisted_artifacts[mapped_param.name] = item_art
+            if mapped_param.is_domain:
+                item_scope.replace_domain_artifact(
+                    canonical_domain_key(mapped_param.annotation),
+                    mapped_param.name,
+                    item_art,
+                )
+            for b in vw.bindings:
+                if b.param.name == mapped_param.name:
+                    continue
+                item_scope.hoisted_artifacts[
+                    b.param.name
+                ] = await self.artifact_store.put(
+                    _isolate_value(base_by_name[b.param.name]),
+                    b.param,
                     run_id=run_id,
-                    key=f"{vertex.id}:map",
-                    result_port=out_port,
+                    key=f"{vertex.id}[{idx}]:{b.param.name}",
                 )
-                scope.record_output(
-                    vertex.spec.name,
-                    err_art,
-                    out_port,
-                    effective_type=agg_ann,
-                    is_domain=is_domain_type(agg_ann),
-                )
-                return err_art
-            raise
-
-        out_val: Any = (
-            Result(
-                ok=True,
-                value=mapped_values,
-                error=None,
-                node_name=vertex.spec.name,
+            art = await self._execute_graph(
+                vertex.body,
+                body_plan,
+                item_scope,
+                run_id=run_id,
+                counter=counter,
             )
-            if vertex.try_mode
-            else mapped_values
+            return await self.artifact_store.get(art, body_plan.output_port)
+
+        mapped_values = await self._run_concurrent_tasks(
+            [_run_item(i, item) for i, item in enumerate(items)]
         )
         agg_art = await self.artifact_store.put(
-            out_val,
+            mapped_values,
             out_port,
             run_id=run_id,
             key=f"{vertex.id}:map",
         )
         scope.record_output(
-            vertex.spec.name,
+            map_name,
             agg_art,
             out_port,
-            effective_type=agg_ann,
-            is_domain=is_domain_type(agg_ann),
+            effective_type=list_ann,
+            is_domain=is_domain_type(list_ann),
         )
         return agg_art
 
@@ -1699,37 +1580,16 @@ class Engine:
         body_plan = plan.loop_plans[vertex.id]
         carry_port = plan.loop_carry_port.get(vertex.id)
         carry_param = plan.loop_carry_param.get(vertex.id)
-        loop_scope = scope.clone() if vertex.try_mode else scope
         loop_art: Artifact[Any] = ValueArtifact(value=None)
         override_entry: str | None = override_pipe_name
-        saved_hoisted = dict(loop_scope.hoisted_artifacts)
+        saved_hoisted = dict(scope.hoisted_artifacts)
 
-        async def _run_loop() -> Artifact[Any]:
-            nonlocal loop_art, override_entry
-            if override_entry is None and vertex.initial_kwargs:
-                entry_vw = body_plan.vertex_wiring.get(vertex.body.entry_id)
-                port_by_name = (
-                    {b.param.name: b.param for b in entry_vw.bindings}
-                    if entry_vw is not None
-                    else {}
-                )
-                for k, val in vertex.initial_kwargs.items():
-                    hp = (
-                        carry_port
-                        if (k == carry_param and carry_port is not None)
-                        else (port_by_name.get(k) or build_port_spec(k, Any))
-                    )
-                    loop_scope.hoisted_artifacts[k] = await self.artifact_store.put(
-                        _isolate_value(val),
-                        hp,
-                        run_id=run_id,
-                        key=f"{vertex.id}:init:{k}",
-                    )
+        try:
             for iter_idx in range(vertex.max_steps):
                 loop_art = await self._execute_graph(
                     vertex.body,
                     body_plan,
-                    loop_scope,
+                    scope,
                     run_id=run_id,
                     counter=counter,
                     initial_override_pipe=override_entry,
@@ -1743,70 +1603,17 @@ class Engine:
                 ):
                     break
                 if iter_idx + 1 < vertex.max_steps and carry_param is not None:
-                    loop_scope.hoisted_artifacts[carry_param] = loop_art
-                    loop_scope.last_artifact = (loop_art, body_plan.output_port)
+                    scope.hoisted_artifacts[carry_param] = loop_art
+                    scope.last_artifact = (loop_art, body_plan.output_port)
                     if carry_port is not None and carry_port.is_domain:
                         d_key = canonical_domain_key(carry_port.annotation)
-                        loop_scope.replace_domain_artifact(d_key, carry_param, loop_art)
+                        scope.replace_domain_artifact(d_key, carry_param, loop_art)
                     override_entry = carry_param
-            return loop_art
-
-        loop_name = vertex.body.name or "loop"
-        wrapped_ann = (
-            wrap_result_annotation(body_plan.output_port.annotation)
-            if vertex.try_mode
-            else None
-        )
-        loop_try_port = (
-            build_port_spec(loop_name, wrapped_ann)
-            if wrapped_ann is not None
-            else _RESULT_PORT
-        )
-
-        def _record_loop_try(res_art: Artifact[Any]) -> None:
-            scope.record_output(
-                loop_name,
-                res_art,
-                loop_try_port,
-                effective_type=wrapped_ann,
-                is_domain=is_domain_type(wrapped_ann),
-            )
-
-        try:
-            try:
-                final_art = await _run_loop()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                if vertex.try_mode:
-                    res_art = await self._store_try_result(
-                        ok=False,
-                        error=exc,
-                        node_name=loop_name,
-                        run_id=run_id,
-                        key=f"{vertex.id}:loop",
-                        result_port=loop_try_port,
-                    )
-                    _record_loop_try(res_art)
-                    return res_art
-                raise
         finally:
-            loop_scope.hoisted_artifacts = saved_hoisted
+            scope.hoisted_artifacts = saved_hoisted
 
-        if vertex.try_mode:
-            res_art = await self._wrap_try_success(
-                final_art,
-                body_plan.output_port,
-                node_name=loop_name,
-                run_id=run_id,
-                key=f"{vertex.id}:loop",
-                result_port=loop_try_port,
-            )
-            _record_loop_try(res_art)
-            return res_art
-
-        scope.last_artifact = (final_art, body_plan.output_port)
-        return final_art
+        scope.last_artifact = (loop_art, body_plan.output_port)
+        return loop_art
 
     async def _execute_graph(
         self,
@@ -1818,89 +1625,6 @@ class Engine:
         counter: _StepCounter,
         initial_override_pipe: str | None = None,
     ) -> Artifact[Any]:
-        exec_scope = scope.clone() if graph.try_mode else scope
-        try:
-            art = await self._execute_graph_inner(
-                graph,
-                plan,
-                exec_scope,
-                run_id=run_id,
-                counter=counter,
-                initial_override_pipe=initial_override_pipe,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            if graph.try_mode:
-                err_art = await self._store_try_result(
-                    ok=False,
-                    error=exc,
-                    node_name=graph.name or "flow",
-                    run_id=run_id,
-                    key=f"flow:{graph.entry_id}",
-                    result_port=plan.output_port,
-                )
-                scope.record_output(
-                    graph.name or "flow",
-                    err_art,
-                    plan.output_port,
-                    effective_type=plan.output_port.annotation,
-                    is_domain=plan.output_port.is_domain,
-                )
-                return err_art
-            raise
-
-        if graph.try_mode:
-            inner_port = (
-                exec_scope.last_artifact[1]
-                if exec_scope.last_artifact is not None
-                else _ANY_PORT
-            )
-            ok_art = await self._wrap_try_success(
-                art,
-                inner_port,
-                node_name=graph.name or "flow",
-                run_id=run_id,
-                key=f"flow:{graph.entry_id}",
-                result_port=plan.output_port,
-            )
-            scope.record_output(
-                graph.name or "flow",
-                ok_art,
-                plan.output_port,
-                effective_type=plan.output_port.annotation,
-                is_domain=plan.output_port.is_domain,
-            )
-            return ok_art
-        return art
-
-    async def _execute_graph_inner(
-        self,
-        graph: GraphSpec,
-        plan: WiringPlan,
-        scope: _RunScope,
-        *,
-        run_id: str,
-        counter: _StepCounter,
-        initial_override_pipe: str | None = None,
-    ) -> Artifact[Any]:
-        if graph.bound_inputs:
-            for k, val in graph.bound_inputs.items():
-                if initial_override_pipe == k:
-                    continue
-                port = _find_bound_input_port(graph, plan, k)
-                art = await self.artifact_store.put(
-                    _isolate_value(val),
-                    port,
-                    run_id=run_id,
-                    key=f"bound_input:{graph.entry_id}:{k}",
-                )
-                scope.hoisted_artifacts[k] = art
-                if port.is_domain:
-                    d_key = canonical_domain_key(port.annotation)
-                    if not scope.domain_artifacts.get(d_key):
-                        scope.domain_artifacts[d_key] = {k: art}
-
         next_edges: dict[str, str] = {}
         route_edges: dict[str, RouteTransition] = {}
         back_edges: dict[str, list[tuple[int, BackEdgeTransition]]] = {}
@@ -1921,7 +1645,7 @@ class Engine:
         while cur_id is not None:
             vertex = graph.vertices[cur_id]
 
-            if not isinstance(vertex, LoopVertex):
+            if not isinstance(vertex, (LoopVertex, ScopeVertex)):
                 counter.step(_vertex_name(vertex))
             vw = plan.vertex_wiring.get(cur_id, VertexWiring())
 
@@ -1930,23 +1654,35 @@ class Engine:
                     vw, scope, override_pipe_name=override_pipe_on_next
                 )
                 override_pipe_on_next = None
-                last_art = await self._run_node_spec(
-                    vertex_id=vertex.id,
-                    spec=vertex.spec,
-                    args=args,
-                    kwargs=kwargs,
-                    run_id=run_id,
-                    try_mode=vertex.try_mode,
-                )
-                eff_port = vertex.spec.output
-                eff_try = vertex.try_mode or vertex.spec.try_mode
+                if vertex.spec.output.is_subflow:
+                    last_art = await self._run_subflow_spec(
+                        vertex_id=vertex.id,
+                        spec=vertex.spec,
+                        args=args,
+                        kwargs=kwargs,
+                        scope=scope,
+                        run_id=run_id,
+                        counter=counter,
+                    )
+                    raw_out_type = vertex.spec.output.subflow_output_type
+                else:
+                    last_art = await self._run_node_spec(
+                        vertex_id=vertex.id,
+                        spec=vertex.spec,
+                        args=args,
+                        kwargs=kwargs,
+                        run_id=run_id,
+                    )
+                    raw_out_type = vertex.spec.output.annotation
                 eff_type = (
-                    wrap_result_annotation(eff_port.annotation)
-                    if eff_try
-                    else eff_port.annotation
+                    wrap_result_annotation(raw_out_type)
+                    if vertex.spec.try_mode
+                    else raw_out_type
                 )
                 rec_port = (
-                    build_port_spec(vertex.spec.name, eff_type) if eff_try else eff_port
+                    build_port_spec(vertex.spec.name, eff_type)
+                    if (vertex.spec.try_mode or vertex.spec.output.is_subflow)
+                    else vertex.spec.output
                 )
                 eff_domain = is_domain_type(eff_type)
                 out_domain_key = canonical_domain_key(eff_type) if eff_domain else None
@@ -1966,42 +1702,16 @@ class Engine:
                     is_domain=eff_domain,
                     replace_domain=refined_domain,
                 )
-            elif isinstance(vertex, SubflowVertex):
-                last_art = await self._execute_subflow_vertex(
+            elif isinstance(vertex, ScopeVertex):
+                last_art = await self._execute_scope_vertex(
                     vertex,
-                    vw,
+                    plan.scope_plans[vertex.id],
                     scope,
                     run_id=run_id,
                     counter=counter,
                     override_pipe_name=override_pipe_on_next,
                 )
                 override_pipe_on_next = None
-                eff_try = vertex.try_mode or vertex.spec.try_mode
-                eff_sub_type = (
-                    wrap_result_annotation(vertex.spec.output.subflow_output_type)
-                    if eff_try
-                    else vertex.spec.output.subflow_output_type
-                )
-                sub_port = build_port_spec(vertex.spec.name, eff_sub_type)
-                sub_domain_key = (
-                    canonical_domain_key(eff_sub_type) if sub_port.is_domain else None
-                )
-                refined_sub_domain = sub_domain_key is not None and any(
-                    b.param.is_domain
-                    and (
-                        canonical_domain_key(b.param.annotation) == sub_domain_key
-                        or is_type_compatible(eff_sub_type, b.param.annotation)
-                    )
-                    for b in vw.bindings
-                )
-                scope.record_output(
-                    vertex.spec.name,
-                    last_art,
-                    sub_port,
-                    effective_type=eff_sub_type,
-                    is_domain=sub_port.is_domain,
-                    replace_domain=refined_sub_domain,
-                )
             elif isinstance(vertex, ParallelVertex):
                 last_art = await self._execute_parallel_vertex(
                     vertex,
@@ -2068,7 +1778,7 @@ class Engine:
                             plan,
                             edge.to_id,
                             scope.last_artifact[1].annotation,
-                            allow_non_entry_fallback=True,
+                            bound_names=plan.bound_names,
                         )
                         if ambig:
                             raise WiringError(

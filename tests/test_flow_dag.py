@@ -693,384 +693,157 @@ def test_l1_loop_carry_order_independence_and_disambiguation() -> None:
     assert par_ambig.bind(b=10)(1) == 43  # iter1: (1+1)+20=22; iter2: (22+1)+20=43
 
 
-def test_map_try_and_parallel_try_pipe_to_recover() -> None:
-    @node
-    def boom(x: int) -> int:
-        if x < 0:
-            raise ValueError(f"neg:{x}")
-        return x * 10
+def _par(*steps: Any, name: str = "parallel") -> Flow[Any]:
+    bgs = tuple(s.graph if isinstance(s, Flow) else s._to_flow().graph for s in steps)
+    return Flow.from_graph(
+        GraphSpec({"p1": ParallelVertex("p1", bgs)}, (), "p1", ("p1",), name)
+    )
+
+
+@node
+def _inc(x: int) -> int:
+    return x + 1
+
+
+@node
+def _boom(x: int) -> int:
+    if x < 0:
+        raise ValueError(f"neg:{x}")
+    return x * 10
+
+
+@node
+def _mk_ord(x: int, oid: str = "o1") -> Order:
+    return Order(order_id=oid, amount=float(x))
+
+
+def test_scope_try_compositions_node_names_and_nested_try() -> None:
+    def_ord, mk_b = Order(order_id="def", amount=7.0), _mk_ord.bind(oid="o2")
 
     @node
-    def make_items(flag: str) -> list[int]:
-        return [2, -3] if flag == "fail" else [2, 4]
+    def fmt(res: Result[Any]) -> str:
+        v = res.unwrap() if res.ok else res.error
+        return f"{'ok' if res.ok else 'err'}:{res.node_name}:{v}"
 
     @node
-    def recover_list(res: Result[list[int]]) -> str:
-        if res.ok:
-            return f"ok:{res.unwrap()}"
-        assert isinstance(res.error, ValueError)
-        return f"err:{res.node_name}:{res.error}"
+    def rec_list(res: Result[list[int]]) -> str:
+        v = res.unwrap() if res.ok else res.error
+        return f"{'ok' if res.ok else 'err'}:{res.node_name}:{v}"
 
     @node
-    def recover_wrong(res: Result[str]) -> str:
-        return res.unwrap()
+    def read_ord(cs: Result[Any], o: Order = def_ord) -> tuple[bool, float]:
+        return cs.ok, o.amount
 
-    @node
-    def recover_any(res: Result[Any]) -> str:
-        if res.ok:
-            return f"ok:{res.node_name}:{res.unwrap()}"
-        assert isinstance(res.error, RuntimeError)
-        return f"err:{res.node_name}:{res.error}"
+    bg = _boom._to_flow().graph
+    cs_g = GraphSpec(
+        bg.vertices, bg.transitions, bg.entry_id, bg.output_vertex_ids, "cs"
+    )
+    stry = Flow.from_graph(cs_g).try_()
+    assert "[try]" in stry.to_mermaid() and (stry >> fmt)(3) == "ok:cs:30"
+    assert (double >> stry >> fmt)(-1) == "err:cs:neg:-2"
+    assert ([stry, _mk_ord.bind(oid="p")] >> read_ord)(-1) == (False, -1.0)
+    assert ((double >> _boom).try_() >> fmt)(-2) == "err:double>>_boom:neg:-4"
+    assert ((double >> _boom).try_() >> fmt)(2) == "ok:double>>_boom:40"
 
-    # 1. boom.map().try_() >> recover (direct, upstream-piped, and Flow.map().try_())
-    direct_map_try = boom.map().try_() >> recover_list
-    assert direct_map_try([2, -1]) == "err:boom:neg:-1"
-    assert direct_map_try([2, 4]) == "ok:[20, 40]"
-    assert asyncio.run(direct_map_try.arun([2, -1])) == "err:boom:neg:-1"
-    assert asyncio.run(direct_map_try.arun([2, 4])) == "ok:[20, 40]"
+    rmap = _boom.map().try_() >> rec_list
+    assert rmap([2, -1]) == "err:_boom:neg:-1"
+    assert (_inc.map() >> rmap)([1, -4]) == "err:_boom:neg:-3"
+    assert asyncio.run(rmap.arun([2, 4])) == "ok:_boom:[20, 40]"
+    f_rmap = (double >> _boom).map().try_() >> rec_list
+    assert f_rmap([1, -2]) == "err:double>>_boom:neg:-4"
 
-    piped_map_try = make_items >> boom.map().try_() >> recover_list
-    assert piped_map_try("fail") == "err:boom:neg:-3"
-    assert piped_map_try("ok") == "ok:[20, 40]"
-
-    flow_map_try = (double >> boom).map().try_() >> recover_list
-    assert flow_map_try([1, -2]) == "err:double>>boom:neg:-4"
-    assert flow_map_try([1, 2]) == "ok:[20, 40]"
-
-    # 2. Homogeneous ParallelVertex.try_() >> recover_list
-    @node
-    def ok_a(x: int) -> int:
-        return x + 1
-
-    @node
-    def ok_b(x: int) -> int:
-        return x * 10
-
-    @node
-    def boom_b(x: int) -> int:
-        raise ValueError(f"boom_b:{x}")
-
-    def _parallel_flow(*branches: Any, name: str = "par") -> Flow[Any]:
-        return Flow.from_graph(
-            GraphSpec(
-                vertices={
-                    "p1": ParallelVertex(
-                        id="p1",
-                        branches=tuple(
-                            b.graph if isinstance(b, Flow) else b._to_flow().graph
-                            for b in branches
-                        ),
-                    )
-                },
-                transitions=(),
-                entry_id="p1",
-                output_vertex_ids=("p1",),
-                name=name,
-            )
-        )
-
-    homo_err = _parallel_flow(ok_a, boom_b).try_() >> recover_list
-    homo_ok = _parallel_flow(ok_a, ok_b).try_() >> recover_list
-    assert homo_err(5) == "err:parallel:boom_b:5"
-    assert homo_ok(5) == "ok:[6, 50]"
-    assert asyncio.run(homo_err.arun(5)) == "err:parallel:boom_b:5"
-    assert asyncio.run(homo_ok.arun(5)) == "ok:[6, 50]"
-
+    phg = _par(double, add_ten, name="hg").try_() >> rec_list
+    phet = _par(double, to_string, name="het").try_() >> fmt
+    assert (_par(add_ten, _boom).try_() >> rec_list)(-1) == "err:parallel:neg:-1"
+    assert asyncio.run(phg.arun(5)) == "ok:hg:[10, 15]"
     with pytest.raises(WiringError, match="Cannot pipe output"):
-        _ = _parallel_flow(ok_a, ok_b).try_() >> recover_wrong
-
-    # 3. Heterogeneous ParallelVertex.try_() >> recover_any
-    @node
-    def ok_int(x: int) -> int:
-        return x + 2
+        _ = _par(double, add_ten).try_() >> add_ten
+    assert (_par(to_string, _boom).try_() >> fmt)(-2) == "err:parallel:neg:-2"
+    assert asyncio.run(phet.arun(4)) == "ok:het:result:4"
 
     @node
-    def ok_str(x: int) -> str:
-        return f"str:{x * 3}"
+    def use_hetero_ord(res: Result[Order]) -> float:
+        return res.unwrap().amount
 
     @node
-    def boom_str(x: int) -> str:
-        raise RuntimeError(f"boom_str:{x}")
+    def use_homo_ord(res: Result[list[Order]]) -> list[float]:
+        return [o.amount for o in res.unwrap()]
 
-    hetero_err = _parallel_flow(ok_int, boom_str).try_() >> recover_any
-    hetero_ok = _parallel_flow(ok_int, ok_str).try_() >> recover_any
-    assert hetero_err(4) == "err:parallel:boom_str:4"
-    assert hetero_ok(4) == "ok:parallel:str:12"
-    assert asyncio.run(hetero_err.arun(4)) == "err:parallel:boom_str:4"
-    assert asyncio.run(hetero_ok.arun(4)) == "ok:parallel:str:12"
+    assert (_par(to_string, _mk_ord).try_() >> use_hetero_ord)(15) == 15.0
+    assert (_par(_mk_ord, mk_b).try_() >> use_homo_ord)(4) == [4.0, 4.0]
+    p_fail = _par(_mk_ord.bind(x=99), _boom.bind(x=-1))
+    p_ok = _par(_mk_ord.bind(x=99), double.bind(x=2))
+    assert (mk_b.bind(x=1) >> p_fail.try_() >> read_ord)() == (False, 1.0)
+    assert (p_ok.try_() >> read_ord)() == (True, 7.0)
+    assert loop(_boom, max_steps=2).try_()(-1).node_name == "loop(_boom*2)"
+
+    for nested in (_boom.try_()._to_flow().try_(), _boom._to_flow().try_().try_()):
+        assert (nested >> fmt)(-1).startswith("ok:")
+        assert isinstance(Engine().run(nested, -1).unwrap().error, ValueError)
+        assert Engine().run(nested, 3).unwrap().unwrap() == 30
 
 
-def test_bound_predicates_on_loop_and_back_edge() -> None:
-    @node
-    def inc(x: int) -> int:
-        return x + 1
-
-    @node
-    def until_limit(val: int, limit: int, seen: list[int]) -> bool:
-        seen.append(val)
-        return len(seen) == 1 and val >= limit
-
-    @node
-    async def async_until_limit(val: int, /, limit: int, seen: list[int]) -> bool:
-        seen.append(val)
-        return len(seen) == 1 and val >= limit
+def test_scope_bind_lexical_scoping_and_loop_disambiguation() -> None:
+    zero_ord = Order(order_id="d", amount=0.0)
+    bound_ord = Order(order_id="b", amount=10.0)
 
     @node
-    def while_below(val: int, limit: int, seen: list[int]) -> bool:
-        seen.append(val)
-        return len(seen) == 1 and val < limit
+    def add_outer_x(val: int, x: int = 0) -> int:
+        return val + x
 
-    tpl_until: list[int] = []
-    loop_flow = loop(inc, max_steps=10, until=until_limit.bind(limit=3, seen=tpl_until))
-    assert loop_flow(0) == 3
-    assert loop_flow.run(0) == 3
-    assert asyncio.run(loop_flow.arun(1)) == 3
-    assert tpl_until == []
+    base = _inc >> double
+    assert base.bind() is base and (add_ten.bind(x=90) >> base.bind(x=2))() == 6
+    piped_after = base.bind(x=2) >> add_outer_x
+    assert list(inspect.signature(piped_after).parameters) == ["x"]
+    assert piped_after(10) == 16
 
-    tpl_async_until: list[int] = []
-    async_loop_flow = loop(
-        inc, max_steps=10, until=async_until_limit.bind(limit=4, seen=tpl_async_until)
-    )
-    assert asyncio.run(async_loop_flow.arun(0)) == 4
-    assert tpl_async_until == []
-
-    tpl_when: list[int] = []
-    base = inc._to_flow().graph
-    cyclic = base.with_back_edge(
-        base.entry_id,
-        base.entry_id,
-        when=while_below.bind(limit=3, seen=tpl_when),
-    )
-    assert Engine().run(cyclic, 0) == 3
-    assert asyncio.run(Engine().arun(cyclic, 0)) == 3
-    assert tpl_when == []
-
-
-def test_mutable_bind_and_default_parameter_isolation() -> None:
-    from pydantic import BaseModel
+    outer_k, inner_k = node(lambda: 999, name="k"), node(lambda: 40, name="k")
 
     @node
-    def append_a(buf: list[str]) -> list[str]:
-        buf.append("a")
-        return list(buf)
+    def use_k(v: Any = 0, *, k: int) -> tuple[Any, int]:
+        return v, k
+
+    assert (outer_k >> use_k._to_flow().bind(k=10) >> use_k)() == ((999, 10), 999)
+    assert (outer_k >> (use_k >> inner_k >> use_k).bind(k=10))()[1] == 40
 
     @node
-    def append_b(buf: list[str]) -> list[str]:
-        buf.append("b")
-        return list(buf)
+    def read_cfg(cfg: Order) -> float:
+        return cfg.amount
 
     @node
-    def collect(items: list[list[str]]) -> list[list[str]]:
-        return items
-
-    # 1. Parallel branches isolate mutable .bind(buf=...) and Flow.bind(buf=...)
-    shared = ["init"]
-    par_node_bound = [append_a.bind(buf=shared), append_b.bind(buf=shared)] >> collect
-    assert par_node_bound() == [["init", "a"], ["init", "b"]]
-    assert asyncio.run(par_node_bound.arun()) == [["init", "a"], ["init", "b"]]
-    assert shared == ["init"]
-
-    par_flow_bound = ([append_a, append_b] >> collect).bind(buf=shared)
-    assert par_flow_bound() == [["init", "a"], ["init", "b"]]
-    assert asyncio.run(par_flow_bound.arun()) == [["init", "a"], ["init", "b"]]
-    assert shared == ["init"]
-
-    # 2. Repeated flow.run() and direct node.bind()() isolate mutable values
-    bound_node = append_a.bind(buf=shared)
-    assert bound_node() == ["init", "a"]
-    assert bound_node() == ["init", "a"]
-    assert asyncio.run(bound_node.arun()) == ["init", "a"]
-    bound_flow = bound_node._to_flow()
-    assert bound_flow.run() == ["init", "a"]
-    assert bound_flow.run() == ["init", "a"]
-    assert shared == ["init"]
-
-    # 3. Repeated loop(...).bind(...) runs (both carry param and non-carry constant)
-    @node
-    def push_len(buf: list[int]) -> list[int]:
-        buf.append(len(buf))
-        return list(buf)
-
-    tpl_carry = [10]
-    carry_loop = loop(push_len, max_steps=2).bind(buf=tpl_carry)
-    assert carry_loop() == [10, 1, 2]
-    assert carry_loop() == [10, 1, 2]
-    assert asyncio.run(carry_loop.arun()) == [10, 1, 2]
-    assert tpl_carry == [10]
+    def inner_ord(v: float) -> Order:
+        return Order(order_id="in", amount=v + 5.0)
 
     @node
-    def step_with_buf(x: int, buf: dict[str, list[int]]) -> int:
-        buf["seen"].append(x)
-        return x + len(buf["seen"])
+    def check_ord(v: float, o: Order = zero_ord) -> tuple[float, float]:
+        return v, o.amount
 
-    tpl_dict = {"seen": [99]}
-    const_loop = loop(step_with_buf, max_steps=2).bind(x=0, buf=tpl_dict)
-    assert const_loop() == 4  # iter1: seen=[99,0]->2; iter2: seen=[99,2]->4
-    assert const_loop() == 4
-    assert asyncio.run(const_loop.arun()) == 4
-    assert tpl_dict == {"seen": [99]}
-
-    # 4. Hoisted default parameter isolation in Engine.arun / Flow.run
-    tpl_hoist_default = [1]
+    bread = read_cfg._to_flow().bind(cfg=bound_ord)
+    assert (bread >> check_ord)() == (10.0, 0.0)
+    assert (_mk_ord.bind(x=999) >> bread >> check_ord)() == (10.0, 999.0)
+    idom = (read_cfg >> inner_ord >> read_cfg).bind(cfg=bound_ord)
+    assert (_mk_ord.bind(x=999) >> idom)() == 15.0
 
     @node
-    def mutate_hoist_default(items: list[int] = tpl_hoist_default) -> list[int]:
-        items.append(99)
-        return list(items)
-
-    hoist_flow = mutate_hoist_default._to_flow()
-    assert hoist_flow.run() == [1, 99]
-    assert asyncio.run(hoist_flow.arun()) == [1, 99]
-    assert tpl_hoist_default == [1]
-
-    # 5. OptionalScopeSource default isolation (partial conditional branch + Domain)
-    tpl_opt_tags = ["base"]
-
-    class OptNote(BaseModel):
-        tags: list[str]
-
-    tpl_opt_domain = OptNote(tags=["dom"])
-
-    @node
-    def decide(flag: str) -> str:
-        return flag
-
-    @node
-    def emit_opt_tags() -> list[str]:
-        return ["branch"]
-
-    @node
-    def emit_opt_note() -> OptNote:
-        return OptNote(tags=["taken"])
-
-    @node
-    def skip_branch() -> str:
-        return "skip"
-
-    @node
-    def join_opt_tags(emit_opt_tags: list[str] = tpl_opt_tags) -> list[str]:
-        emit_opt_tags.append("joined")
-        return list(emit_opt_tags)
-
-    @node
-    def join_opt_note(note: OptNote = tpl_opt_domain) -> list[str]:
-        note.tags.append("after")
-        return list(note.tags)
-
-    opt_named_flow = decide >> {"yes": emit_opt_tags, ...: skip_branch} >> join_opt_tags
-    assert opt_named_flow("no") == ["base", "joined"]
-    assert asyncio.run(opt_named_flow.arun("no")) == ["base", "joined"]
-    assert opt_named_flow("yes") == ["branch", "joined"]
-    assert tpl_opt_tags == ["base"]
-
-    opt_dom_flow = decide >> {"yes": emit_opt_note, ...: skip_branch} >> join_opt_note
-    assert opt_dom_flow("no") == ["dom", "after"]
-    assert asyncio.run(opt_dom_flow.arun("no")) == ["dom", "after"]
-    assert opt_dom_flow("yes") == ["taken", "after"]
-    assert tpl_opt_domain == OptNote(tags=["dom"])
-
-    # 6. Dynamic subflow default isolation
-    tpl_sub_default = [5]
-
-    @node
-    def inner_mut_default(buf: list[int] = tpl_sub_default) -> int:
-        buf.append(1)
-        return sum(buf)
-
-    @node
-    def subflow_with_default() -> Flow[int]:
-        return inner_mut_default._to_flow()
-
-    assert subflow_with_default.run() == 6
-    assert asyncio.run(subflow_with_default.arun()) == 6
-    assert tpl_sub_default == [5]
-
-
-def test_map_vertex_as_loop_and_back_edge_entry() -> None:
-    @node
-    def inc(x: int) -> int:
-        return x + 1
-
-    @node
-    def double_all(items: list[int]) -> list[int]:
-        return [i * 2 for i in items]
-
-    @node
-    def add_k(x: int, k: int) -> int:
+    def add_xk(x: int, k: int) -> int:
+        if x < 0:
+            raise ValueError("neg")
         return x + k
 
-    # LoopVertex with MapVertex entry: unbound, outer-bound, and closed inner-bound
-    assert (inc.map() * 2)([1, 2]) == [3, 4]
-    assert asyncio.run((inc.map() * 2).arun([1, 2])) == [3, 4]
-    assert ((inc.map()) * 2).bind(x=[1, 2])() == [3, 4]
-    assert loop(inc.map(), max_steps=2).bind(x=[1, 2])() == [3, 4]
-    assert ((inc.map().bind(x=[1, 2])) * 2)() == [2, 3]
-    assert asyncio.run(((inc.map().bind(x=[1, 2])) * 2).arun()) == [2, 3]
-
-    # Multi-step loop starting at MapVertex
-    assert ((inc.map() >> double_all) * 2)([1, 2]) == [10, 14]
-    assert asyncio.run(
-        ((add_k.map(over="x") >> double_all) * 2).bind(k=3).arun([1, 2])
-    ) == [22, 26]
-
-    # BackEdgeTransition targeting MapVertex entry (single-vertex and multi-vertex)
-    g_single = inc.map().graph
-    cyc_single = g_single.with_back_edge(
-        g_single.entry_id,
-        g_single.entry_id,
-        when=lambda vals: vals[0] < 4,
-    )
-    assert Engine().run(cyc_single, [1, 2]) == [4, 5]
-    assert asyncio.run(Engine().arun(cyc_single, [1, 2])) == [4, 5]
-
-    g_multi = (inc.map() >> double_all).graph
-    cyc_multi = g_multi.with_back_edge(
-        g_multi.output_vertex_ids[0],
-        g_multi.entry_id,
-        when=lambda vals: vals[0] < 10,
-    )
-    assert Engine().run(cyc_multi, [1, 2]) == [10, 14]
-    assert asyncio.run(Engine().arun(cyc_multi, [1, 2])) == [10, 14]
+    with pytest.raises(WiringError, match="Ambiguous loop carry"):
+        loop(add_xk, max_steps=3).bind(x=1, k=10)
+    assert loop(add_xk, max_steps=3).bind(k=10).bind(x=1)() == 31
+    t_bound = (loop(add_xk, max_steps=3).try_()).bind(k=10)
+    assert t_bound(1).unwrap() == 31 and t_bound.bind(x=1)().unwrap() == 31
+    assert t_bound(-5).ok is False
+    assert (loop(_inc, max_steps=2) * 3).bind(x=1)() == 7
+    assert (loop(_inc, max_steps=2).bind(x=1) * 3)() == 3
+    ploop = add_ten >> (_inc * 2)
+    assert ploop.run(0) == 12 and ploop.try_().run(0).unwrap() == 12
+    assert ploop.bind(x=0).run() == 12
 
 
-def test_bound_var_kwargs_propagation_and_collision_guard() -> None:
-    @node
-    def fmt_kw(x: int, **kw: Any) -> str:
-        kw["meta"].append(x)
-        tags = ",".join(f"{k}={v}" for k, v in sorted(kw.items()) if k != "meta")
-        return f"{x}:{tags}:{kw['meta']}"
-
-    @node
-    async def async_fmt_kw(x: int, **kw: Any) -> str:
-        return f"async:{x}:{kw['tag']}"
-
-    tpl_meta = [0]
-    bound = fmt_kw.bind(tag="hi", meta=tpl_meta)
-
-    # Extra **kwargs preserved across Node(), run(), arun(), Flow, and MapVertex
-    assert bound(1) == "1:tag=hi:[0, 1]"
-    assert bound.run(2) == "2:tag=hi:[0, 2]"
-    assert asyncio.run(bound.arun(3)) == "3:tag=hi:[0, 3]"
-    assert (double >> bound)(4) == "8:tag=hi:[0, 8]"
-    assert asyncio.run((double >> bound).arun(4)) == "8:tag=hi:[0, 8]"
-    assert bound.map()([5, 6]) == ["5:tag=hi:[0, 5]", "6:tag=hi:[0, 6]"]
-    assert tpl_meta == [0]
-
-    async_bound = async_fmt_kw.bind(tag="gpu")
-    assert async_bound.run(7) == "async:7:gpu"
-    assert asyncio.run(async_bound.arun(7)) == "async:7:gpu"
-
-    # Runtime **kwargs colliding with bound kwargs raises TypeError
-    with pytest.raises(TypeError, match="multiple values for bound keyword"):
-        bound(1, tag="override")
-
-    fully_bound = fmt_kw.bind(x=9, tag="hi", meta=tpl_meta)
-    assert fully_bound() == "9:tag=hi:[0, 9]"
-    with pytest.raises(TypeError, match="multiple values for bound keyword"):
-        fully_bound(x=10)
-
-
-def test_mutable_defaults_basemodel_and_tuple_isolation() -> None:
+def test_mutable_bind_and_default_deep_isolation() -> None:
     from typing import NamedTuple
 
     from pydantic import BaseModel
@@ -1080,388 +853,153 @@ def test_mutable_defaults_basemodel_and_tuple_isolation() -> None:
 
     class PairNT(NamedTuple):
         tags: list[str]
-        count: int
 
-    default_bag = Bag()
-    default_list: list[int] = []
+    shared, def_dict, def_bag, def_list = ["init"], {"s": 1}, Bag(), []
+    opt_bag, raw_nt, def_tup = Bag(items=[5]), PairNT(tags=["seed"]), (["t"], 1)
 
     @node
-    def push_list_default(
-        x: int, scale: int = 1, buf: list[int] = default_list
-    ) -> list[int]:
-        buf.append(x * scale)
+    def push_tag(buf: list[str], tag: str = "a") -> list[str]:
+        buf.append(tag)
         return list(buf)
 
     @node
-    def push_bag_default(x: int, bag: Bag = default_bag) -> list[int]:
+    def push_defs(
+        x: int,
+        buf: list[int] = def_list,
+        bag: Bag = def_bag,
+        d: dict[str, int] = def_dict,
+    ) -> Bag:
+        buf.append(x)
         bag.items.append(x)
-        return list(bag.items)
-
-    # Direct Node(), bound Node(), Flow.run(), and Flow.arun() isolate mutable defaults
-    assert push_list_default(1) == [1]
-    assert push_list_default(2) == [2]
-    scaled_push = push_list_default.bind(scale=10)
-    assert scaled_push(3) == [30]
-    assert scaled_push(4) == [40]
-    assert push_list_default._to_flow().run(5) == [5]
-    assert asyncio.run(push_list_default._to_flow().arun(6)) == [6]
-    assert default_list == []
-
-    assert push_bag_default(1) == [1]
-    assert push_bag_default(2) == [2]
-    assert push_bag_default._to_flow().run(3) == [3]
-    assert asyncio.run(push_bag_default._to_flow().arun(4)) == [4]
-    assert default_bag.items == []
-
-    # tuple and NamedTuple mutables isolated across parallel branches and .bind()
-    @node
-    def mut_tup_a(pair: tuple[list[str], int]) -> list[str]:
-        pair[0].append("a")
-        return list(pair[0])
+        d["s"] += x
+        return Bag(items=[*buf, *bag.items, d["s"]])
 
     @node
-    def mut_tup_b(pair: tuple[list[str], int]) -> list[str]:
-        pair[0].append("b")
-        return list(pair[0])
+    def mut_nt(
+        p: PairNT, tag: str = "a", t: tuple[list[str], int] = def_tup
+    ) -> list[str]:
+        p.tags.append(tag)
+        t[0].append(tag)
+        return [*p.tags, *t[0]]
+
+    par_list = _par(push_tag, push_tag.bind(tag="b")).bind(buf=shared)
+    assert par_list() == [["init", "a"], ["init", "b"]]
+    assert asyncio.run(par_list.arun()) == [["init", "a"], ["init", "b"]]
+    assert loop(push_tag, max_steps=2).bind(buf=shared)() == ["init", "a", "a"]
+    assert push_tag.bind(buf=shared)() == ["init", "a"] and shared == ["init"]
+    assert push_defs(1).items == [1, 1, 2]
+    assert asyncio.run(push_defs._to_flow().arun(2)).items == [2, 2, 3]
+    assert def_list == [] and def_bag.items == [] and def_dict == {"s": 1}
+    par_nt = _par(mut_nt, mut_nt.bind(tag="b")).bind(p=raw_nt)
+    assert par_nt() == [["seed", "a", "t", "a"], ["seed", "b", "t", "b"]]
+    assert raw_nt.tags == ["seed"] and def_tup == (["t"], 1)
 
     @node
-    def mut_nt_a(pair: PairNT) -> list[str]:
-        pair.tags.append("a")
-        return list(pair.tags)
+    def join_opt(b: Bag = opt_bag) -> list[int]:
+        b.items.append(1)
+        return list(b.items)
 
     @node
-    def mut_nt_b(pair: PairNT) -> list[str]:
-        pair.tags.append("b")
-        return list(pair.tags)
+    def sub_def() -> Flow[Bag]:
+        return push_defs.bind(x=9)._to_flow()
+
+    arms_b = {"result:1": push_defs.bind(x=5), ...: to_string.bind(x=0)}
+    opt_flow = to_string >> arms_b >> join_opt
+    assert opt_flow(0) == [5, 1] and opt_flow(1) == [5, 5, 6, 1]
+    assert opt_bag.items == [5] and sub_def.run().items == [9, 9, 10]
+
+
+def test_codex_fixes_varargs_bind_predicates_generics_and_domain_joins() -> None:
+    import collections.abc
+    import typing
+
+    from streamlet.wiring import is_type_compatible
 
     @node
-    def emit_nt() -> PairNT:
-        return PairNT(tags=["upstream"], count=1)
+    def fmt_kw(x: int, *args: int, **kw: Any) -> dict[str, Any]:
+        kw.setdefault("meta", []).append(x)
+        return {"x": x, "args": args, "kw": dict(kw)}
+
+    tpl_meta = [0]
+    bkw = fmt_kw.bind(tag="hi", kw="nk", args="na", meta=tpl_meta)
+    assert bkw(1, 2)["args"] == (2,) and (double >> bkw)(4)["x"] == 8
+    assert bkw.run(3)["kw"] == {"tag": "hi", "kw": "nk", "args": "na", "meta": [0, 3]}
+    assert [d["x"] for d in bkw.map()([5, 6])] == [5, 6] and tpl_meta == [0]
+    with pytest.raises(TypeError, match="multiple values for bound keyword"):
+        bkw(1, tag="override")
+
+    l_list, l_dict = getattr(typing, "List"), getattr(typing, "Dict")  # noqa: B009
+    for s, t in (
+        (l_list[int], l_list),
+        (l_dict[str, int], l_dict),
+        (list[int], collections.abc.Sequence),
+        (list[int], collections.abc.Iterable),
+        (dict[str, int], collections.abc.Mapping),
+    ):
+        assert is_type_compatible(s, t)
+    for s, t in ((list[int], list[str]), (list[int], dict), (bool, int)):
+        assert not is_type_compatible(s, t)
 
     @node
-    def collect_pairs(items: list[list[str]]) -> list[list[str]]:
-        return items
+    async def pred(val: int, /, lim: int, seen: list[int], lt: bool = False) -> bool:
+        seen.append(val)
+        return len(seen) == 1 and (val < lim if lt else val >= lim)
 
-    raw_tuple = (["seed"], 1)
-    tup_par = [mut_tup_a, mut_tup_b] >> collect_pairs
-    assert tup_par(raw_tuple) == [["seed", "a"], ["seed", "b"]]
-    assert tup_par.bind(pair=raw_tuple)() == [["seed", "a"], ["seed", "b"]]
-    assert tup_par.bind(pair=raw_tuple)() == [["seed", "a"], ["seed", "b"]]
-    assert raw_tuple == (["seed"], 1)
-
-    raw_nt = PairNT(tags=["seed"], count=2)
-    nt_par = [mut_nt_a, mut_nt_b] >> collect_pairs
-    assert nt_par(raw_nt) == [["seed", "a"], ["seed", "b"]]
-    assert nt_par.bind(pair=raw_nt)() == [["seed", "a"], ["seed", "b"]]
-    assert (emit_nt >> [mut_nt_a, mut_nt_b] >> collect_pairs)() == [
-        ["upstream", "a"],
-        ["upstream", "b"],
-    ]
-    assert raw_nt.tags == ["seed"]
-
-
-def test_loop_non_entry_carry_over() -> None:
-    from pydantic import BaseModel
-
-    class CounterState(BaseModel):
-        s: int
-
-    class InternalTag(BaseModel):
-        delta: int
-
-    @node
-    def emit_marker() -> str:
-        return "m"
-
-    @node
-    def refine_counter(state: CounterState, emit_marker: str) -> CounterState:
-        return CounterState(s=state.s + len(emit_marker))
-
-    @node
-    def refine_int(x: int, emit_marker: str) -> int:
-        return x + len(emit_marker)
-
-    @node
-    def make_internal() -> InternalTag:
-        return InternalTag(delta=2)
-
-    @node
-    def refine_with_internal(state: CounterState, tag: InternalTag) -> CounterState:
-        return CounterState(s=state.s + tag.delta)
-
-    # Non-entry Domain carry-over under * n, .bind(), and loop(..., until=...)
-    dom_mul = (emit_marker >> refine_counter) * 3
-    assert dom_mul(CounterState(s=0)) == CounterState(s=3)
-    assert dom_mul.bind(state=CounterState(s=10))() == CounterState(s=13)
-    assert loop(
-        emit_marker >> refine_counter,
-        max_steps=5,
-        until=lambda c: c.s >= 2,
-    )(CounterState(s=0)) == CounterState(s=2)
-
-    # Non-entry hoisted carrier carry-over
-    int_mul = (emit_marker >> refine_int) * 3
-    assert int_mul(10) == 13
-    assert int_mul.bind(x=20)() == 23
-
-    # Internal Domain producer inside loop body is excluded from external carry lookup
-    with_internal = (make_internal >> refine_with_internal) * 3
-    assert with_internal(CounterState(s=1)) == CounterState(s=7)
-
-
-def test_try_mode_graph_piping_and_domain_void_conditional_join() -> None:
-    from pydantic import BaseModel
-
-    @node
-    def may_fail_double(v: int) -> int:
-        if v < 0:
-            raise ValueError(f"neg:{v}")
-        return v * 2
-
-    @node
-    def format_try(res: Result[int]) -> str:
-        return f"ok:{res.unwrap()}" if res.ok else f"err:{res.error}"
-
-    @node
-    def add_one(x: int) -> int:
-        return x + 1
-
-    @node
-    def merge_try_and_plain(tg: Result[int], add_one: int) -> tuple[str, int]:
-        label = f"ok:{tg.unwrap()}" if tg.ok else f"err:{tg.error}"
-        return label, add_one
-
-    base_g = may_fail_double._to_flow().graph
-    try_g = GraphSpec(
-        vertices=base_g.vertices,
-        transitions=base_g.transitions,
-        entry_id=base_g.entry_id,
-        output_vertex_ids=base_g.output_vertex_ids,
-        name="tg",
-        try_mode=True,
+    seen_p: list[int] = []
+    assert (
+        asyncio.run(
+            loop(_inc, max_steps=9, until=pred.bind(lim=3, seen=seen_p)).arun(0)
+        )
+        == 3
     )
+    assert (
+        loop(_inc, max_steps=9, until=_inc >> node(lambda v: v >= 5, name="g5"))(0) == 4
+    )
+    bg = _inc._to_flow().graph
+    cyc_g = bg.with_back_edge(
+        bg.entry_id, bg.entry_id, when=pred.bind(lim=3, seen=seen_p, lt=True)
+    )
+    assert Engine().run(cyc_g, 0) == 3 and seen_p == []
 
-    # [P1-6]: GraphSpec(..., try_mode=True) preserved across >> and inside [...]
-    left_piped = Flow.from_graph(try_g) >> format_try
-    assert left_piped(3) == "ok:6"
-    assert left_piped(-2) == "err:neg:-2"
-
-    right_piped = double >> Flow.from_graph(try_g) >> format_try
-    assert right_piped(3) == "ok:12"
-    assert right_piped(-1) == "err:neg:-2"
-
-    in_parallel = [Flow.from_graph(try_g), add_one] >> merge_try_and_plain
-    assert in_parallel(v=4, x=10) == ("ok:8", 11)
-    assert in_parallel(v=-3, x=10) == ("err:neg:-3", 11)
-
-    # [P1-8]: Domain | None conditional join hoists downstream carrier cleanly
-    class BranchDomain(BaseModel):
-        v: int
-
-    default_dom = BranchDomain(v=1)
-
-    @node
-    def choose_arm(x: int) -> str:
-        return "a" if x > 0 else "b"
-
-    @node
-    def mk_domain() -> BranchDomain:
-        return BranchDomain(v=10)
+    def_dom, seed0 = Order(order_id="d", amount=1.0), Order(order_id="c", amount=0.0)
 
     @node
     def nop_void() -> None:
         return None
 
     @node
-    def finish_join(x: int, dom: BranchDomain = default_dom) -> int:
-        return x + dom.v
+    def finish_join(x: int, dom: Order = def_dom) -> float:
+        return x + dom.amount
 
-    joined_flow = choose_arm >> {"a": mk_domain, "b": nop_void} >> finish_join
-    assert list(inspect.signature(joined_flow).parameters) == ["x"]
-    assert joined_flow(5) == 15
-    assert joined_flow(-5) == -4
-
-
-def test_bind_varargs_varkwargs_names_and_parallel_try_domain_isolation() -> None:
-    from pydantic import BaseModel
-
-    # [WaveB-P1-3]: Node.bind(kw=..., args=...) matching *args / **kw param names
-    @node
-    def var_fn(x: int, *args: int, **kw: Any) -> dict[str, Any]:
-        return {"x": x, "args": args, "kw": kw}
-
-    bound_var = var_fn.bind(kw="hi", args="yo")
-    expected_single = {"x": 1, "args": (), "kw": {"kw": "hi", "args": "yo"}}
-    assert bound_var.run(1) == expected_single
-    assert asyncio.run(bound_var.arun(1)) == expected_single
-    assert bound_var(1, 2, 3) == {
-        "x": 1,
-        "args": (2, 3),
-        "kw": {"kw": "hi", "args": "yo"},
-    }
-    assert (double >> bound_var)(4) == {
-        "x": 8,
-        "args": (),
-        "kw": {"kw": "hi", "args": "yo"},
-    }
-
-    # [WaveB-P1-5]: ParallelVertex.try_() registers Result[Domain] & isolates branches
-    class ItemScore(BaseModel):
-        s: int
-
-    class PolicyState(BaseModel):
-        v: int
-
-    default_policy = PolicyState(v=7)
-
-    @node
-    def mk_str(x: int) -> str:
-        return f"s:{x}"
-
-    @node
-    def mk_score_a(x: int) -> ItemScore:
-        return ItemScore(s=x * 3)
-
-    @node
-    def mk_score_b(x: int) -> ItemScore:
-        return ItemScore(s=x + 2)
-
-    @node
-    def marker() -> str:
-        return "m"
-
-    @node
-    def use_hetero_res(res: Result[ItemScore], marker: str) -> str:
-        return f"{marker}:{res.unwrap().s}"
-
-    @node
-    def use_homo_res(res: Result[list[ItemScore]], marker: str) -> str:
-        return f"{marker}:{[item.s for item in res.unwrap()]}"
-
-    def _par(*branches: Any, name: str = "par") -> Flow[Any]:
-        return Flow.from_graph(
-            GraphSpec(
-                vertices={
-                    "p1": ParallelVertex(
-                        id="p1",
-                        branches=tuple(b._to_flow().graph for b in branches),
-                    )
-                },
-                transitions=(),
-                entry_id="p1",
-                output_vertex_ids=("p1",),
-                name=name,
-            )
-        )
-
-    hetero_dom = _par(mk_str, mk_score_a).try_() >> marker >> use_hetero_res
-    assert list(inspect.signature(hetero_dom).parameters) == ["x"]
-    assert hetero_dom(5) == "m:15"
-
-    homo_dom = _par(mk_score_a, mk_score_b).try_() >> marker >> use_homo_res
-    assert list(inspect.signature(homo_dom).parameters) == ["x"]
-    assert homo_dom(4) == "m:[12, 6]"
-
-    @node
-    def seed_policy() -> PolicyState:
-        return PolicyState(v=1)
-
-    @node
-    def mutate_policy() -> PolicyState:
-        return PolicyState(v=999)
-
-    @node
-    def fail_branch() -> int:
-        raise RuntimeError("branch-boom")
-
-    @node
-    def ok_branch() -> int:
-        return 42
-
-    @node
-    def read_seeded(res: Result[Any], p: PolicyState) -> tuple[bool, int]:
-        return res.ok, p.v
-
-    @node
-    def read_unseeded(
-        res: Result[Any],
-        p: PolicyState = default_policy,
-        mutate_policy: PolicyState | None = None,
-    ) -> tuple[bool, int, PolicyState | None]:
-        return res.ok, p.v, mutate_policy
-
-    par_fail = _par(mutate_policy, fail_branch, name="pf")
-    par_ok = _par(mutate_policy, ok_branch, name="pok")
-
-    assert (seed_policy >> par_fail.try_() >> read_seeded)() == (False, 1)
-
-    unseeded_fail = par_fail.try_() >> read_unseeded
-    unseeded_ok = par_ok.try_() >> read_unseeded
-    assert list(inspect.signature(unseeded_fail).parameters) == ["p", "mutate_policy"]
-    assert unseeded_fail() == (False, 7, None)
-    assert unseeded_ok() == (True, 7, None)
-
-
-def test_route_join_domain_refinement_inside_loop_and_double_try_graph() -> None:
-    from pydantic import BaseModel
-
-    # #117 Section 3: route-join Domain refinement inside loop updates slot each step
-    class CycleState(BaseModel):
-        n: int
-
-    @node
-    def classify_state(state: CycleState) -> str:
-        return "even" if state.n % 2 == 0 else "odd"
-
-    @node
-    def bump_even(state: CycleState) -> CycleState:
-        return CycleState(n=state.n + 1)
-
-    @node
-    def bump_odd(state: CycleState) -> CycleState:
-        return CycleState(n=state.n + 2)
-
-    @node
-    def relay_state(state: CycleState) -> CycleState:
-        return state
-
-    routed_loop = loop(
-        classify_state >> {"even": bump_even, "odd": bump_odd} >> relay_state,
-        max_steps=3,
+    joined = (
+        to_string
+        >> {"result:5": _mk_ord.bind(x=10, oid="a"), ...: nop_void}
+        >> finish_join
     )
-    assert routed_loop(CycleState(n=0)) == CycleState(n=5)
-    assert routed_loop.bind(state=CycleState(n=0))() == CycleState(n=5)
-
-    # [WaveB-P2-1]: double try_mode (GraphSpec(try_mode=True) wrapping single fn.try_())
-    @node
-    def may_err(x: int) -> int:
-        if x < 0:
-            raise ValueError("inner-boom")
-        return x * 2
+    assert list(inspect.signature(joined).parameters) == ["x"]
+    assert joined(5) == 15.0 and joined(-5) == -4.0
 
     @node
-    def id_outer(res: Result[Result[int]]) -> Result[Result[int]]:
-        return res
+    def classify(s: Order) -> str:
+        return "even" if int(s.amount) % 2 == 0 else "odd"
 
-    bg = may_err.try_()._to_flow().graph
-    double_try_g = GraphSpec(
-        vertices=bg.vertices,
-        transitions=bg.transitions,
-        entry_id=bg.entry_id,
-        output_vertex_ids=bg.output_vertex_ids,
-        name="dtg",
-        try_mode=True,
+    @node
+    def bump_ord(s: Order, delta: float = 1.0) -> Order:
+        return Order(order_id=s.order_id, amount=s.amount + delta)
+
+    arms = {"even": bump_ord, "odd": bump_ord.bind(delta=2.0)}
+    rbody = classify >> arms >> bump_ord.bind(delta=0.0)
+    rloop, rg = loop(rbody, max_steps=3), rbody.graph
+    assert rloop(seed0).amount == 5.0 and rloop.bind(s=seed0)().amount == 5.0
+    rcyc = rg.with_back_edge(
+        rg.output_vertex_ids[0], rg.entry_id, when=lambda s: s.amount < 5
     )
+    assert Engine().run(rcyc, seed0).amount == 5.0
 
-    direct_err = Engine().run(double_try_g, -1)
-    piped_err = (Flow.from_graph(double_try_g) >> id_outer).run(-1)
-    for out in (direct_err, piped_err):
-        assert isinstance(out, Result) and out.ok is True
-        inner = out.unwrap()
-        assert isinstance(inner, Result) and inner.ok is False
-        assert isinstance(inner.error, ValueError)
+    @node
+    def consume_par(s: Order, to_string: str) -> str:
+        return f"{to_string}:{int(s.amount)}"
 
-    direct_ok = Engine().run(double_try_g, 3)
-    piped_ok = (Flow.from_graph(double_try_g) >> id_outer).run(3)
-    assert direct_ok.unwrap().unwrap() == 6
-    assert piped_ok.unwrap().unwrap() == 6
+    assert (
+        _mk_ord.bind(x=1) >> [classify >> arms, to_string.bind(x=1)] >> consume_par
+    )() == "result:1:3"

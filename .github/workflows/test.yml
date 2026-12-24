@@ -2,9 +2,9 @@ name: Tests
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [ main ]
   pull_request:
-    branches: [ main, develop ]
+    branches: [ main ]
   workflow_dispatch:
   workflow_call:
 
@@ -49,9 +49,12 @@ jobs:
         restore-keys: |
           ${{ runner.os }}-pdm-${{ matrix.python-version }}-
 
+    - name: Check lockfile
+      run: pdm lock --check
+
     - name: Install dependencies
       run: |
-        pdm install -G dev
+        pdm sync -G dev --clean
 
     - name: Run quality gates
       run: |

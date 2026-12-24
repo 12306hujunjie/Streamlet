@@ -1,21 +1,20 @@
 [project]
 name = "streamlet-py"
-version = "1.0.1"
+version = "2.0.0b1"
 description = "A powerful Python framework for building declarative, concurrent data processing workflows"
 authors = [
     {name = "12306hujunjie", email = "545512690@qq.com"},
 ]
 dependencies = [
-    "dependency-injector>=4.48.1",
-    "func-timeout>=4.3.5",
     "pydantic>=2.11.7",
+    "tenacity>=9.0.0",
 ]
 requires-python = ">=3.10"
 readme = "README.md"
 license = {file = "LICENSE"}
 keywords = ["workflow", "data-processing", "concurrent", "declarative", "pipeline"]
 classifiers = [
-    "Development Status :: 5 - Production/Stable",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
@@ -60,20 +59,32 @@ target-version = "py310"
 
 [tool.ruff.lint]
 select = [
-    "E",  # pycodestyle errors
-    "W",  # pycodestyle warnings
-    "F",  # pyflakes
-    "I",  # isort
-    "B",  # flake8-bugbear
-    "C4", # flake8-comprehensions
-    "UP", # pyupgrade
+    "E",      # pycodestyle errors
+    "W",      # pycodestyle warnings
+    "F",      # pyflakes
+    "I",      # isort
+    "B",      # flake8-bugbear
+    "C4",     # flake8-comprehensions
+    "C901",   # mccabe complexity
+    "UP",     # pyupgrade
+    "RUF100", # unused noqa directives
+    "SIM",    # flake8-simplify
+    "ASYNC",  # flake8-async
+    "D",      # pydocstyle
 ]
 ignore = [
-    "C901",   # 复杂度控制 - 某些函数确实需要较高复杂度
-    "F405",   # 星号导入可能未定义名称 - 测试工具模块使用
-    "F403",   # 星号导入无法检测未使用导入 - 测试工具模块使用
-    "B011",   # assert False的使用 - 测试代码中的合理用法
+    "D105",   # Missing docstring in magic method
+    "D107",   # Missing docstring in __init__
 ]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["D", "F403", "F405", "B011", "C901"]
 
 [tool.ruff.format]
 quote-style = "double"
@@ -83,35 +94,29 @@ line-ending = "auto"
 # MyPy configuration
 [tool.mypy]
 python_version = "3.10"
-warn_return_any = true
-warn_unused_configs = true
-disallow_untyped_defs = true
-disallow_incomplete_defs = true
-check_untyped_defs = true
-disallow_untyped_decorators = true
-no_implicit_optional = true
-warn_redundant_casts = true
-warn_unused_ignores = true
-warn_no_return = true
+strict = true
 warn_unreachable = true
-strict_equality = true
+warn_unused_configs = true
 show_error_codes = true
 
 # Pytest configuration
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_test_loop_scope = "function"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
 addopts = "-v --tb=short"
 
+# Coverage configuration
+[tool.coverage.run]
+branch = true
 
-# 过滤警告
-filterwarnings = [
-    "ignore::DeprecationWarning",
-    "ignore::PendingDeprecationWarning",
-]
+[tool.coverage.report]
+fail_under = 95
+precision = 2
 
 # Bandit configuration
 [tool.bandit]

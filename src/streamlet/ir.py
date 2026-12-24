@@ -351,7 +351,8 @@ def _contains_depends(tp: Any, seen: set[int] | None = None) -> bool:
         tp is inspect.Parameter.empty
         or tp is Any
         or tp is None
-        or isinstance(tp, (str, ForwardRef, type))
+        or isinstance(tp, (str, ForwardRef))
+        or (not isinstance(tp, types.GenericAlias) and isinstance(tp, type))
     ):
         return False
     visited = seen if seen is not None else set()
@@ -404,11 +405,11 @@ def is_subflow_annotation(tp: Any) -> tuple[bool, Any]:
 
 
 def _safe_issubclass(sub: Any, sup: Any) -> bool:
-    if not isinstance(sub, type):
+    if isinstance(sub, types.GenericAlias) or not isinstance(sub, type):
         return False
     if isinstance(sup, tuple):
         return any(_safe_issubclass(sub, item) for item in sup)
-    if not isinstance(sup, type):
+    if isinstance(sup, types.GenericAlias) or not isinstance(sup, type):
         return False
     try:
         return issubclass(sub, sup)

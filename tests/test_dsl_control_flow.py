@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import types
 from dataclasses import dataclass
 from typing import Any
 
@@ -29,6 +30,10 @@ class _CustomBaseExit(BaseException):
     pass
 
 
+class _GenericExc(Exception):
+    __class_getitem__ = classmethod(types.GenericAlias)
+
+
 class _ResultPayload(BaseModel):
     n: int
 
@@ -49,16 +54,19 @@ class _RevalidatingResultBox:
 
 
 async def test_parallel_concurrency_barrier_fail_fast_and_zero_deepcopy() -> None:
-    barrier = asyncio.Barrier(2)
+    a_ready = asyncio.Event()
+    b_ready = asyncio.Event()
 
     @node
     async def branch_a(x: int) -> int:
-        await barrier.wait()
+        a_ready.set()
+        await b_ready.wait()
         return x + 1
 
     @node
     async def branch_b(x: int) -> int:
-        await barrier.wait()
+        b_ready.set()
+        await a_ready.wait()
         return x * 2
 
     @node
@@ -1268,3 +1276,56 @@ def test_r1b_nested_fallback_defaults_and_reserved_bound_err() -> None:
         "1:None",
         "2:None",
     ]
+
+
+def test_py310_generic_alias_fallback_and_retry_guards() -> None:
+    @node
+    def fail_items(items: list[int]) -> int:
+        raise ValueError(f"bad:{len(items)}")
+
+    @node
+    def recover_with_items_and_err(items: list[int], err: ValueError) -> str:
+        return f"{items}:{err}"
+
+    @node
+    def recover_items_only(items: list[int]) -> str:
+        return f"items:{items}"
+
+    assert (fail_items | recover_with_items_and_err).run(items=[1, 2]) == (
+        "[1, 2]:bad:2"
+    )
+    assert (fail_items | recover_items_only).run(items=[3, 4]) == "items:[3, 4]"
+
+    @node
+    def fail_payload(err: Any) -> str:
+        raise ValueError("boom")
+
+    @node
+    def recover_generic_exc(err: _GenericExc[int]) -> str:
+        return f"payload:{err}"
+
+    @node
+    def recover_generic_exc_union(err: _GenericExc[int] | ValueError) -> str:
+        return f"union:{err}"
+
+    no_val_engine = Engine(use_defaults=False)
+    assert (
+        no_val_engine.run(fail_payload | recover_generic_exc, err="raw")
+        == "payload:raw"
+    )
+    assert (
+        no_val_engine.run(fail_payload | recover_generic_exc_union, err="raw")
+        == "union:raw"
+    )
+
+    bad_retry: Any = (list[int],)
+    with pytest.raises(
+        TypeError, match="retry_on must contain only Exception subclasses"
+    ):
+        RetryPolicy(retry_on=bad_retry)
+
+    bad_generic_exc: Any = (_GenericExc[int],)
+    with pytest.raises(
+        TypeError, match="retry_on must contain only Exception subclasses"
+    ):
+        RetryPolicy(retry_on=bad_generic_exc)

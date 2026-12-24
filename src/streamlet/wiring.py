@@ -5,6 +5,7 @@ from __future__ import annotations
 import collections.abc
 import graphlib
 import inspect
+import types
 import typing
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
@@ -323,7 +324,16 @@ def _merge_union_types(types_seq: Sequence[Any]) -> Any:
     unique = _dedupe_types(types_seq)
     if len(unique) == 1:
         return unique[0]
-    return cast("Any", Union)[unique]
+    try:
+        return cast("Any", Union)[unique]
+    except TypeError:
+        stripped = _dedupe_types([unwrap_annotated(tp) for tp in unique])
+        if len(stripped) == 1:
+            return stripped[0]
+        try:
+            return cast("Any", Union)[stripped]
+        except TypeError:
+            return Any
 
 
 def _list_type(elem: Any) -> Any:
@@ -364,7 +374,11 @@ def _extract_exception_types(annotation: Any) -> tuple[type[Exception], ...] | N
     if _is_empty_or_top(annotation):
         return None
     base = unwrap_annotated(annotation)
-    if isinstance(base, type) and issubclass(base, Exception):
+    if (
+        not isinstance(base, types.GenericAlias)
+        and isinstance(base, type)
+        and issubclass(base, Exception)
+    ):
         return (base,)
     if not is_union_origin(get_origin(base)):
         return None
@@ -376,7 +390,10 @@ def _extract_exception_types(annotation: Any) -> tuple[type[Exception], ...] | N
     if not non_none:
         return None
     if not all(
-        isinstance(arm, type) and issubclass(arm, Exception) for arm in non_none
+        not isinstance(arm, types.GenericAlias)
+        and isinstance(arm, type)
+        and issubclass(arm, Exception)
+        for arm in non_none
     ):
         return None
     return tuple(non_none)

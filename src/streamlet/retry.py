@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import types
 from dataclasses import dataclass
 from typing import Any
 
@@ -117,7 +118,7 @@ def _validate_exception_types(exception_types: Any) -> None:
     invalid_types = [
         exc_type
         for exc_type in exception_types
-        if isinstance(exc_type, bool)
+        if isinstance(exc_type, (bool, types.GenericAlias))
         or not isinstance(exc_type, type)
         or not issubclass(exc_type, Exception)
     ]

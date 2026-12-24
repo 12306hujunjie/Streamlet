@@ -1,37 +1,69 @@
-"""Comprehensive unit tests for @node, Node, validation, retry, and timeout."""
+"""Tests for @node, Node/Flow declarative binding, validation, Result, and metadata."""
 
 from __future__ import annotations
 
-import asyncio
-import contextvars
-import gc
+import functools
 import inspect
+import logging
 import pickle
-import threading
-import time
-import warnings
-from dataclasses import dataclass
-from typing import Any
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
+    Generator,
+    Iterator,
+)
+from dataclasses import FrozenInstanceError, dataclass
+from typing import Annotated, Any, Literal, TypedDict
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from streamlet import (
+    Depends,
     Engine,
+    Flow,
     Node,
-    NodeRetryExhaustedException,
-    NodeTimeoutException,
+    NodeValidationError,
     Result,
-    RetryConfig,
-    UserBusinessException,
-    ValidationInputException,
-    ValidationOutputException,
+    RetryPolicy,
     WiringError,
+    loop,
     node,
+    safe,
 )
+from streamlet.plugins import (
+    ArtifactRef,
+    FlowGraph,
+    InMemoryStore,
+    TaskContext,
+    TaskSpec,
+    ValidationMiddleware,
+)
+from tests.conftest import UserProfile
 
 
-def test_node_decorator_forms_and_validation() -> None:
+class _PayloadTD(TypedDict):
+    id: str
+    count: int
+
+
+# Module-level node used to verify module-level @node ignores caller locals
+@node
+def _mod_level_forward(val: _ModGhostType) -> int:  # type: ignore[name-defined] # noqa: F821
+    return int(val)
+
+
+@node
+def _mod_level_ok(x: int) -> int:
+    return x + 1
+
+
+def test_node_decorator_forms_tags_retry_timeout_and_metadata() -> None:
+    def plain(x: int) -> int:
+        """Plain docstring."""
+        return x + 4
+
     @node
     def bare(x: int) -> int:
         return x + 1
@@ -40,53 +72,87 @@ def test_node_decorator_forms_and_validation() -> None:
     def empty_factory(x: int) -> int:
         return x + 2
 
-    @node(name="custom", tags="gpu", retry=2, timeout=5.0)
+    @node(name="custom", tags=" gpu ", retry=2, timeout=5.0)
     def configured(x: int) -> int:
         return x + 3
 
-    def plain(x: int) -> int:
-        return x + 4
-
-    wrapped = node(plain, name="wrapped_plain")
+    wrapped = node(plain, name="wrapped_plain", tags=["cpu", "avx2"])
 
     assert isinstance(bare, Node)
     assert bare.name == "bare"
-    assert bare.spec.tags == frozenset()
     assert empty_factory.name == "empty_factory"
     assert configured.name == "custom"
-    # str shorthand produces frozenset({'gpu'}), NOT character split
-    assert configured.spec.tags == frozenset({"gpu"})
-    assert configured.spec.retry == RetryConfig(retry_count=2)
+    # Preserves exact non-empty tag string (no auto .strip())
+    assert configured.spec.tags == frozenset({" gpu "})
+    assert configured.spec.retry == RetryPolicy(max_attempts=2)
     assert configured.spec.timeout == 5.0
-    assert wrapped(10) == 14
+    assert wrapped.spec.tags == frozenset({"cpu", "avx2"})
+    assert wrapped.__wrapped__ is plain
+    assert wrapped.run(10) == 14
     assert "custom" in repr(configured)
+
+    # Callable instances with .name vs anonymous callable fallback
+    class _NamedCallable:
+        name = "named_callable"
+
+        def __call__(self, x: int) -> int:
+            return x
+
+    class _AnonCallable:
+        def __call__(self, x: int) -> int:
+            return x
+
+    assert node(_NamedCallable()).name == "named_callable"
+    assert node(_AnonCallable()).name == "unnamed_node"
+
+    # Bare Flow return annotation and Annotated[Any, Depends] + Flow param adapter
+    @node
+    def bare_subflow() -> Flow:  # type: ignore[type-arg]
+        return bare >> _mod_level_ok
+
+    assert bare_subflow.spec.output.is_subflow is True
+
+    @node
+    def unannotated(x):  # type: ignore[no-untyped-def]
+        return x
+
+    assert safe(unannotated).run(x=5).value == 5
+
+    # Bound **meta kwargs inside DAG and non-overlapping runtime **meta
+    @node
+    def kw_node(a: int, /, b: int = 1, **meta: int) -> int:
+        return a + b + sum(meta.values())
+
+    assert kw_node(bonus=2).run(3, 4, extra=5) == 14
+    assert (_mod_level_ok >> kw_node(bonus=2)).run(3) == 7
+
+    @node
+    def takes_flow_and_any_dep(
+        f: Flow[int],
+        dep: Annotated[Any, Depends(bare)],
+    ) -> int:
+        del f, dep
+        return 1
+
+    assert takes_flow_and_any_dep.spec.params[1].depends is not None
+    assert takes_flow_and_any_dep.run(bare >> _mod_level_ok, 1) == 1
+
+    with pytest.raises(WiringError, match="outermost Annotated"):
+
+        @node
+        def double_nested_dep(
+            x: Annotated[list[Annotated[int, Depends(bare)]], "outer"],
+        ) -> int:
+            return len(x)
+
+    # Factory form @node(...) applied explicitly
+    factory = node(name="from_factory", tags=("io",))
+    made = factory(plain)
+    assert made.name == "from_factory"
+    assert made.spec.tags == frozenset({"io"})
 
     with pytest.raises(TypeError, match="expects a callable"):
         node("not_callable")  # type: ignore[arg-type]
-
-
-def test_multi_tag_node_with_tags_and_validation() -> None:
-    @node(tags={"gpu", "cuda12"})
-    def set_tagged(x: int) -> int:
-        return x
-
-    @node(tags=["gpu", "cuda12"])
-    def list_tagged(x: int) -> int:
-        return x
-
-    @node(tags="gpu")
-    def str_tagged(x: int) -> int:
-        return x
-
-    assert set_tagged.spec.tags == frozenset({"gpu", "cuda12"})
-    assert list_tagged.spec.tags == frozenset({"gpu", "cuda12"})
-    assert str_tagged.spec.tags == frozenset({"gpu"})
-
-    retagged = str_tagged.with_tags(["cpu", "avx2"])
-    assert str_tagged.spec.tags == frozenset({"gpu"})
-    assert retagged.spec.tags == frozenset({"cpu", "avx2"})
-    assert retagged.with_tags("fp16").spec.tags == frozenset({"fp16"})
-    assert retagged.with_tags(None).spec.tags == frozenset()
 
     for bad_empty in ("", "   ", ["gpu", ""], ["gpu", "  "]):
         with pytest.raises(ValueError, match="empty or whitespace-only"):
@@ -95,9 +161,6 @@ def test_multi_tag_node_with_tags_and_validation() -> None:
             def _bad_empty(x: int) -> int:
                 return x
 
-        with pytest.raises(ValueError, match="empty or whitespace-only"):
-            str_tagged.with_tags(bad_empty)
-
     for bad_type in (b"gpu", bytearray(b"gpu"), 123, ["gpu", 123]):
         with pytest.raises(TypeError):
 
@@ -105,536 +168,486 @@ def test_multi_tag_node_with_tags_and_validation() -> None:
             def _bad_type(x: int) -> int:
                 return x
 
-        with pytest.raises(TypeError):
-            str_tagged.with_tags(bad_type)  # type: ignore[arg-type]
+    for bad_retry in (0, -1):
+        with pytest.raises(ValueError, match="retry must be >= 1"):
+
+            @node(retry=bad_retry)
+            def _bad_retry(x: int) -> int:
+                return x
+
+    for bad_retry_type in (True, False, 1.5, "3"):
+        with pytest.raises(TypeError, match="retry must be"):
+
+            @node(retry=bad_retry_type)  # type: ignore[arg-type]
+            def _bad_retry_type(x: int) -> int:
+                return x
+
+    for bad_timeout in (0, 0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="timeout must be"):
+
+            @node(timeout=bad_timeout)
+            def _bad_timeout(x: int) -> int:
+                return x
+
+    for bad_timeout_type in (True, False, "1.0"):
+        with pytest.raises(TypeError, match="timeout must be"):
+
+            @node(timeout=bad_timeout_type)  # type: ignore[arg-type]
+            def _bad_timeout_type(x: int) -> int:
+                return x
 
 
-@pytest.mark.parametrize("bad_retry", [0, -1, -5])
-def test_node_rejects_non_positive_retry(bad_retry: int) -> None:
-    with pytest.raises(ValueError, match="retry must be >= 1"):
+def test_node_rejects_generators_and_stream_annotations() -> None:
+    def sync_gen() -> Iterator[int]:
+        yield 1
 
-        @node(retry=bad_retry)
-        def fn(x: int) -> int:
-            return x
+    async def async_gen() -> AsyncIterator[int]:
+        yield 1
 
+    for gen_fn in (sync_gen, async_gen):
+        with pytest.raises(TypeError, match="generator"):
+            node(gen_fn)
 
-@pytest.mark.parametrize("bad_retry", [True, False, 1.5, "3"])
-def test_node_rejects_invalid_retry_type(bad_retry: Any) -> None:
-    with pytest.raises(TypeError, match="retry must be"):
+    def ret_iter() -> Iterator[int]:
+        return iter([1])
 
-        @node(retry=bad_retry)
-        def fn(x: int) -> int:
-            return x
+    def ret_gen() -> Generator[int, None, None]:
+        return (i for i in range(1))
 
+    def ret_aiter() -> AsyncIterator[int]:
+        async def _g() -> AsyncIterator[int]:
+            yield 1
 
-@pytest.mark.parametrize("bad_timeout", [0, 0.0, -1.0])
-def test_node_rejects_non_positive_timeout(bad_timeout: float) -> None:
-    with pytest.raises(ValueError, match="timeout must be > 0"):
+        return _g()
 
-        @node(timeout=bad_timeout)
-        def fn(x: int) -> int:
-            return x
+    def ret_agen() -> AsyncGenerator[int, None]:
+        async def _g() -> AsyncGenerator[int, None]:
+            yield 1
 
+        return _g()
 
-@pytest.mark.parametrize("bad_timeout", [True, False, "1.0"])
-def test_node_rejects_invalid_timeout_type(bad_timeout: Any) -> None:
-    with pytest.raises(TypeError, match="timeout must be"):
+    def ret_aiterable() -> AsyncIterable[int]:
+        async def _g() -> AsyncIterator[int]:
+            yield 1
 
-        @node(timeout=bad_timeout)
-        def fn(x: int) -> int:
-            return x
+        return _g()
 
+    def ret_annotated_stream() -> Annotated[Iterator[int], "meta"]:
+        return iter([1])
 
-def test_sync_and_async_standalone_execution() -> None:
-    @node
-    def add(a: int, b: int = 1) -> int:
-        return a + b
-
-    @node
-    async def async_mul(a: int, b: int = 2) -> int:
-        await asyncio.sleep(0.001)
-        return a * b
-
-    assert add(3, 4) == 7
-    assert add.run(3) == 4
-    assert asyncio.run(add.arun(5, b=6)) == 11
-
-    # Outside an event loop, async node __call__ and .run() execute via asyncio.run
-    assert async_mul(4, 3) == 12
-    assert async_mul.run(4) == 8
-
-
-async def test_async_adaptive_call_and_run_guard_inside_loop() -> None:
-    @node
-    def sync_fn(x: int) -> int:
-        return x + 1
-
-    @node
-    async def async_fn(x: int) -> int:
-        await asyncio.sleep(0.001)
-        return x * 2
-
-    # Sync node __call__ remains direct; .run() rejects running inside event loop
-    assert sync_fn(5) == 6
-    with pytest.raises(RuntimeError, match="await node.arun"):
-        sync_fn.run(5)
-
-    # Async node __call__ returns a coroutine when called inside an active event loop
-    coro = async_fn(7)
-    assert inspect.iscoroutine(coro)
-    assert await coro == 14
-    assert await async_fn.arun(9) == 18
-
-    with pytest.raises(
-        RuntimeError, match="cannot be called from a running event loop"
+    for bad_fn in (
+        ret_iter,
+        ret_gen,
+        ret_aiter,
+        ret_agen,
+        ret_aiterable,
+        ret_annotated_stream,
     ):
-        async_fn.run(7)
+        with pytest.raises(TypeError, match="stream return annotation"):
+            node(bad_fn)
 
 
-def test_pydantic_input_and_output_validation_without_retry() -> None:
-    calls = 0
-
-    @node(retry=RetryConfig(retry_count=2, retry_delay=0.0))
-    def strict_double(x: int) -> int:
-        nonlocal calls
-        calls += 1
-        if x < 0:
-            return "not_an_int"  # type: ignore[return-value]
-        return x * 2
-
-    # Valid coercion passes
-    assert strict_double("21") == 42  # type: ignore[arg-type]
-    assert calls == 1
-
-    # Invalid input fails immediately without invoking fn or retrying
-    with pytest.raises(ValidationInputException) as in_err:
-        strict_double("not_a_number")  # type: ignore[arg-type]
-    assert in_err.value.node_name == "strict_double"
-    assert in_err.value.validation_error is not None
-    assert calls == 1
-
-    # Invalid output fails without retrying (ValidationOutputException.retryable=False)
-    with pytest.raises(ValidationOutputException) as out_err:
-        strict_double(-1)
-    assert out_err.value.node_name == "strict_double"
-    assert out_err.value.validation_error is not None
-    assert calls == 2
-
-
-def test_postponed_annotations_with_local_types() -> None:
-    @dataclass
-    class LocalRequest:
-        amount: int
-
-    class LocalResponse(BaseModel):
-        total: int
-
+def test_sole_declarative_binding_and_rejects_partial() -> None:
     @node
-    def sync_local(req: LocalRequest) -> LocalResponse:
-        return LocalResponse(total=req.amount + 5)
+    def compute(a: int, /, b: int, factor: int = 2, *extra: int, **meta: int) -> int:
+        return (a + b) * factor + sum(extra) + sum(meta.values())
 
-    @node(name="async_local")
-    async def async_local(req: LocalRequest) -> LocalResponse:
-        return LocalResponse(total=req.amount * 3)
-
-    assert sync_local.spec.params[0].annotation is LocalRequest
-    assert sync_local.spec.params[0].is_domain is True
-    assert sync_local.spec.output.annotation is LocalResponse
-    assert sync_local.spec.output.is_domain is True
-    assert sync_local(LocalRequest(amount=10)) == LocalResponse(total=15)
-
-    assert async_local.spec.params[0].annotation is LocalRequest
-    assert async_local.spec.output.annotation is LocalResponse
-    assert asyncio.run(async_local.arun(LocalRequest(amount=4))) == LocalResponse(
-        total=12
-    )
-
-
-def test_retry_shorthand_and_config_gating(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(RetryConfig, "get_delay", lambda self, attempt: 0.0)
-    calls = 0
-
-    @node(retry=3)
-    def flaky(x: int) -> int:
-        nonlocal calls
-        calls += 1
-        if calls < 4:
-            raise UserBusinessException("transient")
-        return x + 1
-
-    assert flaky(10) == 11
-    assert calls == 4
-
-    calls = 0
-
-    @node(retry=3)
-    def always_bad() -> int:
-        nonlocal calls
-        calls += 1
-        raise RuntimeError("broken")
-
-    with pytest.raises(NodeRetryExhaustedException) as exc_info:
-        always_bad()
-    assert calls == 4
-    assert exc_info.value.retry_count == 3
-    assert isinstance(exc_info.value.last_exception, RuntimeError)
-
-
-async def test_async_timeout_preserves_user_timeout_error() -> None:
-    @node(timeout=0.05)
-    async def too_slow() -> str:
-        await asyncio.sleep(0.5)
-        return "done"
-
-    @node(timeout=0.5)
-    async def user_timeout() -> str:
-        await asyncio.sleep(0.001)
-        raise TimeoutError("upstream socket read timeout")
-
-    with pytest.raises(NodeTimeoutException) as exc_info:
-        await too_slow.arun()
-    assert exc_info.value.node_name == "too_slow"
-    assert exc_info.value.timeout_seconds == 0.05
-
-    with pytest.raises(TimeoutError, match="upstream socket read timeout") as user_err:
-        await user_timeout.arun()
-    assert not isinstance(user_err.value, NodeTimeoutException)
-
-
-def test_sync_timeout_daemon_non_hanging_contextvar_and_user_error() -> None:
-    ctx_var: contextvars.ContextVar[str] = contextvars.ContextVar(
-        "trace_id", default="unset"
-    )
-    observed: list[tuple[str, bool]] = []
-
-    @node(timeout=0.5)
-    def read_and_mutate_ctx() -> str:
-        observed.append((ctx_var.get(), threading.current_thread().daemon))
-        ctx_var.set("mutated-in-worker")
-        return observed[-1][0]
-
-    token = ctx_var.set("req-123")
-    try:
-        assert read_and_mutate_ctx() == "req-123"
-        assert observed == [("req-123", True)]
-        # Worker mutation must not write back to caller ContextVar
-        assert ctx_var.get() == "req-123"
-    finally:
-        ctx_var.reset(token)
-
-    @node(timeout=0.05)
-    def hung_sync() -> str:
-        time.sleep(2.0)
-        return "never"
-
-    start = time.monotonic()
-    with pytest.raises(NodeTimeoutException) as exc_info:
-        hung_sync()
-    elapsed = time.monotonic() - start
-    assert elapsed < 0.5
-    assert exc_info.value.node_name == "hung_sync"
-    assert exc_info.value.timeout_seconds == 0.05
-
-    @node(timeout=0.5)
-    def sync_user_timeout() -> str:
-        raise TimeoutError("user explicit timeout")
-
-    with pytest.raises(TimeoutError, match="user explicit timeout") as user_err:
-        sync_user_timeout()
-    assert not isinstance(user_err.value, NodeTimeoutException)
-
-
-async def test_sync_timeout_via_engine_preserves_contextvar_and_exits_fast() -> None:
-    ctx_var: contextvars.ContextVar[str] = contextvars.ContextVar(
-        "tenant", default="none"
-    )
-
-    @node(timeout=0.5)
-    def read_tenant() -> str:
-        val = ctx_var.get()
-        ctx_var.set("worker-local")
-        return val
-
-    @node(timeout=0.05)
-    def slow_sync() -> str:
-        time.sleep(2.0)
-        return "late"
-
-    token = ctx_var.set("acme")
-    try:
-        assert await Engine().arun(read_tenant._to_flow()) == "acme"
-        assert ctx_var.get() == "acme"
-    finally:
-        ctx_var.reset(token)
-
-    start = time.monotonic()
-    with pytest.raises(NodeTimeoutException):
-        await Engine().arun(slow_sync._to_flow())
-    assert time.monotonic() - start < 0.5
-
-
-def test_sync_awaitable_fails_fast_without_retrying_and_closes_coro() -> None:
-    calls = 0
-
-    async def _helper() -> int:
-        return 42
-
-    @node(retry=RetryConfig(retry_count=3, retry_delay=0.0))
-    def bad_sync() -> Any:
-        nonlocal calls
-        calls += 1
-        return _helper()
-
-    @node
-    def passthrough(x: Any) -> Any:
-        return x
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", RuntimeWarning)
-
-        with pytest.raises(TypeError, match="returned an awaitable"):
-            bad_sync()
-        assert calls == 1
-
-        # Also check inside Engine execution path
-        calls = 0
-        with pytest.raises(TypeError, match="returned an awaitable"):
-            (bad_sync >> passthrough).run()
-        assert calls == 1
-
-        gc.collect()
-
-    unawaited = [
-        w
-        for w in caught
-        if issubclass(w.category, RuntimeWarning) and "never awaited" in str(w.message)
-    ]
-    assert unawaited == []
-
-
-def test_node_bind_and_try_and_pickle_guard() -> None:
-    @node
-    def compute(a: int, /, b: int, factor: int = 2, **meta: int) -> int:
-        return (a + b) * factor + sum(meta.values())
-
-    bound = compute.bind(b=3, factor=10)
-    # Original node remains unmodified
+    # Empty call returns self without mutating uid or identity
+    assert compute() is compute
+    bound = compute(b=3, factor=10)
+    assert bound is not compute
     assert list(inspect.signature(compute).parameters) == [
         "a",
         "b",
         "factor",
+        "extra",
         "meta",
     ]
-    assert list(inspect.signature(bound).parameters) == ["a", "meta"]
-    assert bound(2, bonus=4) == (2 + 3) * 10 + 4
+    assert list(inspect.signature(bound).parameters) == ["a", "extra", "meta"]
+    assert bound.run(2, 1, 5, bonus=4) == (2 + 3) * 10 + 1 + 5 + 4
 
-    with pytest.raises(WiringError, match="unknown parameter"):
-        may_fail_target = compute.bind(b=1)
-        _ = may_fail_target
-        node(lambda a: a, name="fixed_sig").bind(nonexistent=1)
+    # Positional args at direct Node/Flow call point users to .run()/.arun()
+    with pytest.raises(TypeError, match=r"\.run\(\.\.\.\) or await \.arun"):
+        compute(1)  # type: ignore[call-arg]
 
+    # Positional-only keyword binding rejected cleanly
+    with pytest.raises(WiringError, match="positional-only"):
+        compute(a=1)
+
+    # Unknown kwargs rejected cleanly (with and without **kwargs)
+    @node
+    def fixed_sig(x: int) -> int:
+        return x
+
+    with pytest.raises(WiringError, match="unknown"):
+        fixed_sig(nope=1)
+
+    # Multiple values for bound **meta kwarg raises TypeError at run time
+    bound_meta = compute(bonus=2)
+    with pytest.raises(TypeError, match="multiple values for bound keyword"):
+        bound_meta.run(1, 2, bonus=9)
+
+    # Flow.__call__ binding semantics
+    flow = fixed_sig >> _mod_level_ok
+    assert flow() is flow
+    assert "Flow(" in repr(flow)
+    with pytest.raises(TypeError, match=r"\.run\(\.\.\.\) or await \.arun"):
+        flow(1)  # type: ignore[call-arg]
+    with pytest.raises(WiringError, match="unknown or already-bound"):
+        flow(unknown=1)
+
+    pos_flow = _mod_level_ok >> fixed_sig
+
+    @node
+    def pos_only(a: int, /) -> int:
+        return a + 1
+
+    with pytest.raises(WiringError, match="positional-only"):
+        (pos_only >> fixed_sig)(a=5)
+    assert pos_flow.run(x=3) == 4
+
+    # Re-binding already-bound Flow param raises WiringError
+    bound_flow = flow(x=7)
+    assert bound_flow.run() == 8
+    with pytest.raises(WiringError, match="unknown or already-bound"):
+        bound_flow(x=9)
+
+    # functools.partial rejected across @node and all DSL combinators
+    def add(a: int, b: int) -> int:
+        return a + b
+
+    part = functools.partial(add, 1)
+    with pytest.raises(TypeError, match="functools.partial is not supported"):
+        node(part)
+    with pytest.raises(TypeError, match="functools.partial is not supported"):
+        node()(part)
+    with pytest.raises(TypeError, match="functools.partial is not supported"):
+        _ = fixed_sig >> part
+    with pytest.raises(TypeError, match="functools.partial is not supported"):
+        _ = part >> fixed_sig
+    with pytest.raises(TypeError, match="functools.partial is not supported"):
+        _ = fixed_sig >> [part]
+    with pytest.raises(TypeError, match="functools.partial is not supported"):
+        _ = fixed_sig >> {1: part}
+    with pytest.raises(TypeError, match="functools.partial is not supported"):
+        _ = fixed_sig | part
+    with pytest.raises(TypeError, match="functools.partial is not supported"):
+        _ = safe(part)
+    with pytest.raises(TypeError, match="functools.partial is not supported"):
+        _ = loop(part)
+    with pytest.raises(TypeError, match="functools.partial is not supported"):
+        _ = loop(fixed_sig, until=part)
+
+
+async def test_running_loop_guards_pickle_guard_and_flow_graph_immutability() -> None:
+    @node
+    def inc(x: int) -> int:
+        return x + 1
+
+    @node
+    async def ainc(x: int) -> int:
+        return x + 1
+
+    flow = inc >> ainc
+    with pytest.raises(RuntimeError, match="arun"):
+        inc.run(1)
+    with pytest.raises(RuntimeError, match="arun"):
+        ainc.run(1)
+    with pytest.raises(RuntimeError, match="arun"):
+        flow.run(1)
+    assert await inc.arun(1) == 2
+    assert await ainc.arun(1) == 2
+    assert await flow.arun(1) == 3
+
+    with pytest.raises(TypeError, match="not pickle-serializable"):
+        pickle.dumps(inc)
+    with pytest.raises(TypeError, match="not pickle-serializable"):
+        pickle.dumps(flow)
+
+    # Flow.graph is a deeply immutable FlowGraph snapshot
+    graph = flow.graph
+    assert isinstance(graph, FlowGraph)
+    assert isinstance(graph.nodes, tuple)
+    assert isinstance(graph.edges, tuple)
+    assert isinstance(graph.output_ids, tuple)
+    with pytest.raises(FrozenInstanceError):
+        graph.name = "hacked"  # type: ignore[misc]
+    with pytest.raises(FrozenInstanceError):
+        graph.nodes[0].name = "hacked"  # type: ignore[misc]
+    assert "flowchart TD" in flow.to_mermaid()
+    assert "inc" in flow.to_mermaid()
+
+
+def test_sync_run_outside_loop_and_flow_node_names() -> None:
+    @node
+    async def a_mul(a: int, b: int = 3) -> int:
+        return a * b
+
+    assert a_mul.run(4) == 12
+    assert (a_mul >> _mod_level_ok).run(4) == 13
+
+
+def test_local_forward_ref_capture_and_module_level_isolation() -> None:
+    @dataclass
+    class LocalReq:
+        amount: int
+
+    class LocalResp(BaseModel):
+        total: int
+
+    # Local @node captures 1 direct caller frame for <locals> forward refs
+    @node
+    def handle_local(req: LocalReq) -> LocalResp:
+        return LocalResp(total=req.amount + 5)
+
+    assert handle_local.run(LocalReq(amount=10)) == LocalResp(total=15)
+
+    # Module-level @node ignores caller locals even if matching name exists locally
+    _ModGhostType = int
+    assert _mod_level_forward.spec.params[0].annotation is inspect.Parameter.empty
+    assert _mod_level_forward.run("42") == 42
+
+    # Partially unresolved forward ref degrades without wiping sibling annotations
+    @node
+    def partial_forward(
+        x: int,
+        dep: Annotated[int, Depends(_mod_level_ok)],
+        ghost: NoSuchTypeAnywhere,  # type: ignore[name-defined] # noqa: F821
+    ) -> int:
+        del ghost
+        return x + dep
+
+    assert partial_forward.spec.params[1].depends is not None
+    with pytest.raises(NodeValidationError) as exc_info:
+        partial_forward.run("bad", 1, "ok")  # type: ignore[arg-type]
+    assert exc_info.value.phase == "input"
+    assert partial_forward.run(2, 3, "ok") == 5
+
+
+async def test_validation_middleware_coercion_defaults_and_skip_cases(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    @node
+    def accept_profile(
+        profile: UserProfile,
+        mode: Literal["fast", "safe"],
+        meta: _PayloadTD,
+        coords: tuple[int, int],
+        score: Annotated[int, Field(gt=0)],
+    ) -> UserProfile:
+        assert isinstance(profile, UserProfile)
+        assert mode in ("fast", "safe")
+        assert isinstance(coords, tuple)
+        assert score > 0
+        return profile.model_copy(update={"name": f"{profile.name}:{meta['id']}"})
+
+    raw_user = {"user_id": 7, "name": "ada"}
+    out = await Engine().arun(
+        accept_profile,
+        raw_user,
+        "fast",
+        {"id": "p1", "count": 2},
+        [10, 20],
+        5,
+    )
+    assert isinstance(out, UserProfile)
+    assert out == UserProfile(user_id=7, name="ada:p1", role="member")
+
+    # use_defaults=False skips ValidationMiddleware -> raw dict passes uncoerced
+    @node
+    def echo_profile(profile: UserProfile) -> Any:
+        return profile
+
+    assert await Engine(use_defaults=False).arun(echo_profile, raw_user) is raw_user
+    assert isinstance(
+        await Engine(use_defaults=True).arun(echo_profile, raw_user), UserProfile
+    )
+
+    # Validation errors report exact phase ("input" vs "output") and default checked
+    @node
+    def bad_default(x: int = "not_int") -> int:  # type: ignore[assignment]
+        return x
+
+    with pytest.raises(NodeValidationError) as def_err:
+        await Engine().arun(bad_default)
+    assert def_err.value.phase == "input"
+
+    @node
+    def bad_out(x: int) -> int:
+        return "not_int"  # type: ignore[return-value]
+
+    with pytest.raises(NodeValidationError) as out_err:
+        await Engine().arun(bad_out, 1)
+    assert out_err.value.phase == "output"
+
+    # *args / **kwargs validation
     @node
     def sum_varargs(*nums: int, **weights: int) -> int:
         return sum(nums) + sum(weights.values())
 
-    assert sum_varargs(1, 2, bonus=3) == 6
-    with pytest.raises(ValidationInputException):
-        sum_varargs("bad")  # type: ignore[arg-type]
-    with pytest.raises(ValidationInputException):
-        sum_varargs(1, bonus="bad")  # type: ignore[arg-type]
+    assert await sum_varargs.arun(1, 2, bonus=3) == 6
+    with pytest.raises(NodeValidationError):
+        await sum_varargs.arun("bad")  # type: ignore[arg-type]
+    with pytest.raises(NodeValidationError):
+        await sum_varargs.arun(1, bonus="bad")  # type: ignore[arg-type]
+
+    # ArtifactRef output bypasses ValidationMiddleware output check
+    mw = ValidationMiddleware()
+    ref = ArtifactRef(uri="s3://bucket/obj")
+    spec = TaskSpec(
+        id="t1",
+        name="ref_node",
+        fn=lambda: ref,
+        kind="sync",
+        signature=inspect.signature(lambda: ref),
+        output_type=int,
+    )
+    ctx = TaskContext(run_id="r1", task_id="t1", store=InMemoryStore())
+
+    async def _ret_ref(
+        _t: TaskSpec, _a: tuple[Any, ...], _k: dict[str, Any], _c: TaskContext
+    ) -> Any:
+        return ref
+
+    assert await mw(_ret_ref, spec, (), {}, ctx) is ref
+
+    # Un-schema-able / unhashable Annotated metadata skips validation with warning
+    class _Opaque:
+        pass
 
     @node
-    def may_fail(flag: bool) -> int:
-        if not flag:
-            raise ValueError("bad flag")
-        return 99
-
-    safe = may_fail.try_()
-    ok_res = safe(True)
-    assert isinstance(ok_res, Result)
-    assert ok_res.ok is True
-    assert ok_res.unwrap() == 99
-
-    err_res = safe(False)
-    assert err_res.ok is False
-    assert isinstance(err_res.error, ValueError)
-    assert err_res.node_name == "may_fail"
-    with pytest.raises(ValueError, match="bad flag"):
-        err_res.unwrap()
-
-    assert "may_fail" in may_fail.to_mermaid()
-    assert may_fail.with_engine(Engine()).run(True) == 99
-
-    with pytest.raises(TypeError, match="not pickle-serializable"):
-        pickle.dumps(may_fail)
-
-
-async def test_sync_node_retry_and_timeout_inside_engine() -> None:
-    calls_no_timeout = 0
-
-    @node(retry=RetryConfig(retry_count=2, retry_delay=0.0))
-    def flaky_sync_no_timeout(x: int) -> int:
-        nonlocal calls_no_timeout
-        calls_no_timeout += 1
-        if calls_no_timeout == 1:
-            raise RuntimeError("transient")
+    def unhashable_meta(
+        x: Annotated[int, {"unhashable": True}],
+        y: Annotated[_Opaque, "raw"],
+    ) -> int:
+        del y
         return x + 1
 
-    calls_with_timeout = 0
+    assert await unhashable_meta.arun(3, _Opaque()) == 4
 
-    @node(retry=RetryConfig(retry_count=2, retry_delay=0.0), timeout=0.5)
-    def flaky_sync_timeout(x: int) -> int:
-        nonlocal calls_with_timeout
-        calls_with_timeout += 1
-        if calls_with_timeout == 1:
-            raise RuntimeError("transient timeout path")
-        return x * 2
+    with caplog.at_level(logging.WARNING):
 
-    res = await (flaky_sync_no_timeout >> flaky_sync_timeout).arun(4)
-    assert res == 10
-    assert calls_no_timeout == 2
-    assert calls_with_timeout == 2
+        class _NoSchema:
+            pass
 
-    @node(retry=RetryConfig(retry_count=1, retry_delay=0.0), timeout=0.5)
-    def always_fail_timeout(x: int) -> int:
-        raise ValueError(f"boom {x}")
-
-    with pytest.raises(NodeRetryExhaustedException):
-        await always_fail_timeout.arun(1)
-
-    @node(retry=RetryConfig(retry_count=1, retry_delay=0.0))
-    def always_fail_no_timeout(x: int) -> int:
-        raise ValueError(f"boom {x}")
-
-    with pytest.raises(NodeRetryExhaustedException):
-        await always_fail_no_timeout.arun(1)
-
-
-def test_retry_func_name_helpers_and_local_runner_guards() -> None:
-    import functools
-
-    from streamlet import LocalRunner
-    from streamlet.retry import get_func_name
-
-    def base_fn(a: int, b: int) -> int:
-        return a + b
-
-    partial_fn = functools.partial(base_fn, 1)
-    assert get_func_name(partial_fn) == "base_fn"
-
-    class NamedCallable:
-        name = "custom_callable"
-
-        def __call__(self, x: int) -> int:
+        @node
+        def non_schema(x: dict[int, _NoSchema]) -> Any:
             return x
 
-    class AnonCallable:
-        def __call__(self, x: int) -> int:
-            return x
+        assert await non_schema.arun({1: _NoSchema()})
 
-    assert get_func_name(NamedCallable()) == "custom_callable"
-    assert get_func_name(AnonCallable(), fallback_name="fb") == "fb"
-    assert get_func_name(AnonCallable()) == "unknown_function"
+        class _IncompleteModel(BaseModel):
+            missing: MissingForwardRef  # type: ignore[name-defined] # noqa: F821
 
-    @node
-    async def async_only(x: int) -> int:
+        @node
+        def takes_incomplete(m: _IncompleteModel) -> Any:
+            return m
+
+        assert await takes_incomplete.arun("raw") == "raw"
+
+        class _BadCoreSchema:
+            @classmethod
+            def __get_pydantic_core_schema__(cls, _source: Any, _handler: Any) -> Any:
+                return {"type": "not_a_real_schema_type"}
+
+        @node
+        def takes_bad_schema(v: _BadCoreSchema) -> Any:
+            return v
+
+        sentinel = _BadCoreSchema()
+        assert await takes_bad_schema.arun(sentinel) is sentinel
+
+    assert any("Skipping Pydantic validation" in r.message for r in caplog.records)
+
+    def _mixed(x: int, y: Any) -> int:
+        del y
         return x
 
-    with pytest.raises(TypeError, match="only supports sync nodes"):
-        LocalRunner().execute_sync(async_only.spec, (1,), {})
+    _mixed.__annotations__ = {"x": int, "y": "NoSuchMixedType", "return": int}
+    mixed_node = node(_mixed)
+    assert await mixed_node.arun(9, "ok") == 9
 
 
-async def test_parallel_copy_fallback_and_unresolved_forward_ref_graceful() -> None:
-    @dataclass
-    class UnpicklableBox:
-        value: int
-        lock: threading.Lock
+def test_result_unwrap_and_safe_allowlist_json_roundtrip() -> None:
+    ok_res = Result(ok=True, value=42, node_name="n")
+    assert ok_res.unwrap() == 42
+
+    err_res = Result(ok=False, error=ValueError("bad"), node_name="n")
+    with pytest.raises(ValueError, match="bad"):
+        err_res.unwrap()
+
+    empty_err = Result(ok=False, value=None, error=None, node_name="missing_err")
+    with pytest.raises(RuntimeError, match="failed without an exception"):
+        empty_err.unwrap()
+
+    # Result[int] and list[Result[int]] coerce via ValidationMiddleware
+    @node
+    def consume_result(res: Result[int]) -> int:
+        return res.unwrap()
 
     @node
-    def make_box() -> UnpicklableBox:
-        return UnpicklableBox(value=7, lock=threading.Lock())
+    def consume_results(items: list[Result[int]]) -> list[int]:
+        return [r.unwrap() for r in items]
 
-    @node
-    def read_a(box: UnpicklableBox) -> int:
-        return box.value
+    coerced = consume_result.run(Result(ok=True, value="42"))  # type: ignore[arg-type]
+    assert coerced == 42 and type(coerced) is int
+    assert consume_results.run(
+        [Result(ok=True, value="1"), Result(ok=True, value="2")]  # type: ignore[list-item]
+    ) == [1, 2]
 
-    @node
-    def read_b(box: UnpicklableBox) -> int:
-        return box.value + 1
+    # JSON round-trip with allowlisted builtins & streamlet exceptions
+    ta = TypeAdapter(Result[int])
+    live_exc = ValueError("direct")
+    assert (
+        ta.validate_python({"ok": False, "value": None, "error": live_exc}).error
+        is live_exc
+    )
+    dumped_ve = ta.dump_json(Result(ok=False, error=ValueError("boom"), node_name="v"))
+    loaded_ve = ta.validate_json(dumped_ve)
+    assert isinstance(loaded_ve.error, ValueError)
+    assert str(loaded_ve.error) == "boom"
 
-    @node
-    def add_pair(items: list[int]) -> int:
-        return sum(items)
+    dumped_we = ta.dump_json(Result(ok=False, error=WiringError("wire"), node_name="w"))
+    loaded_we = ta.validate_json(dumped_we)
+    assert isinstance(loaded_we.error, WiringError)
+    assert str(loaded_we.error) == "wire"
 
-    assert await (make_box >> [read_a, read_b] >> add_pair).arun() == 15
+    # NodeValidationError degrades lossily to RuntimeError("<Type>: <msg>")
+    dumped_nve = ta.dump_json(
+        Result(
+            ok=False,
+            error=NodeValidationError("bad input", phase="input", node_name="p"),
+            node_name="p",
+        )
+    )
+    loaded_nve = ta.validate_json(dumped_nve)
+    assert type(loaded_nve.error) is RuntimeError
+    assert str(loaded_nve.error) == "NodeValidationError: bad input"
 
-    # Partially unresolved forward annotation falls back cleanly without crashing
-    @node
-    def partial_forward(x: int, ghost: NonExistentForwardType) -> int:  # type: ignore[name-defined] # noqa: F821
-        del ghost
-        return x * 2
+    # Unknown custom exception degrades safely to RuntimeError (no dynamic importlib)
+    class _SecretError(Exception):
+        pass
 
-    assert partial_forward(5, "anything") == 10
+    dumped_custom = ta.dump_json(
+        Result(ok=False, error=_SecretError("hidden"), node_name="c")
+    )
+    loaded_custom = ta.validate_json(dumped_custom)
+    assert type(loaded_custom.error) is RuntimeError
+    assert str(loaded_custom.error) == "_SecretError: hidden"
 
+    # Exception subclass whose __init__ rejects single str arg degrades safely
+    os_payload = (
+        '{"ok": false, "value": null, '
+        '"error": {"type": "UnicodeDecodeError", "message": "x"}, "node_name": "u"}'
+    )
+    loaded_os = ta.validate_json(os_payload)
+    assert type(loaded_os.error) is RuntimeError
+    assert "UnicodeDecodeError: x" in str(loaded_os.error)
 
-def test_node_bind_before_varargs_and_direct_sync_subflow_execution() -> None:
-    from streamlet import Flow
-
-    # Fix #4: binding POSITIONAL_OR_KEYWORD or POSITIONAL_ONLY before *extra
-    @node
-    def compute_varpos(
-        a: int, /, b: int, factor: int = 2, *extra: int, **meta: int
-    ) -> int:
-        return (a + b) * factor + sum(extra) + sum(meta.values())
-
-    bound_b = compute_varpos.bind(b=3, factor=10)
-    assert bound_b(2, 1, 5, bonus=4) == (2 + 3) * 10 + 1 + 5 + 4
-
-    bound_a = compute_varpos.bind(a=2, b=3)
-    assert bound_a(10, 1, 2) == (2 + 3) * 10 + 1 + 2
-
-    # Fix #6: direct sync_subflow(x) and sync_subflow.run(x) execute the returned Flow
-    @node
-    def add_one(x: int) -> int:
-        return x + 1
-
-    @node
-    def mul_ten(x: int) -> int:
-        return x * 10
-
-    @node
-    def sync_subflow(start: int) -> Flow[int]:
-        return add_one.bind(x=start) >> mul_ten
-
-    assert sync_subflow(4) == 50
-    assert sync_subflow.run(4) == 50
-    assert asyncio.run(sync_subflow.arun(4)) == 50
-
-    @node
-    def bad_sync_subflow(start: int) -> Flow[int]:
-        del start
-        return "not_a_flow"  # type: ignore[return-value]
-
-    safe_res = bad_sync_subflow.try_()(1)
-    assert isinstance(safe_res, Result)
-    assert safe_res.ok is False
-    assert isinstance(safe_res.error, ValidationOutputException)
-
-
-def test_timed_out_sync_node_stops_retrying_direct() -> None:
-    # T1 (direct sync path): timed-out sync node must not keep retrying in background
-    attempts = 0
-    done_gate = threading.Event()
-
-    @node(retry=RetryConfig(retry_count=3, retry_delay=0.02), timeout=0.05)
-    def slow_sync_retry() -> int:
-        nonlocal attempts
-        attempts += 1
-        done_gate.wait(0.15)
-        raise RuntimeError("should not retry")
-
-    with pytest.raises(NodeTimeoutException):
-        slow_sync_retry()
-
-    time.sleep(0.16)
-    assert attempts == 1
+    # Malformed error dict rejected
+    with pytest.raises((ValidationError, ValueError)):
+        ta.validate_json('{"ok": false, "value": null, "error": {"type": 123}}')
+    with pytest.raises((ValidationError, ValueError)):
+        ta.validate_python(
+            {"ok": False, "value": None, "error": {"type": 123, "message": "x"}}
+        )

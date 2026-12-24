@@ -1,22 +1,25 @@
-"""Pure declaration Intermediate Representation (IR) for Streamlet v2."""
+"""Pure declaration Intermediate Representation (IR) and typing helpers."""
 
 from __future__ import annotations
 
 import builtins
 import collections.abc
-import dataclasses
+import functools
 import inspect
 import itertools
+import logging
+import sys
 import types
-import typing
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from enum import Enum
 from typing import (
     Annotated,
     Any,
+    ClassVar,
+    ForwardRef,
     Generic,
     Literal,
+    Protocol,
     TypeAlias,
     TypeVar,
     Union,
@@ -24,26 +27,108 @@ from typing import (
     get_args,
     get_origin,
     get_type_hints,
+    runtime_checkable,
 )
 
 from pydantic import (
-    BaseModel,
     ConfigDict,
     PydanticSchemaGenerationError,
     PydanticUndefinedAnnotation,
     PydanticUserError,
     TypeAdapter,
 )
-from pydantic_core import core_schema
+from pydantic_core import SchemaError, core_schema
 
 from . import exceptions as _streamlet_exc
 from .exceptions import WiringError
-from .retry import RetryConfig, get_func_name
+from .retry import RetryPolicy
+
+__all__ = [
+    "CallKind",
+    "Depends",
+    "FallbackVertex",
+    "FlowGraph",
+    "GraphEdge",
+    "GraphEdgeKind",
+    "GraphNode",
+    "GraphNodeKind",
+    "GraphSpec",
+    "LoopVertex",
+    "MapVertex",
+    "NextTransition",
+    "NodeSpec",
+    "ParallelVertex",
+    "PortSpec",
+    "Result",
+    "RouteTransition",
+    "ScopeVertex",
+    "TaskVertex",
+    "Transition",
+    "Vertex",
+    "build_node_signature",
+    "build_port_spec",
+    "build_type_adapter",
+    "get_func_name",
+    "inspect_callable",
+    "is_subflow_annotation",
+    "is_union_origin",
+    "merge_bound_call",
+    "next_node_uid",
+    "next_vertex_id",
+    "normalize_tags",
+    "register_flow_type",
+    "strip_depends_metadata",
+    "unwrap_annotated",
+    "wrap_result_annotation",
+]
+
+logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
-CallKind = Literal["sync", "async", "sync_stream", "async_stream"]
+CallKind: TypeAlias = Literal["sync", "async"]
+GraphNodeKind: TypeAlias = Literal[
+    "task",
+    "scope",
+    "parallel",
+    "map",
+    "loop",
+    "fallback",
+    "subflow",
+]
+GraphEdgeKind: TypeAlias = Literal[
+    "next",
+    "route",
+    "default",
+    "loop",
+    "fallback",
+    "depends",
+]
 
 _VERTEX_COUNTER = itertools.count(1)
+_NODE_UID_COUNTER = itertools.count(1)
+_UNION_ORIGINS: tuple[Any, ...] = (Union, getattr(types, "UnionType", Union))
+_NON_SEQUENCE_TYPES: tuple[type[Any], ...] = (
+    str,
+    bytes,
+    bytearray,
+    collections.abc.Mapping,
+)
+_VAR_PARAM_KINDS: tuple[inspect._ParameterKind, ...] = (
+    inspect.Parameter.VAR_POSITIONAL,
+    inspect.Parameter.VAR_KEYWORD,
+)
+_SKIP_ADAPTER_ERRORS: tuple[type[Exception], ...] = (
+    PydanticSchemaGenerationError,
+    PydanticUndefinedAnnotation,
+    SchemaError,
+    NameError,
+    TypeError,
+)
+_SKIP_ADAPTER_RETRY_ERRORS: tuple[type[Exception], ...] = (
+    PydanticUserError,
+    *_SKIP_ADAPTER_ERRORS,
+)
+_REGISTERED_FLOW_TYPES: tuple[type[Any], ...] = ()
 
 
 def next_vertex_id(prefix: str = "v") -> str:
@@ -51,8 +136,49 @@ def next_vertex_id(prefix: str = "v") -> str:
     return f"{prefix}{next(_VERTEX_COUNTER)}"
 
 
+def next_node_uid() -> int:
+    """Allocate a process-unique monotonically increasing node identifier."""
+    return next(_NODE_UID_COUNTER)
+
+
+def get_func_name(func: Any, fallback_name: str | None = None) -> str:
+    """Resolve a human-readable callable name.
+
+    Args:
+        func: Callable or wrapped object to inspect.
+        fallback_name: Optional fallback when no non-empty name is found.
+
+    Returns:
+        Best available string name for ``func``.
+    """
+    raw_name = getattr(func, "__name__", None)
+    if isinstance(raw_name, str) and raw_name:
+        return raw_name
+    alt_name = getattr(func, "name", None)
+    if isinstance(alt_name, str) and alt_name:
+        return alt_name
+    if fallback_name:
+        return fallback_name
+    return "unknown_function"
+
+
 def normalize_tags(tags: Iterable[str] | str | None) -> frozenset[str]:
-    """Normalize a tag string or iterable of tag strings into a frozenset."""
+    """Normalize a tag string or iterable of tag strings into a frozenset.
+
+    Rejects non-strings, ``bytes``, ``bytearray``, empty strings, and
+    whitespace-only strings while preserving the exact non-empty tag strings
+    (no automatic ``.strip()``).
+
+    Args:
+        tags: Raw tag input.
+
+    Returns:
+        Normalized immutable set of tags.
+
+    Raises:
+        TypeError: If ``tags`` or any element is not a valid ``str``.
+        ValueError: If any tag is empty or whitespace-only.
+    """
     raw: Any = tags
     if raw is None:
         return frozenset()
@@ -74,222 +200,249 @@ def normalize_tags(tags: Iterable[str] | str | None) -> frozenset[str]:
     return frozenset(normalized)
 
 
-_ASYNC_STREAM_ORIGINS: tuple[Any, ...] = (
-    collections.abc.AsyncIterator,
-    collections.abc.AsyncGenerator,
-    collections.abc.AsyncIterable,
-)
-_SYNC_STREAM_ORIGINS: tuple[Any, ...] = (
-    collections.abc.Iterator,
-    collections.abc.Generator,
-)
-_ALL_STREAM_ORIGINS: tuple[Any, ...] = _ASYNC_STREAM_ORIGINS + _SYNC_STREAM_ORIGINS
+@dataclass(frozen=True, eq=False)
+class Depends:
+    """Explicit upstream node dependency marker for ``typing.Annotated``.
 
-_CARRIER_BUILTINS: tuple[type[Any], ...] = (
-    object,
-    bool,
-    int,
-    float,
-    complex,
-    str,
-    bytes,
-    bytearray,
-    memoryview,
-    range,
-    slice,
-    dict,
-    list,
-    tuple,
-    set,
-    frozenset,
-    type(None),
-    type,
-)
+    Uses identity equality and hashing (``eq=False``) so ``Annotated[T,
+    Depends(node)]`` remains safely hashable inside ``functools.lru_cache``.
+    Dependency target validity is checked during wiring compilation.
 
-_CARRIER_ABCS: tuple[Any, ...] = (
-    collections.abc.Sequence,
-    collections.abc.MutableSequence,
-    collections.abc.Mapping,
-    collections.abc.MutableMapping,
-    collections.abc.Set,
-    collections.abc.MutableSet,
-    collections.abc.Collection,
-    collections.abc.Iterable,
-    collections.abc.Iterator,
-    collections.abc.Generator,
-    collections.abc.AsyncIterator,
-    collections.abc.AsyncGenerator,
-    collections.abc.AsyncIterable,
-    collections.abc.Callable,
-)
+    Attributes:
+        node: Referenced upstream node object.
+    """
 
-_CONTAINER_ORIGINS: tuple[Any, ...] = (
-    list,
-    tuple,
-    set,
-    frozenset,
-    dict,
-    collections.abc.Sequence,
-    collections.abc.MutableSequence,
-    collections.abc.Mapping,
-    collections.abc.MutableMapping,
-    collections.abc.Set,
-    collections.abc.MutableSet,
-    collections.abc.Collection,
-    collections.abc.Iterable,
-    collections.abc.Iterator,
-    collections.abc.Generator,
-    collections.abc.AsyncIterator,
-    collections.abc.AsyncGenerator,
-    collections.abc.AsyncIterable,
-)
+    node: Any
 
-_UNION_ORIGINS: tuple[Any, ...] = (Union, getattr(types, "UnionType", Union))
+
+@dataclass(frozen=True)
+class GraphNode:
+    """Deeply immutable public node snapshot in a compiled :class:`FlowGraph`."""
+
+    id: str
+    name: str
+    kind: GraphNodeKind
+    tags: frozenset[str] = field(default_factory=frozenset)
+    retry: RetryPolicy | None = None
+    timeout: float | None = None
+    parent_id: str | None = None
+    try_mode: bool = False
+
+
+@dataclass(frozen=True)
+class GraphEdge:
+    """Deeply immutable public directed edge in a compiled :class:`FlowGraph`."""
+
+    source: str
+    target: str
+    kind: GraphEdgeKind = "next"
+    label: str | None = None
+
+
+@dataclass(frozen=True)
+class FlowGraph:
+    """Deeply immutable read-only snapshot of a compiled workflow DAG."""
+
+    name: str | None
+    entry_id: str
+    output_ids: tuple[str, ...]
+    nodes: tuple[GraphNode, ...]
+    edges: tuple[GraphEdge, ...]
+
+
+@runtime_checkable
+class _NodeLike(Protocol):
+    """Internal structural protocol satisfied by ``Node`` instances."""
+
+    spec: NodeSpec
+
+    def run(self, *args: Any, **kwargs: Any) -> Any:
+        """Execute the node synchronously."""
+        ...
+
+    def arun(self, *args: Any, **kwargs: Any) -> Any:
+        """Execute the node asynchronously."""
+        ...
+
+
+@runtime_checkable
+class _FlowLike(Protocol):
+    """Internal structural protocol satisfied by ``Flow`` instances."""
+
+    _graph_spec: GraphSpec
+
+    def run(self, *args: Any, **kwargs: Any) -> Any:
+        """Execute the flow synchronously."""
+        ...
+
+    def arun(self, *args: Any, **kwargs: Any) -> Any:
+        """Execute the flow asynchronously."""
+        ...
+
+
+def register_flow_type(flow_cls: type[Any]) -> None:
+    """Register a concrete ``Flow`` class for exact subflow annotation detection.
+
+    Raises:
+        TypeError: If ``flow_cls`` is not a subclass-checkable class or is a
+            non-runtime-checkable ``Protocol``.
+    """
+    global _REGISTERED_FLOW_TYPES
+    if not isinstance(flow_cls, type):
+        raise TypeError(
+            f"register_flow_type expects a class, got {type(flow_cls).__name__}"
+        )
+    if getattr(flow_cls, "_is_protocol", False) and not getattr(
+        flow_cls, "_is_runtime_protocol", False
+    ):
+        raise TypeError(
+            "register_flow_type does not accept non-runtime-checkable Protocol "
+            f"{flow_cls.__name__!r}"
+        )
+    try:
+        issubclass(flow_cls, flow_cls)
+    except TypeError as exc:
+        raise TypeError(
+            f"register_flow_type requires a subclass-checkable class, got {flow_cls!r}"
+        ) from exc
+    if flow_cls not in _REGISTERED_FLOW_TYPES:
+        _REGISTERED_FLOW_TYPES = (*_REGISTERED_FLOW_TYPES, flow_cls)
 
 
 def is_union_origin(origin: Any) -> bool:
-    """Return True if `origin` represents typing.Union or PEP 604 UnionType."""
+    """Return ``True`` if ``origin`` represents ``typing.Union`` or ``UnionType``."""
     return origin in _UNION_ORIGINS
 
 
 def unwrap_annotated(tp: Any) -> Any:
-    """Strip outermost Annotated[...] wrappers."""
+    """Strip outermost ``Annotated[...]`` wrappers."""
     while get_origin(tp) is Annotated:
         args = get_args(tp)
-        if not args:
-            break
         tp = args[0]
     return tp
 
 
+def strip_depends_metadata(annotation: Any) -> Any:
+    """Remove :class:`Depends` metadata entries while keeping other annotations.
+
+    Preserves Pydantic constraint metadata such as ``Field(gt=0)``.
+
+    Args:
+        annotation: Raw parameter or return type annotation.
+
+    Returns:
+        Annotation with any top-level ``Depends`` metadata stripped.
+    """
+    if get_origin(annotation) is not Annotated:
+        return annotation
+    args = get_args(annotation)
+    inner = args[0]
+    remaining = tuple(meta for meta in args[1:] if not isinstance(meta, Depends))
+    if not remaining:
+        return inner
+    annotated_args = (inner, *remaining)
+    return cast("Any", Annotated)[annotated_args]
+
+
+def _contains_depends(tp: Any, seen: set[int] | None = None) -> bool:
+    if isinstance(tp, Depends):
+        return True
+    if (
+        tp is inspect.Parameter.empty
+        or tp is Any
+        or tp is None
+        or isinstance(tp, (str, ForwardRef, type))
+    ):
+        return False
+    visited = seen if seen is not None else set()
+    obj_id = id(tp)
+    if obj_id in visited:
+        return False
+    visited.add(obj_id)
+    children: Iterable[Any] = tp if isinstance(tp, list) else get_args(tp)
+    return any(_contains_depends(child, visited) for child in children)
+
+
+def _extract_depends(annotation: Any) -> Depends | None:
+    if get_origin(annotation) is not Annotated:
+        if _contains_depends(annotation):
+            raise WiringError(
+                "Depends() must be placed on the outermost Annotated[...] annotation "
+                "(e.g. Annotated[T | None, Depends(node)]), got nested Depends in "
+                f"{annotation!r}"
+            )
+        return None
+    args = get_args(annotation)
+    inner = args[0]
+    if _contains_depends(inner):
+        raise WiringError(
+            "Depends() must be placed on the outermost Annotated[...] annotation "
+            "(e.g. Annotated[T | None, Depends(node)]), got nested Depends in "
+            f"{annotation!r}"
+        )
+    deps = [meta for meta in args[1:] if isinstance(meta, Depends)]
+    if len(deps) > 1:
+        raise WiringError(
+            "Multiple Depends() markers are not supported on a single parameter: "
+            f"{annotation!r}"
+        )
+    return deps[0] if deps else None
+
+
 def is_subflow_annotation(tp: Any) -> tuple[bool, Any]:
-    """Return (True, inner_output_type) when tp represents Flow or Flow[OutT]."""
+    """Return ``(True, inner_output_type)`` when ``tp`` denotes ``Flow``/``Flow[T]``."""
+    if not _REGISTERED_FLOW_TYPES:
+        return False, inspect.Parameter.empty
     base = unwrap_annotated(tp)
-    if getattr(base, "__streamlet_flow__", False):
+    if _safe_issubclass(base, _REGISTERED_FLOW_TYPES):
         return True, Any
     origin = get_origin(base)
-    if origin is not None and getattr(origin, "__streamlet_flow__", False):
+    if _safe_issubclass(origin, _REGISTERED_FLOW_TYPES):
         args = get_args(base)
         return True, args[0] if args else Any
     return False, inspect.Parameter.empty
 
 
-def is_stream_annotation(tp: Any) -> bool:
-    """Return True if tp denotes a synchronous or asynchronous stream."""
-    base = unwrap_annotated(tp)
-    origin = get_origin(base)
-    candidate = origin if origin is not None else base
-    return candidate in _ALL_STREAM_ORIGINS
-
-
-def is_async_stream_annotation(tp: Any) -> bool:
-    """Return True if tp denotes an async stream annotation."""
-    base = unwrap_annotated(tp)
-    origin = get_origin(base)
-    candidate = origin if origin is not None else base
-    return candidate in _ASYNC_STREAM_ORIGINS
-
-
-def _is_namedtuple_type(tp: Any) -> bool:
-    return (
-        isinstance(tp, type)
-        and issubclass(tp, tuple)
-        and hasattr(tp, "_fields")
-        and isinstance(tp._fields, tuple)
-    )
-
-
-def _is_typeddict_type(tp: Any) -> bool:
-    is_td = getattr(typing, "is_typeddict", None)
-    if is_td is not None and bool(is_td(tp)):
-        return True
-    return isinstance(tp, type) and hasattr(tp, "__required_keys__")
-
-
-def is_domain_type(tp: Any) -> bool:
-    """Distinguish semantic Domain types from built-in Carrier/container types."""
-    if tp in (inspect.Parameter.empty, Any, object, None, type(None), Ellipsis):
+def _safe_issubclass(sub: Any, sup: Any) -> bool:
+    if not isinstance(sub, type):
         return False
-    if isinstance(tp, str):
+    if isinstance(sup, tuple):
+        return any(_safe_issubclass(sub, item) for item in sup)
+    if not isinstance(sup, type):
         return False
-
-    base = unwrap_annotated(tp)
-    if base in (inspect.Parameter.empty, Any, object, None, type(None), Ellipsis):
+    try:
+        return issubclass(sub, sup)
+    except TypeError:
         return False
-
-    origin = get_origin(base)
-    if origin in _UNION_ORIGINS:
-        return any(
-            is_domain_type(arg) for arg in get_args(base) if arg is not type(None)
-        )
-
-    if origin in (Literal, collections.abc.Callable, typing.ClassVar, typing.Final):
-        return False
-    param_spec = getattr(typing, "ParamSpec", None)
-    if isinstance(base, TypeVar) or (
-        param_spec is not None and getattr(base, "__class__", None) is param_spec
-    ):
-        return False
-
-    # NewType instances expose __supertype__
-    if hasattr(base, "__supertype__"):
-        return True
-
-    # Specific structured domain types must precede generic collection checks
-    if isinstance(base, type):
-        if issubclass(base, BaseModel):
-            return True
-        if dataclasses.is_dataclass(base):
-            return True
-        if _is_typeddict_type(base):
-            return True
-        if issubclass(base, Enum):
-            return True
-        if _is_namedtuple_type(base):
-            return True
-
-    if getattr(base, "__streamlet_flow__", False) or (
-        origin is not None and getattr(origin, "__streamlet_flow__", False)
-    ):
-        return False
-
-    if base is Result or origin is Result:
-        args = get_args(base)
-        return any(is_domain_type(arg) for arg in args)
-
-    if origin in _CONTAINER_ORIGINS:
-        args = get_args(base)
-        return any(is_domain_type(arg) for arg in args if arg is not Ellipsis)
-
-    if base in _CARRIER_ABCS or origin in _CARRIER_ABCS:
-        return False
-
-    if isinstance(base, type):
-        if base in _CARRIER_BUILTINS:
-            return False
-        return True
-
-    return False
 
 
 def _deserialize_exception(raw: Any) -> Exception:
-    """Reconstruct an Exception from a `{'type': ..., 'message': ...}` mapping."""
+    """Reconstruct an Exception from a ``{'type': ..., 'message': ...}`` mapping.
+
+    Uses a strict allowlist over ``streamlet.exceptions`` and ``builtins`` with
+    no dynamic imports. ``NodeValidationError`` lacks required structured
+    context in the minimal JSON payload and degrades lossily to ``RuntimeError``.
+    """
     if isinstance(raw, Exception):
         return raw
-    if isinstance(raw, Mapping):
-        tname = raw.get("type")
-        msg = raw.get("message")
-        if isinstance(tname, str) and isinstance(msg, str):
-            cls = getattr(_streamlet_exc, tname, None) or getattr(builtins, tname, None)
-            if isinstance(cls, type) and issubclass(cls, Exception):
-                try:
-                    return cls(msg)
-                except Exception:
-                    return RuntimeError(f"{tname}: {msg}")
-            return RuntimeError(f"{tname}: {msg}")
-    raise ValueError(
-        f"Expected an Exception or {{'type', 'message'}} dict, got {raw!r}"
+    tname, msg = (
+        (raw.get("type"), raw.get("message"))
+        if isinstance(raw, Mapping)
+        else (None, None)
     )
+    if not (isinstance(tname, str) and isinstance(msg, str)):
+        raise ValueError(
+            f"Expected an Exception or {{'type', 'message'}} dict, got {raw!r}"
+        )
+    if tname == "NodeValidationError":
+        return RuntimeError(f"{tname}: {msg}")
+    cls = getattr(_streamlet_exc, tname, None) or getattr(builtins, tname, None)
+    if not (isinstance(cls, type) and issubclass(cls, Exception)):
+        return RuntimeError(f"{tname}: {msg}")
+    try:
+        return cls(msg)
+    except Exception:
+        return RuntimeError(f"{tname}: {msg}")
 
 
 def _serialize_exception(exc: Exception) -> dict[str, str]:
@@ -297,7 +450,7 @@ def _serialize_exception(exc: Exception) -> dict[str, str]:
 
 
 class _ExceptionPydanticAnnotation:
-    """Pydantic core-schema annotation for Exception JSON round-trips."""
+    """Pydantic core-schema annotation for allowlisted Exception JSON round-trips."""
 
     @classmethod
     def __get_pydantic_core_schema__(
@@ -338,7 +491,19 @@ _SerializableException: TypeAlias = Annotated[Exception, _ExceptionPydanticAnnot
 
 @dataclass(frozen=True)
 class Result(Generic[T]):
-    """Fault-isolation container produced by `.try_()`."""
+    """Fault-isolation container produced by ``safe()``.
+
+    Attributes:
+        ok: ``True`` when the wrapped step succeeded.
+        value: Step return value when ``ok`` is ``True``.
+        error: Captured exception when ``ok`` is ``False``.
+        node_name: Optional logical name of the wrapped step.
+    """
+
+    __pydantic_config__: ClassVar[ConfigDict] = ConfigDict(
+        arbitrary_types_allowed=True,
+        revalidate_instances="always",
+    )
 
     ok: bool
     value: T | None = None
@@ -356,74 +521,99 @@ class Result(Generic[T]):
         )
 
 
-def _contains_result(tp: Any) -> bool:
-    if tp in (inspect.Parameter.empty, Any, None) or isinstance(tp, str):
-        return False
-    base = unwrap_annotated(tp)
-    if base is Result or get_origin(base) is Result:
-        return True
-    return any(_contains_result(arg) for arg in get_args(base))
+def _skip_adapter_warning(annotation: Any, exc: BaseException) -> None:
+    logger.warning(
+        "Skipping Pydantic validation for annotation %r: %s",
+        annotation,
+        exc,
+    )
+
+
+def _is_unadaptable_annotation(annotation: Any) -> bool:
+    return (
+        annotation is inspect.Parameter.empty
+        or annotation is Any
+        or isinstance(annotation, str)
+    )
+
+
+def _build_type_adapter_uncached(annotation: Any) -> TypeAdapter[Any] | None:
+    config = ConfigDict(arbitrary_types_allowed=True)
+    try:
+        ta: TypeAdapter[Any] = TypeAdapter(annotation, config=config)
+    except PydanticUserError as exc:
+        if exc.code != "type-adapter-config-unused":
+            _skip_adapter_warning(annotation, exc)
+            return None
+        try:
+            ta = TypeAdapter(annotation)
+        except _SKIP_ADAPTER_RETRY_ERRORS as retry_exc:
+            _skip_adapter_warning(annotation, retry_exc)
+            return None
+    except _SKIP_ADAPTER_ERRORS as exc:
+        _skip_adapter_warning(annotation, exc)
+        return None
+
+    if not getattr(ta, "pydantic_complete", True):
+        logger.warning(
+            "Skipping Pydantic validation for incomplete annotation %r",
+            annotation,
+        )
+        return None
+    return ta
+
+
+@functools.lru_cache(maxsize=1024)
+def _build_type_adapter_cached(annotation: Any) -> TypeAdapter[Any] | None:
+    return _build_type_adapter_uncached(annotation)
 
 
 def build_type_adapter(annotation: Any) -> TypeAdapter[Any] | None:
-    """Safely build a Pydantic TypeAdapter, returning None for non-schemable types."""
-    if annotation in (inspect.Parameter.empty, Any):
-        return None
-    if isinstance(annotation, str):
-        return None
-    if is_stream_annotation(annotation):
+    """Safely build and cache a Pydantic ``TypeAdapter``, or return ``None``.
+
+    Strips :class:`Depends` metadata before cache lookup while preserving
+    Pydantic constraints such as ``Field(...)``. Unhashable annotations bypass
+    the cache safely. Non-schemable or incomplete annotations log a warning and
+    return ``None``.
+
+    Args:
+        annotation: Raw type annotation to compile.
+
+    Returns:
+        Cached ``TypeAdapter`` instance, or ``None`` if validation is skipped.
+    """
+    if _is_unadaptable_annotation(annotation):
         return None
     is_sub, _ = is_subflow_annotation(annotation)
     if is_sub:
         return None
-
-    config = (
-        ConfigDict(arbitrary_types_allowed=True, revalidate_instances="always")
-        if _contains_result(annotation)
-        else ConfigDict(arbitrary_types_allowed=True)
-    )
+    cleaned = strip_depends_metadata(annotation)
+    if _is_unadaptable_annotation(cleaned):
+        return None
     try:
-        return TypeAdapter(annotation, config=config)
-    except PydanticUserError as exc:
-        if exc.code == "type-adapter-config-unused":
-            try:
-                return TypeAdapter(annotation)
-            except (
-                PydanticUserError,
-                PydanticSchemaGenerationError,
-                PydanticUndefinedAnnotation,
-                NameError,
-            ):
-                return None
-        return None
-    except (
-        PydanticSchemaGenerationError,
-        PydanticUndefinedAnnotation,
-        NameError,
-        TypeError,
-    ):
-        return None
+        hash(cleaned)
+    except TypeError:
+        return _build_type_adapter_uncached(cleaned)
+    return _build_type_adapter_cached(cleaned)
 
 
 @dataclass(frozen=True)
 class PortSpec:
-    """Typed parameter or return port declaration."""
+    """Pure typed parameter or return port declaration."""
 
     name: str
     annotation: Any = inspect.Parameter.empty
     default: Any = inspect.Parameter.empty
     has_default: bool = False
-    is_domain: bool = False
-    is_stream: bool = False
     is_subflow: bool = False
     subflow_output_type: Any = inspect.Parameter.empty
-    adapter: TypeAdapter[Any] | None = None
     param_kind: inspect._ParameterKind = inspect.Parameter.POSITIONAL_OR_KEYWORD
+    depends: Depends | None = None
 
 
 @dataclass(frozen=True)
 class NodeSpec:
-    """Immutable declaration of a `@node`-wrapped callable."""
+    """Immutable declaration of a ``@node``-wrapped callable."""
 
     name: str
     fn: Callable[..., Any]
@@ -432,10 +622,19 @@ class NodeSpec:
     params: tuple[PortSpec, ...]
     output: PortSpec
     tags: frozenset[str] = frozenset()
-    retry: RetryConfig | None = None
+    retry: RetryPolicy | None = None
     timeout: float | None = None
-    bound_kwargs: dict[str, Any] = field(default_factory=dict)
+    bound_kwargs: Mapping[str, Any] = field(
+        default_factory=lambda: types.MappingProxyType({})
+    )
     try_mode: bool = False
+    uid: int = field(default_factory=next_node_uid)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.bound_kwargs, types.MappingProxyType):
+            object.__setattr__(
+                self, "bound_kwargs", types.MappingProxyType(dict(self.bound_kwargs))
+            )
 
 
 def build_node_signature(
@@ -443,7 +642,7 @@ def build_node_signature(
     *,
     exclude_bound: bool = False,
 ) -> inspect.Signature:
-    """Build an `inspect.Signature` from a `NodeSpec`."""
+    """Build an ``inspect.Signature`` from a :class:`NodeSpec`."""
     params = [
         inspect.Parameter(
             name=p.name,
@@ -454,8 +653,7 @@ def build_node_signature(
         for p in spec.params
         if not (
             exclude_bound
-            and p.param_kind
-            not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+            and p.param_kind not in _VAR_PARAM_KINDS
             and p.name in spec.bound_kwargs
         )
     ]
@@ -465,69 +663,61 @@ def build_node_signature(
     )
 
 
+def _check_var_kw_overlap(
+    spec: NodeSpec,
+    user_kw: Mapping[str, Any],
+) -> None:
+    overlap = sorted(set(user_kw) & set(spec.bound_kwargs))
+    if overlap:
+        raise TypeError(
+            f"{spec.name}() got multiple values for bound keyword "
+            f"argument(s): {overlap!r}"
+        )
+
+
 def merge_bound_call(
     spec: NodeSpec,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
-    *,
-    isolate: Callable[[Any], Any] | None = None,
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-    """Merge `spec.bound_kwargs` into runtime `(args, kwargs)` preserving ParamKind."""
+    """Merge ``spec.bound_kwargs`` into runtime ``(args, kwargs)`` via stdlib bind.
+
+    Args:
+        spec: Target node specification containing ``bound_kwargs``.
+        args: Runtime positional arguments.
+        kwargs: Runtime keyword arguments.
+
+    Returns:
+        Merged ``(positional_args, keyword_args)`` ready to invoke ``spec.fn``.
+
+    Raises:
+        TypeError: If runtime arguments conflict with bound keyword arguments.
+    """
     if not spec.bound_kwargs:
         return args, kwargs
-    unbound_sig = build_node_signature(spec, exclude_bound=True)
-    bound = unbound_sig.bind(*args, **kwargs)
-    explicit_args = set(bound.arguments)
+    bound = build_node_signature(spec, exclude_bound=True).bind(*args, **kwargs)
     bound.apply_defaults()
-    merged_kwargs: dict[str, Any] = {}
-    pos_args: list[Any] = []
-    has_var_pos = any(
-        p.param_kind == inspect.Parameter.VAR_POSITIONAL for p in spec.params
+    regular = {p.name for p in spec.params if p.param_kind not in _VAR_PARAM_KINDS}
+    var_kw_name = next(
+        (p.name for p in spec.params if p.param_kind == inspect.Parameter.VAR_KEYWORD),
+        None,
     )
-    seen_var_pos = False
-    regular_param_names = {
-        p.name
-        for p in spec.params
-        if p.param_kind
-        not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
-    }
-
+    if var_kw_name is not None:
+        _check_var_kw_overlap(spec, bound.arguments[var_kw_name])
+    full_bound = build_node_signature(spec).bind_partial()
     for p in spec.params:
-        is_var = p.param_kind in (
-            inspect.Parameter.VAR_POSITIONAL,
-            inspect.Parameter.VAR_KEYWORD,
-        )
-        if not is_var and p.name in spec.bound_kwargs:
-            val = spec.bound_kwargs[p.name]
-            if isolate is not None:
-                val = isolate(val)
-        else:
-            val = bound.arguments[p.name]
-            if p.name not in explicit_args and isolate is not None:
-                val = isolate(val)
-        if p.param_kind == inspect.Parameter.POSITIONAL_ONLY:
-            pos_args.append(val)
-        elif p.param_kind == inspect.Parameter.VAR_POSITIONAL:
-            seen_var_pos = True
-            pos_args.extend(val)
-        elif p.param_kind == inspect.Parameter.VAR_KEYWORD:
-            overlap = set(val) & set(spec.bound_kwargs)
-            if overlap:
-                raise TypeError(
-                    f"{spec.name}() got multiple values for bound keyword "
-                    f"argument(s): {sorted(overlap)!r}"
-                )
-            merged_kwargs.update(val)
-        elif has_var_pos and not seen_var_pos:
-            pos_args.append(val)
-        else:
-            merged_kwargs[p.name] = val
-
-    for k, v in spec.bound_kwargs.items():
-        if k not in regular_param_names:
-            merged_kwargs[k] = isolate(v) if isolate is not None else v
-
-    return tuple(pos_args), merged_kwargs
+        if p.name in regular and p.name in spec.bound_kwargs:
+            full_bound.arguments[p.name] = spec.bound_kwargs[p.name]
+        elif p.name in bound.arguments:
+            full_bound.arguments[p.name] = bound.arguments[p.name]
+    extra_kw = {k: v for k, v in spec.bound_kwargs.items() if k not in regular}
+    if var_kw_name is not None and extra_kw:
+        full_bound.arguments[var_kw_name] = {
+            **full_bound.arguments[var_kw_name],
+            **extra_kw,
+        }
+        return full_bound.args, full_bound.kwargs
+    return full_bound.args, {**full_bound.kwargs, **extra_kw}
 
 
 def build_port_spec(
@@ -537,57 +727,106 @@ def build_port_spec(
     default: Any = inspect.Parameter.empty,
     param_kind: inspect._ParameterKind = inspect.Parameter.POSITIONAL_OR_KEYWORD,
 ) -> PortSpec:
-    """Construct a PortSpec from an inspected annotation and default."""
+    """Construct a pure :class:`PortSpec` from an annotation and default."""
     is_subflow, subflow_out = is_subflow_annotation(annotation)
-    is_stream = is_stream_annotation(annotation)
-    domain_target = subflow_out if is_subflow else annotation
+    depends = _extract_depends(annotation)
     return PortSpec(
         name=name,
         annotation=annotation,
         default=default,
         has_default=default is not inspect.Parameter.empty,
-        is_domain=is_domain_type(domain_target),
-        is_stream=is_stream,
         is_subflow=is_subflow,
         subflow_output_type=subflow_out,
-        adapter=build_type_adapter(annotation),
         param_kind=param_kind,
+        depends=depends,
     )
+
+
+def _get_raw_annotations(fn: Callable[..., Any]) -> dict[str, Any]:
+    if sys.version_info >= (3, 14):
+        import annotationlib
+
+        raw = annotationlib.get_annotations(fn, format=annotationlib.Format.FORWARDREF)
+        return dict(raw) if isinstance(raw, Mapping) else {}
+    else:
+        raw_legacy = getattr(fn, "__annotations__", None)
+        return dict(raw_legacy) if isinstance(raw_legacy, Mapping) else {}
+
+
+def _get_signature(fn: Callable[..., Any]) -> inspect.Signature:
+    if sys.version_info >= (3, 14):
+        import annotationlib
+
+        return inspect.signature(fn, annotation_format=annotationlib.Format.FORWARDREF)
+    else:
+        return inspect.signature(fn)
+
+
+def _is_unresolved_annotation(ann: Any) -> bool:
+    return isinstance(ann, (str, ForwardRef))
+
+
+def _get_fn_globalns(fn: Callable[..., Any]) -> dict[str, Any]:
+    try:
+        unwrapped = inspect.unwrap(fn)
+    except Exception:
+        unwrapped = fn
+    fn_globals = getattr(unwrapped, "__globals__", None)
+    if isinstance(fn_globals, Mapping):
+        return dict(fn_globals)
+    module_name = getattr(unwrapped, "__module__", None)
+    mod = sys.modules.get(module_name) if isinstance(module_name, str) else None
+    return dict(vars(mod)) if mod is not None else {}
+
+
+def _resolve_hints_with_fallback(
+    target: Callable[..., Any],
+    *,
+    globalns: dict[str, Any] | None = None,
+    localns: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        return get_type_hints(
+            target, globalns=globalns, localns=localns, include_extras=True
+        )
+    except (NameError, TypeError, AttributeError):
+        if localns is None:
+            return None
+    try:
+        return get_type_hints(target, globalns=globalns, include_extras=True)
+    except (NameError, TypeError, AttributeError):
+        return None
 
 
 def _safe_get_type_hints(
     fn: Callable[..., Any],
     caller_locals: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Resolve postponed/string annotations safely without crashing on local types."""
-    try:
-        return get_type_hints(fn, include_extras=True)
-    except (NameError, TypeError, AttributeError):
-        if caller_locals:
-            try:
-                return get_type_hints(
-                    fn,
-                    localns=dict(caller_locals),
-                    include_extras=True,
-                )
-            except (NameError, TypeError, AttributeError):
-                pass
-    # Fallback: resolve individual identifier strings from globals/caller_locals
-    raw_annotations = getattr(fn, "__annotations__", None)
-    if not isinstance(raw_annotations, dict):
+    """Resolve postponed/deferred annotations safely across Python 3.10–3.14."""
+    localns = dict(caller_locals) if caller_locals else None
+    full = _resolve_hints_with_fallback(fn, localns=localns)
+    if full is not None:
+        return full
+
+    raw_annotations = _get_raw_annotations(fn)
+    if not raw_annotations:
         return {}
-    ns: dict[str, Any] = {}
-    fn_globals = getattr(fn, "__globals__", None)
-    if isinstance(fn_globals, dict):
-        ns.update(fn_globals)
-    if caller_locals:
-        ns.update(caller_locals)
+
+    def _holder() -> None:
+        pass
+
+    globalns = _get_fn_globalns(fn)
     resolved: dict[str, Any] = {}
     for key, val in raw_annotations.items():
-        if not isinstance(val, str):
+        if not isinstance(val, (str, ForwardRef)):
             resolved[key] = val
-        elif val in ns:
-            resolved[key] = ns[val]
+            continue
+        _holder.__annotations__ = {key: val}
+        entry = _resolve_hints_with_fallback(
+            _holder, globalns=globalns, localns=localns
+        )
+        if entry is not None and key in entry:
+            resolved[key] = entry[key]
     return resolved
 
 
@@ -596,23 +835,23 @@ def inspect_callable(
     *,
     name: str | None = None,
     tags: Iterable[str] | str | None = None,
-    retry: RetryConfig | None = None,
+    retry: RetryPolicy | None = None,
     timeout: float | None = None,
     bound_kwargs: dict[str, Any] | None = None,
     try_mode: bool = False,
     caller_locals: Mapping[str, Any] | None = None,
 ) -> NodeSpec:
-    """Build a NodeSpec by inspecting a Python callable."""
+    """Build a :class:`NodeSpec` by inspecting a Python callable."""
     node_name = name or get_func_name(fn, "unnamed_node")
     qualname = getattr(fn, "__qualname__", node_name)
     normalized_tags = normalize_tags(tags)
-    sig = inspect.signature(fn)
+    sig = _get_signature(fn)
     hints = _safe_get_type_hints(fn, caller_locals=caller_locals)
 
     params: list[PortSpec] = []
     for p_name, param in sig.parameters.items():
         ann = hints.get(p_name, param.annotation)
-        if isinstance(ann, str):
+        if _is_unresolved_annotation(ann):
             ann = inspect.Parameter.empty
         params.append(
             build_port_spec(
@@ -624,30 +863,10 @@ def inspect_callable(
         )
 
     ret_ann = hints.get("return", sig.return_annotation)
-    if isinstance(ret_ann, str):
+    if _is_unresolved_annotation(ret_ann):
         ret_ann = inspect.Parameter.empty
     output = build_port_spec("return", ret_ann)
-
-    is_async_gen = inspect.isasyncgenfunction(fn)
-    is_gen = inspect.isgeneratorfunction(fn)
-    is_coro = inspect.iscoroutinefunction(fn)
-
-    if is_async_gen:
-        kind: CallKind = "async_stream"
-        output = dataclasses.replace(output, is_stream=True, adapter=None)
-    elif is_gen:
-        kind = "sync_stream"
-        output = dataclasses.replace(output, is_stream=True, adapter=None)
-    elif output.is_stream:
-        kind = (
-            "async_stream"
-            if (is_coro or is_async_stream_annotation(output.annotation))
-            else "sync_stream"
-        )
-    elif is_coro:
-        kind = "async"
-    else:
-        kind = "sync"
+    kind: CallKind = "async" if inspect.iscoroutinefunction(fn) else "sync"
 
     return NodeSpec(
         name=node_name,
@@ -666,7 +885,7 @@ def inspect_callable(
 
 @dataclass(frozen=True)
 class TaskVertex:
-    """Single executable node vertex (regular callable or dynamic `-> Flow` factory)."""
+    """Single executable node vertex (regular callable or dynamic subflow factory)."""
 
     id: str
     spec: NodeSpec
@@ -674,7 +893,7 @@ class TaskVertex:
 
 @dataclass(frozen=True)
 class ScopeVertex:
-    """Nested graph scope handling `.bind()` inputs and/or `.try_()` fault isolation."""
+    """Nested graph scope handling bound inputs and/or ``safe()`` isolation."""
 
     id: str
     body: GraphSpec
@@ -693,25 +912,36 @@ class ParallelVertex:
 
 @dataclass(frozen=True)
 class MapVertex:
-    """Dynamic N-way parallel map vertex executing `body` over each element."""
+    """Dynamic N-way parallel map vertex executing ``body`` over each element."""
 
     id: str
     body: GraphSpec
-    over: str | None = None
     name: str | None = None
 
 
 @dataclass(frozen=True)
 class LoopVertex:
-    """Bounded iterative vertex executing `body` up to `max_steps` times."""
+    """Bounded iterative vertex executing ``body`` up to ``max_steps`` times."""
 
     id: str
     body: GraphSpec
     max_steps: int
-    until: Callable[[Any], Any] | NodeSpec | None = None
+    until: Callable[[Any], Any] | NodeSpec | _FlowLike | None = None
 
 
-Vertex = TaskVertex | ScopeVertex | ParallelVertex | MapVertex | LoopVertex
+@dataclass(frozen=True)
+class FallbackVertex:
+    """Exception fallback vertex executing ``fallback`` if ``primary`` fails."""
+
+    id: str
+    primary: GraphSpec
+    fallback: GraphSpec
+    name: str | None = None
+
+
+Vertex: TypeAlias = (
+    TaskVertex | ScopeVertex | ParallelVertex | MapVertex | LoopVertex | FallbackVertex
+)
 
 
 @dataclass(frozen=True)
@@ -733,42 +963,7 @@ class RouteTransition:
     default_vertex_ids: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True)
-class BackEdgeTransition:
-    """Reserved cyclic back-edge transition for explicit iterative graphs."""
-
-    from_id: str
-    to_id: str
-    when: Callable[[Any], Any] | None = None
-    max_jumps: int = 100
-
-
-Transition = NextTransition | RouteTransition | BackEdgeTransition
-
-
-def _escape_label(text: str) -> str:
-    return text.replace('"', "'").replace("\n", " ")
-
-
-def _vertex_label(vertex: Vertex) -> str:
-    if isinstance(vertex, ParallelVertex):
-        return "parallel"
-    if isinstance(vertex, LoopVertex):
-        return f"loop max {vertex.max_steps}"
-    if isinstance(vertex, ScopeVertex):
-        base = vertex.name or vertex.body.name or "scope"
-        return _escape_label(f"{base} [try]" if vertex.try_mode else base)
-    if isinstance(vertex, MapVertex):
-        return _escape_label(f"map:{vertex.name or vertex.body.name or 'map'}")
-    base = vertex.spec.name
-    markers: list[str] = []
-    if vertex.spec.tags:
-        markers.extend(f"@{t}" for t in sorted(vertex.spec.tags))
-    if vertex.spec.try_mode:
-        markers.append("try")
-    if markers:
-        base = f"{base} [{' '.join(markers)}]"
-    return _escape_label(base)
+Transition: TypeAlias = NextTransition | RouteTransition
 
 
 @dataclass(frozen=True)
@@ -781,142 +976,9 @@ class GraphSpec:
     output_vertex_ids: tuple[str, ...]
     name: str | None = None
 
-    def with_back_edge(
-        self,
-        from_id: str,
-        to_id: str,
-        *,
-        when: Callable[[Any], Any] | None = None,
-        max_jumps: int = 100,
-    ) -> GraphSpec:
-        """Return a new GraphSpec with an explicit cyclic back-edge."""
-        if from_id not in self.vertices:
-            raise WiringError(
-                f"Back-edge source vertex {from_id!r} does not exist in graph"
-            )
-        if to_id not in self.vertices:
-            raise WiringError(
-                f"Back-edge target vertex {to_id!r} does not exist in graph"
-            )
-        if isinstance(max_jumps, bool) or not isinstance(max_jumps, int):
-            raise TypeError(f"max_jumps must be an int, got {type(max_jumps).__name__}")
-        if max_jumps < 1:
-            raise ValueError(f"max_jumps must be >= 1, got {max_jumps}")
-        edge = BackEdgeTransition(
-            from_id=from_id,
-            to_id=to_id,
-            when=when,
-            max_jumps=max_jumps,
-        )
-        return GraphSpec(
-            vertices=dict(self.vertices),
-            transitions=(*self.transitions, edge),
-            entry_id=self.entry_id,
-            output_vertex_ids=self.output_vertex_ids,
-            name=self.name,
-        )
-
-    def to_mermaid(self) -> str:
-        """Render the graph into valid Mermaid flowchart TD syntax."""
-        lines: list[str] = ["flowchart TD"]
-        seen_vertices: set[str] = set()
-        seen_edges: set[str] = set()
-
-        def _emit_edge(edge_line: str) -> None:
-            if edge_line not in seen_edges:
-                seen_edges.add(edge_line)
-                lines.append(edge_line)
-
-        def _render_vertex(vertex: Vertex, indent: str) -> None:
-            if vertex.id in seen_vertices:
-                return
-            seen_vertices.add(vertex.id)
-            if isinstance(vertex, ParallelVertex):
-                lines.append(f'{indent}subgraph {vertex.id}["parallel"]')
-                lines.append(f"{indent}    direction TB")
-                for branch in vertex.branches:
-                    _render_graph(branch, indent + "    ")
-                lines.append(f"{indent}end")
-            elif isinstance(vertex, ScopeVertex):
-                lines.append(f'{indent}subgraph {vertex.id}["{_vertex_label(vertex)}"]')
-                lines.append(f"{indent}    direction TB")
-                _render_graph(vertex.body, indent + "    ")
-                lines.append(f"{indent}end")
-            elif isinstance(vertex, LoopVertex):
-                lines.append(f'{indent}subgraph {vertex.id}["{_vertex_label(vertex)}"]')
-                lines.append(f"{indent}    direction TB")
-                _render_graph(vertex.body, indent + "    ")
-                for out_id in vertex.body.output_vertex_ids:
-                    _emit_edge(
-                        f'{indent}    {out_id} -.->|"loop max {vertex.max_steps}"| '
-                        f"{vertex.body.entry_id}"
-                    )
-                lines.append(f"{indent}end")
-            elif isinstance(vertex, TaskVertex) and vertex.spec.output.is_subflow:
-                lines.append(f'{indent}{vertex.id}[["{_vertex_label(vertex)}"]]')
-            else:
-                lines.append(f'{indent}{vertex.id}["{_vertex_label(vertex)}"]')
-
-        def _render_graph(graph: GraphSpec, indent: str) -> None:
-            for vertex in graph.vertices.values():
-                _render_vertex(vertex, indent)
-            for trans in graph.transitions:
-                if isinstance(trans, NextTransition):
-                    _emit_edge(f"{indent}{trans.from_id} --> {trans.to_id}")
-                elif isinstance(trans, RouteTransition):
-                    for key, target_id in trans.cases.items():
-                        lbl = _escape_label(repr(key))
-                        _emit_edge(f'{indent}{trans.from_id} -->|"{lbl}"| {target_id}')
-                    if trans.default_id is not None:
-                        _emit_edge(
-                            f'{indent}{trans.from_id} -->|"default"| {trans.default_id}'
-                        )
-                elif isinstance(trans, BackEdgeTransition):
-                    _emit_edge(
-                        f'{indent}{trans.from_id} -.->|"back max {trans.max_jumps}"| '
-                        f"{trans.to_id}"
-                    )
-
-        _render_graph(self, "    ")
-        return "\n".join(lines)
-
 
 def wrap_result_annotation(inner: Any) -> Any:
-    """Wrap an annotation in Result[inner] for try_mode outputs."""
+    """Wrap an annotation in ``Result[inner]`` for ``safe()`` outputs."""
     if inner is inspect.Parameter.empty:
         return Result[Any]
     return cast("Any", Result)[inner]
-
-
-def extract_sequence_element_type(tp: Any) -> tuple[bool, Any]:
-    """Check whether tp is Sequence/list/tuple/set/iterable and extract element type."""
-    if tp in (inspect.Parameter.empty, Any):
-        return True, Any
-    base = unwrap_annotated(tp)
-    if base in (list, tuple, set, frozenset, Sequence, collections.abc.Sequence):
-        return True, Any
-    origin = get_origin(base)
-    if origin in (
-        list,
-        set,
-        frozenset,
-        Sequence,
-        collections.abc.Sequence,
-        collections.abc.MutableSequence,
-        collections.abc.Iterable,
-        collections.abc.Collection,
-    ):
-        args = get_args(base)
-        return True, args[0] if args else Any
-    if origin is tuple:
-        args = get_args(base)
-        if not args:
-            return True, Any
-        if len(args) == 2 and args[1] is Ellipsis:
-            return True, args[0]
-        # Fixed-length homogeneous tuple -> element type, else Union
-        unique = tuple(dict.fromkeys(args))
-        if len(unique) == 1:
-            return True, unique[0]
-        return True, Union[unique]  # noqa: UP007
-    return False, inspect.Parameter.empty

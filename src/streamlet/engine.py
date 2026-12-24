@@ -1,1835 +1,1761 @@
-"""Pluggable execution engine, LocalRunner, and InMemoryArtifactStore."""
+"""Flask-style microkernel execution engine for compiled Streamlet DAGs."""
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import contextvars
-import copy
+import functools
 import inspect
+import itertools
+import logging
 import sys
-import threading
+import time
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
-from dataclasses import is_dataclass
-from typing import Any, TypeVar, cast
+from collections import deque
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, TypeAlias, cast, get_args, get_origin
 
-from pydantic import BaseModel, ValidationError
-
+from . import ir
 from .exceptions import (
-    MaxStepsExceededException,
-    NodeRetryExhaustedException,
-    NodeTimeoutException,
-    ValidationInputException,
-    ValidationOutputException,
+    MaxStepsError,
+    NodeValidationError,
+    RetryExhaustedError,
     WiringError,
 )
 from .ir import (
-    BackEdgeTransition,
+    FallbackVertex,
+    FlowGraph,
+    GraphNode,
     GraphSpec,
     LoopVertex,
     MapVertex,
-    NextTransition,
     NodeSpec,
     ParallelVertex,
-    PortSpec,
     Result,
     RouteTransition,
     ScopeVertex,
     TaskVertex,
-    Vertex,
+    _FlowLike,
+    _NodeLike,
     build_node_signature,
-    build_port_spec,
-    is_domain_type,
+    is_union_origin,
     merge_bound_call,
+    next_vertex_id,
     normalize_tags,
+    unwrap_annotated,
     wrap_result_annotation,
 )
 from .plugins import (
-    Artifact,
+    ArtifactRef,
     ArtifactStore,
-    ExecutionContext,
-    FlowPlugin,
-    RefArtifact,
-    Runner,
-    StreamArtifact,
+    InMemoryStore,
+    LocalWorker,
+    NextTaskCall,
+    Observer,
+    RetryMiddleware,
+    StreamletPlugin,
+    TaskContext,
     TaskEvent,
+    TaskMiddleware,
+    TaskSpec,
     TaskStatus,
-    ValueArtifact,
+    TimeoutMiddleware,
+    ValidationMiddleware,
+    Worker,
 )
+from .retry import validate_positive_int
 from .wiring import (
+    _LIST_AGG_ORIGINS,
+    BindingSource,
     BoundValueSource,
-    DomainSource,
-    HoistedInputSource,
-    OptionalScopeSource,
-    ParamBinding,
+    DependsSource,
+    EntryInputSource,
+    FallbackErrorSource,
+    PipeAggregateSource,
     PipeSource,
-    ProducerNameSource,
-    VertexWiring,
-    WiringPlan,
-    canonical_domain_key,
+    PipeUnpackSource,
+    _ExecutionPlan,
+    _FallbackPlan,
+    _LoopPlan,
+    _MapPlan,
+    _ScopePlan,
+    _unwrap_until_spec,
     compile_wiring,
-    find_vertex_carry_port,
-    is_type_compatible,
+    resolve_unresolved_depends,
 )
 
-__all__ = [
-    "Engine",
-    "InMemoryArtifactStore",
-    "LocalRunner",
-]
+if TYPE_CHECKING:
+    from .flow import Flow, Node
 
-_T = TypeVar("_T")
-_ANY_PORT = PortSpec(name="value", annotation=Any)
-_RESULT_PORT = PortSpec(name="result", annotation=Result[Any])
+__all__ = ["Engine"]
+
+logger = logging.getLogger(__name__)
 
 
-class _SyncAwaitableRejected(Exception):
-    """Internal marker preventing RetryConfig from retrying sync-awaitable errors."""
-
-    def __init__(self, error: TypeError) -> None:
-        super().__init__(str(error))
-        self.error = error
+class _UnsetType:
+    """Private sentinel class for omitted optional fields."""
 
 
-class InMemoryArtifactStore:
-    """Default in-memory ArtifactStore implementation."""
-
-    async def put(
-        self,
-        value: Any,
-        port: PortSpec,
-        *,
-        run_id: str,
-        key: str,
-    ) -> Artifact[Any]:
-        del run_id, key
-        if isinstance(value, (ValueArtifact, RefArtifact, StreamArtifact)):
-            return value
-        if port.is_stream:
-            return StreamArtifact(stream=value)
-        return ValueArtifact(value=value)
-
-    async def get(self, artifact: Artifact[Any], port: PortSpec) -> Any:
-        del port
-        if isinstance(artifact, ValueArtifact):
-            return artifact.value
-        if isinstance(artifact, StreamArtifact):
-            return artifact.stream
-        raise TypeError(
-            f"InMemoryArtifactStore cannot resolve RefArtifact {artifact.uri!r}; "
-            "configure a custom ArtifactStore on Engine"
-        )
+_UNSET = _UnsetType()
+_DEFAULT_ROUTE_KEY = object()
+_PASSTHROUGH_ERRORS: tuple[type[Exception], ...] = (WiringError, MaxStepsError)
+_VAR_PARAM_KINDS: tuple[inspect._ParameterKind, ...] = (
+    inspect.Parameter.VAR_POSITIONAL,
+    inspect.Parameter.VAR_KEYWORD,
+)
 
 
-def _validate_node_inputs(
-    spec: NodeSpec,
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-) -> tuple[tuple[Any, ...], dict[str, Any]]:
-    sig = build_node_signature(spec, exclude_bound=False)
-    bound = sig.bind(*args, **kwargs)
-    explicit_args = set(bound.arguments)
-    bound.apply_defaults()
+@dataclass(frozen=True)
+class _RawValue:
+    """Internal wrapper indicating a terminal task skipped ``store.put``."""
 
-    port_by_name = {p.name: p for p in spec.params}
-    for param_name, val in list(bound.arguments.items()):
-        if param_name not in explicit_args:
-            val = _isolate_value(val)
-            bound.arguments[param_name] = val
-        port = port_by_name.get(param_name)
-        if port is None or port.adapter is None:
-            continue
-        try:
-            if port.param_kind == inspect.Parameter.VAR_POSITIONAL:
-                bound.arguments[param_name] = tuple(
-                    port.adapter.validate_python(item) for item in val
-                )
-            elif port.param_kind == inspect.Parameter.VAR_KEYWORD:
-                bound.arguments[param_name] = {
-                    k: port.adapter.validate_python(v) for k, v in val.items()
-                }
-            else:
-                bound.arguments[param_name] = port.adapter.validate_python(val)
-        except ValidationError as exc:
-            raise ValidationInputException(
-                f"Input validation failed for parameter {param_name!r} of node "
-                f"{spec.name!r}: {exc}",
-                validation_error=exc,
-                node_name=spec.name,
-            ) from exc
-
-    out_pos: list[Any] = []
-    out_kw: dict[str, Any] = {}
-    remaining_pos = len(args)
-    for p in spec.params:
-        val = bound.arguments[p.name]
-        if p.param_kind == inspect.Parameter.VAR_POSITIONAL:
-            out_pos.extend(val)
-            remaining_pos = 0
-        elif p.param_kind == inspect.Parameter.VAR_KEYWORD:
-            out_kw.update(val)
-        elif p.param_kind == inspect.Parameter.POSITIONAL_ONLY or (
-            remaining_pos > 0 and p.name not in kwargs
-        ):
-            out_pos.append(val)
-            remaining_pos = max(0, remaining_pos - 1)
-        else:
-            out_kw[p.name] = val
-
-    return tuple(out_pos), out_kw
+    value: Any
 
 
-def _validate_node_output(spec: NodeSpec, value: Any) -> Any:
-    if spec.output.adapter is None:
-        return value
-    try:
-        return spec.output.adapter.validate_python(value)
-    except ValidationError as exc:
-        raise ValidationOutputException(
-            f"Output validation failed for node {spec.name!r}: {exc}",
-            validation_error=exc,
-            node_name=spec.name,
-        ) from exc
+@dataclass(frozen=True)
+class _ParallelOutput:
+    """Internal wrapper carrying branch artifacts from a ``ParallelVertex``."""
 
-
-def _reject_sync_awaitable(result: Any, node_name: str) -> None:
-    if not inspect.isawaitable(result):
-        return
-    if inspect.iscoroutine(result):
-        result.close()
-    raise _SyncAwaitableRejected(
-        TypeError(
-            f"sync node '{node_name}' returned an awaitable; "
-            "define the node function with 'async def' instead"
-        )
-    )
-
-
-def _invoke_sync_validated(
-    spec: NodeSpec,
-    call_args: tuple[Any, ...],
-    call_kwargs: dict[str, Any],
-) -> Any:
-    raw = spec.fn(*call_args, **call_kwargs)
-    _reject_sync_awaitable(raw, spec.name)
-    return _validate_node_output(spec, raw)
-
-
-def _run_sync_attempts(
-    spec: NodeSpec,
-    call_args: tuple[Any, ...],
-    call_kwargs: dict[str, Any],
-    *,
-    cancel_event: threading.Event | None = None,
-) -> Any:
-    """Execute a sync node with RetryConfig and cooperative timeout cancellation."""
-    cfg = spec.retry
-    attempts = (cfg.retry_count + 1) if cfg is not None else 1
-    for attempt_idx in range(attempts):
-        if cancel_event is not None and cancel_event.is_set():
-            return None
-        try:
-            return _invoke_sync_validated(spec, call_args, call_kwargs)
-        except (KeyboardInterrupt, SystemExit):
-            raise
-        except _SyncAwaitableRejected as marker:
-            raise marker.error from None
-        except Exception as exc:
-            if cfg is None or not cfg.should_retry(exc):
-                raise
-            if attempt_idx == cfg.retry_count:
-                raise NodeRetryExhaustedException(
-                    f"Node {spec.name!r} exhausted {cfg.retry_count} retries",
-                    node_name=spec.name,
-                    retry_count=cfg.retry_count,
-                    last_exception=exc,
-                ) from exc
-            delay = cfg.get_delay(attempt_idx)
-            if delay > 0:
-                if cancel_event is not None:
-                    if cancel_event.wait(delay):
-                        return None
-                else:
-                    threading.Event().wait(delay)
-    return None
-
-
-async def _await_with_budget(
-    coro: Coroutine[Any, Any, _T],
-    timeout: float,
-    node_name: str,
-) -> _T:
-    """Await a coroutine with a timeout preserving user-raised TimeoutError."""
-    if sys.version_info >= (3, 11):
-        try:
-            async with asyncio.timeout(timeout) as cm:
-                return await coro
-        except TimeoutError as exc:
-            if cm.expired():
-                raise NodeTimeoutException(
-                    f"Node {node_name!r} timed out after {timeout}s",
-                    node_name=node_name,
-                    timeout_seconds=timeout,
-                ) from exc
-            raise
-
-    # Python 3.10 fallback
-    task = asyncio.create_task(coro)
-    loop = asyncio.get_running_loop()
-    timed_out = False
-
-    def _on_timeout() -> None:
-        nonlocal timed_out
-        timed_out = True
-        task.cancel()
-
-    handle = loop.call_later(timeout, _on_timeout)
-    try:
-        result = await task
-        if timed_out:
-            raise NodeTimeoutException(
-                f"Node {node_name!r} timed out after {timeout}s",
-                node_name=node_name,
-                timeout_seconds=timeout,
-            )
-        return result
-    except asyncio.CancelledError as exc:
-        if timed_out:
-            raise NodeTimeoutException(
-                f"Node {node_name!r} timed out after {timeout}s",
-                node_name=node_name,
-                timeout_seconds=timeout,
-            ) from exc
-        raise
-    finally:
-        handle.cancel()
-        if not task.done():
-            task.cancel()
-            with contextlib.suppress(BaseException):
-                await task
-
-
-class LocalRunner:
-    """Default in-process Runner executing single node attempts."""
-
-    def execute_sync(
-        self,
-        spec: NodeSpec,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> Any:
-        """Execute a pure sync NodeSpec synchronously (preserving ContextVar)."""
-        if spec.kind != "sync":
-            raise TypeError(f"execute_sync only supports sync nodes, got {spec.kind!r}")
-        call_args, call_kwargs = _validate_node_inputs(spec, args, kwargs)
-        if spec.timeout is None:
-            return _run_sync_attempts(spec, call_args, call_kwargs)
-
-        done = threading.Event()
-        cancel_event = threading.Event()
-        ctx = contextvars.copy_context()
-        result_box: list[Any] = []
-        error_box: list[BaseException] = []
-
-        def _worker() -> None:
-            try:
-                result_box.append(
-                    ctx.run(
-                        _run_sync_attempts,
-                        spec,
-                        call_args,
-                        call_kwargs,
-                        cancel_event=cancel_event,
-                    )
-                )
-            except BaseException as exc:
-                error_box.append(exc)
-            finally:
-                done.set()
-
-        threading.Thread(target=_worker, daemon=True).start()
-        if not done.wait(spec.timeout):
-            cancel_event.set()
-            raise NodeTimeoutException(
-                f"Node {spec.name!r} timed out after {spec.timeout}s",
-                node_name=spec.name,
-                timeout_seconds=spec.timeout,
-            )
-        if error_box:
-            raise error_box[0]
-        return result_box[0]
-
-    async def execute(
-        self,
-        spec: NodeSpec,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-        context: ExecutionContext,
-    ) -> Artifact[Any]:
-        if spec.kind in ("sync_stream", "async_stream"):
-            raise NotImplementedError(
-                f"LocalRunner does not execute streaming node {spec.name!r} "
-                f"({spec.kind}); register a custom Runner plugin"
-            )
-
-        if context.metadata.get("_engine_validated"):
-            call_args, call_kwargs = args, kwargs
-        else:
-            call_args, call_kwargs = _validate_node_inputs(spec, args, kwargs)
-
-        async def _single_attempt() -> Any:
-            if spec.kind == "async":
-                raw = await spec.fn(*call_args, **call_kwargs)
-                return _validate_node_output(spec, raw)
-
-            ctx = contextvars.copy_context()
-            if spec.timeout is None:
-                return await asyncio.to_thread(
-                    ctx.run,
-                    _invoke_sync_validated,
-                    spec,
-                    call_args,
-                    call_kwargs,
-                )
-
-            # Sync node with timeout: daemon thread + copy_context() + Event
-            loop = asyncio.get_running_loop()
-            async_done = asyncio.Event()
-            result_box: list[Any] = []
-            error_box: list[BaseException] = []
-
-            def _worker() -> None:
-                try:
-                    result_box.append(
-                        ctx.run(_invoke_sync_validated, spec, call_args, call_kwargs)
-                    )
-                except BaseException as exc:
-                    error_box.append(exc)
-                finally:
-                    with contextlib.suppress(RuntimeError):
-                        loop.call_soon_threadsafe(async_done.set)
-
-            threading.Thread(target=_worker, daemon=True).start()
-            await async_done.wait()
-            if error_box:
-                raise error_box[0]
-            return result_box[0]
-
-        if spec.timeout is not None and not context.metadata.get("_engine_managed"):
-            val = await _await_with_budget(_single_attempt(), spec.timeout, spec.name)
-        else:
-            val = await _single_attempt()
-        return ValueArtifact(value=val)
-
-
-def _isolate_value(value: Any) -> Any:
-    if isinstance(value, (dict, list, set, bytearray, BaseModel)) or (
-        is_dataclass(value) and not isinstance(value, type)
-    ):
-        try:
-            return copy.deepcopy(value)
-        except Exception:
-            return copy.copy(value)
-    if isinstance(value, tuple):
-        items = tuple(_isolate_value(x) for x in value)
-        if all(a is b for a, b in zip(items, value, strict=True)):
-            return value
-        if hasattr(type(value), "_fields"):
-            return type(value)(*items)
-        return items
-    return value
-
-
-def _isolate_artifact(artifact: Artifact[Any]) -> Artifact[Any]:
-    if isinstance(artifact, ValueArtifact):
-        return ValueArtifact(value=_isolate_value(artifact.value))
-    return artifact
-
-
-class _RunScope:
-    """Isolated runtime scope holding materialized or reference artifacts."""
-
-    def __init__(
-        self,
-        *,
-        named_artifacts: dict[str, Artifact[Any]] | None = None,
-        domain_artifacts: dict[Any, dict[str, Artifact[Any]]] | None = None,
-        hoisted_artifacts: dict[str, Artifact[Any]] | None = None,
-        last_artifact: tuple[Artifact[Any], PortSpec] | None = None,
-    ) -> None:
-        self.named_artifacts: dict[str, Artifact[Any]] = (
-            dict(named_artifacts) if named_artifacts else {}
-        )
-        self.domain_artifacts: dict[Any, dict[str, Artifact[Any]]] = (
-            {k: dict(v) for k, v in domain_artifacts.items()}
-            if domain_artifacts
-            else {}
-        )
-        self.hoisted_artifacts: dict[str, Artifact[Any]] = (
-            dict(hoisted_artifacts) if hoisted_artifacts else {}
-        )
-        self.last_artifact: tuple[Artifact[Any], PortSpec] | None = last_artifact
-        self.written_named: set[str] = set()
-        self.written_domain: set[tuple[Any, str]] = set()
-
-    def clone(self) -> _RunScope:
-        """Return a value-isolated deep-copied child scope for concurrent branches."""
-        return _RunScope(
-            named_artifacts={
-                k: _isolate_artifact(v) for k, v in self.named_artifacts.items()
-            },
-            domain_artifacts={
-                dk: {pn: _isolate_artifact(art) for pn, art in slots.items()}
-                for dk, slots in self.domain_artifacts.items()
-            },
-            hoisted_artifacts={
-                k: _isolate_artifact(v) for k, v in self.hoisted_artifacts.items()
-            },
-            last_artifact=(
-                (_isolate_artifact(self.last_artifact[0]), self.last_artifact[1])
-                if self.last_artifact is not None
-                else None
-            ),
-        )
-
-    def record_output(
-        self,
-        producer_name: str,
-        artifact: Artifact[Any],
-        port: PortSpec,
-        *,
-        effective_type: Any | None = None,
-        is_domain: bool | None = None,
-        replace_domain: bool = False,
-    ) -> None:
-        eff_type = effective_type if effective_type is not None else port.annotation
-        eff_domain = is_domain if is_domain is not None else port.is_domain
-        self.named_artifacts[producer_name] = artifact
-        self.written_named.add(producer_name)
-        self.last_artifact = (artifact, port)
-        if eff_domain:
-            key = canonical_domain_key(eff_type)
-            if replace_domain:
-                self.replace_domain_artifact(key, producer_name, artifact)
-            else:
-                self.domain_artifacts.setdefault(key, {})[producer_name] = artifact
-                self.written_domain.add((key, producer_name))
-
-    def replace_domain_artifact(
-        self,
-        key: Any,
-        producer_name: str,
-        artifact: Artifact[Any],
-    ) -> None:
-        self.domain_artifacts[key] = {producer_name: artifact}
-        self.written_domain = {
-            entry for entry in self.written_domain if entry[0] != key
-        }
-        self.written_domain.add((key, producer_name))
+    items: tuple[Any, ...]
 
 
 class _StepCounter:
+    """Counts only ``loop`` iterations and dynamic subflow expansions."""
+
     def __init__(self, max_steps: int) -> None:
-        self.max_steps = max_steps
-        self.count = 0
+        self._max_steps = max_steps
+        self._count = 0
 
-    def step(self, node_name: str | None = None) -> None:
-        self.count += 1
-        if self.count > self.max_steps:
-            raise MaxStepsExceededException(
-                f"Execution exceeded max_steps={self.max_steps}",
+    @property
+    def count(self) -> int:
+        return self._count
+
+    def increment(self, node_name: str | None = None) -> int:
+        self._count += 1
+        if self._count > self._max_steps:
+            raise MaxStepsError(
+                f"Execution exceeded max_steps limit of {self._max_steps}",
                 node_name=node_name,
-                steps=self.count,
-                max_steps=self.max_steps,
+                steps=self._count,
+                max_steps=self._max_steps,
             )
+        return self._count
 
 
-def _vertex_name(vertex: Vertex) -> str:
-    if isinstance(vertex, ParallelVertex):
-        return "parallel"
-    if isinstance(vertex, LoopVertex):
-        return vertex.body.name or "loop"
-    if isinstance(vertex, ScopeVertex):
-        return vertex.name or vertex.body.name or "scope"
-    if isinstance(vertex, MapVertex):
-        return vertex.name or vertex.body.name or "map"
-    return vertex.spec.name
+@dataclass(frozen=True)
+class _NoPipe:
+    """No upstream pipe value is active on the current edge."""
 
 
-def _vertex_tags(vertex: Vertex) -> frozenset[str]:
-    return vertex.spec.tags if isinstance(vertex, TaskVertex) else frozenset()
+@dataclass(frozen=True)
+class _SinglePipe:
+    """Single upstream artifact passed across the current edge."""
+
+    artifact: Any
+
+
+@dataclass(frozen=True)
+class _ParallelPipe:
+    """Tuple of branch artifacts passed from a ``ParallelVertex``."""
+
+    artifacts: tuple[Any, ...]
+
+
+_PipeValue: TypeAlias = _NoPipe | _SinglePipe | _ParallelPipe
+_NO_PIPE = _NoPipe()
+
+
+@dataclass
+class _RunScope:
+    """Per-graph-call execution state with decoupled lifecycles.
+
+    - ``frame_inputs``: activation frame local to the current ``GraphSpec``
+      call (never inherited by child subgraphs).
+    - ``node_artifacts``: ``Depends`` upstream node result cache.
+    - ``pipe``: explicit edge pipe value (``_NoPipe | _SinglePipe | _ParallelPipe``).
+    - ``fallback_error``: exception injected strictly into the immediate
+      ``fallback`` branch frame.
+    """
+
+    frame_inputs: dict[str, Any] = field(default_factory=dict)
+    node_artifacts: dict[int, Any] = field(default_factory=dict)
+    pipe: _PipeValue = _NO_PIPE
+    fallback_error: Exception | None = None
+
+    def child_frame(
+        self,
+        frame_inputs: dict[str, Any] | None = None,
+        *,
+        pipe: _PipeValue = _NO_PIPE,
+        fallback_error: Exception | None = None,
+    ) -> _RunScope:
+        """Create a fresh activation frame for a child ``GraphSpec`` call."""
+        return _RunScope(
+            frame_inputs=dict(frame_inputs) if frame_inputs is not None else {},
+            node_artifacts=dict(self.node_artifacts),
+            pipe=pipe,
+            fallback_error=fallback_error,
+        )
+
+    def branch_scope(
+        self,
+        *,
+        fallback_error: Exception | None | _UnsetType = _UNSET,
+    ) -> _RunScope:
+        """Clone this frame for a sibling/primary/fallback branch in the same graph."""
+        return _RunScope(
+            frame_inputs=dict(self.frame_inputs),
+            node_artifacts=dict(self.node_artifacts),
+            pipe=self.pipe,
+            fallback_error=(
+                self.fallback_error
+                if isinstance(fallback_error, _UnsetType)
+                else fallback_error
+            ),
+        )
+
+
+@dataclass
+class _Runtime:
+    engine: Engine
+    run_id: str
+    step_counter: _StepCounter
+    artifact_seq: Iterator[int] = field(default_factory=lambda: itertools.count(1))
+    item_index: int | None = None
+    iteration: int | None = None
+    terminal_skip_put_id: str | None = None
+
+    def next_store_key(self, vertex_id: str, name: str) -> str:
+        """Allocate a unique immutable per-run SSA key for ``store.put``."""
+        return f"{next(self.artifact_seq)}:{vertex_id}:{name}"
+
+    def with_context(
+        self,
+        *,
+        item_index: int | None | _UnsetType = _UNSET,
+        iteration: int | None | _UnsetType = _UNSET,
+        terminal_skip_put_id: str | None | _UnsetType = _UNSET,
+    ) -> _Runtime:
+        return _Runtime(
+            engine=self.engine,
+            run_id=self.run_id,
+            step_counter=self.step_counter,
+            artifact_seq=self.artifact_seq,
+            item_index=(
+                self.item_index if isinstance(item_index, _UnsetType) else item_index
+            ),
+            iteration=(
+                self.iteration if isinstance(iteration, _UnsetType) else iteration
+            ),
+            terminal_skip_put_id=(
+                self.terminal_skip_put_id
+                if isinstance(terminal_skip_put_id, _UnsetType)
+                else terminal_skip_put_id
+            ),
+        )
+
+    async def emit_task_event(self, event: TaskEvent) -> None:
+        await self.engine._emit_observer_hook("on_task_event", event)
+
+    async def emit_status(
+        self,
+        task_id: str,
+        node_name: str,
+        status: TaskStatus,
+        *,
+        tags: frozenset[str] = frozenset(),
+        attempt: int = 1,
+        duration_ms: float = 0.0,
+        error: str | None = None,
+    ) -> None:
+        await self.emit_task_event(
+            TaskEvent(
+                run_id=self.run_id,
+                task_id=task_id,
+                node_name=node_name,
+                status=status,
+                tags=tags,
+                attempt=attempt,
+                duration_ms=duration_ms,
+                error=error,
+                item_index=self.item_index,
+                iteration=self.iteration,
+            )
+        )
+
+
+def _format_error(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _elapsed_ms(start: float) -> float:
+    return max(0.0, (time.perf_counter() - start) * 1000.0)
+
+
+def _ensure_protocol(obj: Any, proto: type[Any], label: str) -> Any:
+    if not isinstance(obj, proto):
+        raise TypeError(
+            f"{label} must implement {proto.__name__}, got {type(obj).__name__}"
+        )
+    return obj
+
+
+async def _invoke_middleware(
+    mw: TaskMiddleware,
+    call_next: NextTaskCall,
+    task: TaskSpec,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    ctx: TaskContext,
+) -> Any:
+    return await mw(call_next, task, args, kwargs, ctx)
+
+
+def _record_cleanup_error(primary_exc: BaseException, cleanup_exc: Exception) -> None:
+    if sys.version_info >= (3, 11):
+        primary_exc.add_note(
+            f"Sibling task cleanup error: {type(cleanup_exc).__name__}: {cleanup_exc}"
+        )
+    else:
+        logger.exception("Sibling task cleanup error", exc_info=cleanup_exc)
+
+
+async def _run_concurrent_tasks(coros: Sequence[Awaitable[Any]]) -> tuple[Any, ...]:
+    tasks: list[asyncio.Task[Any]] = [asyncio.ensure_future(coro) for coro in coros]
+    primary_exc: BaseException | None = None
+    pending: list[asyncio.Task[Any]] = []
+    try:
+        results = await asyncio.gather(*tasks)
+        return tuple(results)
+    except BaseException as exc:
+        primary_exc = exc
+        pending = [t for t in tasks if not t.done()]
+        for task in pending:
+            task.cancel()
+
+    cleanup_results = (
+        await asyncio.gather(*pending, return_exceptions=True) if pending else ()
+    )
+    for item in cleanup_results:
+        if isinstance(item, (KeyboardInterrupt, SystemExit)):
+            raise item
+        if isinstance(item, Exception):
+            _record_cleanup_error(primary_exc, item)
+    raise primary_exc
+
+
+def _collect_from_task(
+    vertex: TaskVertex, out: list[tuple[str, str, frozenset[str]]]
+) -> None:
+    out.append((vertex.id, vertex.spec.name, vertex.spec.tags))
+
+
+def _collect_from_scope(
+    vertex: ScopeVertex, out: list[tuple[str, str, frozenset[str]]]
+) -> None:
+    out.extend(_collect_vertices_by_ids(vertex.body, tuple(vertex.body.vertices)))
+
+
+def _collect_from_parallel(
+    vertex: ParallelVertex, out: list[tuple[str, str, frozenset[str]]]
+) -> None:
+    for branch in vertex.branches:
+        out.extend(_collect_vertices_by_ids(branch, tuple(branch.vertices)))
+
+
+def _collect_from_map(
+    vertex: MapVertex, out: list[tuple[str, str, frozenset[str]]]
+) -> None:
+    out.extend(_collect_vertices_by_ids(vertex.body, tuple(vertex.body.vertices)))
+
+
+def _collect_from_loop(
+    vertex: LoopVertex, out: list[tuple[str, str, frozenset[str]]]
+) -> None:
+    out.extend(_collect_vertices_by_ids(vertex.body, tuple(vertex.body.vertices)))
+
+
+def _collect_from_fallback(
+    vertex: FallbackVertex, out: list[tuple[str, str, frozenset[str]]]
+) -> None:
+    out.extend(_collect_vertices_by_ids(vertex.primary, tuple(vertex.primary.vertices)))
+    out.extend(
+        _collect_vertices_by_ids(vertex.fallback, tuple(vertex.fallback.vertices))
+    )
+
+
+_VERTEX_COLLECTORS: dict[
+    type[Any],
+    Callable[[Any, list[tuple[str, str, frozenset[str]]]], None],
+] = {
+    TaskVertex: _collect_from_task,
+    ScopeVertex: _collect_from_scope,
+    ParallelVertex: _collect_from_parallel,
+    MapVertex: _collect_from_map,
+    LoopVertex: _collect_from_loop,
+    FallbackVertex: _collect_from_fallback,
+}
 
 
 def _collect_vertices_by_ids(
     graph: GraphSpec,
     vertex_ids: Iterable[str],
-) -> list[Vertex]:
-    items: list[Vertex] = []
+) -> list[tuple[str, str, frozenset[str]]]:
+    collected: list[tuple[str, str, frozenset[str]]] = []
+    seen: set[str] = set()
     for vid in vertex_ids:
-        v = graph.vertices.get(vid)
-        if v is None:
+        if vid in seen:
             continue
-        if isinstance(v, ParallelVertex):
-            for branch in v.branches:
-                items.extend(_collect_vertices_by_ids(branch, branch.vertices.keys()))
-        elif isinstance(v, (LoopVertex, ScopeVertex)):
-            items.extend(_collect_vertices_by_ids(v.body, v.body.vertices.keys()))
-        else:
-            items.append(v)
-    return items
+        seen.add(vid)
+        vertex = graph.vertices.get(vid)
+        if vertex is None:
+            continue
+        collector = _VERTEX_COLLECTORS.get(type(vertex))
+        if collector is not None:
+            collector(vertex, collected)
+    return collected
+
+
+def _reachable_from(plan: _ExecutionPlan, start_id: str) -> set[str]:
+    visited: set[str] = {start_id}
+    queue: deque[str] = deque([start_id])
+    while queue:
+        cur = queue.popleft()
+        nxt = plan.next_edges.get(cur)
+        if nxt is not None and nxt not in visited:
+            visited.add(nxt)
+            queue.append(nxt)
+            continue
+        route = plan.route_edges.get(cur)
+        if route is None:
+            continue
+        targets = list(route.cases.values())
+        if route.default_id is not None:
+            targets.append(route.default_id)
+        for tgt in targets:
+            if tgt not in visited:
+                visited.add(tgt)
+                queue.append(tgt)
+    return visited
+
+
+def _match_fallback_exception(
+    exc: Exception,
+    exc_types: tuple[type[Exception], ...],
+) -> Exception | None:
+    if isinstance(exc, exc_types):
+        return exc
+    if (
+        isinstance(exc, RetryExhaustedError)
+        and exc.last_exception is not None
+        and isinstance(exc.last_exception, exc_types)
+    ):
+        return exc.last_exception
+    return None
+
+
+def _get_or_compile_flow(target: _FlowLike) -> tuple[FlowGraph, _ExecutionPlan]:
+    cached_graph = getattr(target, "_flow_graph", None)
+    cached_plan = getattr(target, "_plan", None)
+    if isinstance(cached_graph, FlowGraph) and isinstance(cached_plan, _ExecutionPlan):
+        return cached_graph, cached_plan
+    return compile_wiring(target._graph_spec)
+
+
+def _single_node_flow_graph(vid: str, spec: NodeSpec) -> FlowGraph:
+    node = GraphNode(
+        id=vid,
+        name=spec.name,
+        kind="subflow" if spec.output.is_subflow else "task",
+        tags=spec.tags,
+        retry=spec.retry,
+        timeout=spec.timeout,
+        parent_id=None,
+        try_mode=spec.try_mode,
+    )
+    return FlowGraph(
+        name=spec.name,
+        entry_id=vid,
+        output_ids=(vid,),
+        nodes=(node,),
+        edges=(),
+    )
+
+
+def _build_task_spec(vertex_id: str, spec: NodeSpec) -> TaskSpec:
+    return TaskSpec(
+        id=vertex_id,
+        name=spec.name,
+        fn=spec.fn,
+        kind=spec.kind,
+        signature=build_node_signature(spec),
+        output_type=spec.output.annotation,
+        tags=spec.tags,
+        retry=spec.retry,
+        timeout=spec.timeout,
+        is_subflow=spec.output.is_subflow,
+    )
+
+
+def _commit_scope(target: _RunScope, source: _RunScope) -> None:
+    target.node_artifacts.update(source.node_artifacts)
+    target.pipe = source.pipe
+    target.fallback_error = None
+
+
+def _unwrap_raw(value: Any) -> Any:
+    return value.value if isinstance(value, _RawValue) else value
+
+
+def _collect_pos_only_args(
+    spec: NodeSpec,
+    resolved: dict[str, Any],
+) -> tuple[list[Any], set[str]]:
+    pos_only_params = [
+        p for p in spec.params if p.param_kind == inspect.Parameter.POSITIONAL_ONLY
+    ]
+    last_pos_idx = max(
+        (idx for idx, p in enumerate(pos_only_params) if p.name in resolved),
+        default=-1,
+    )
+    pos_args = [
+        resolved.get(p.name, p.default)
+        for idx, p in enumerate(pos_only_params)
+        if idx <= last_pos_idx
+    ]
+    return pos_args, {p.name for p in pos_only_params}
+
+
+def _build_call_args_from_values(
+    spec: NodeSpec,
+    resolved: dict[str, Any],
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    pos_args, regular_names = _collect_pos_only_args(spec, resolved)
+    kw_args: dict[str, Any] = {}
+    for p in spec.params:
+        if p.param_kind in _VAR_PARAM_KINDS or p.name in regular_names:
+            continue
+        regular_names.add(p.name)
+        if p.name in resolved:
+            kw_args[p.name] = resolved[p.name]
+    for key, val in spec.bound_kwargs.items():
+        if key not in regular_names:
+            kw_args[key] = val
+    return tuple(pos_args), kw_args
+
+
+def _validate_map_input_runtime(items_val: Any, map_name: str) -> list[Any]:
+    if isinstance(items_val, (str, bytes, bytearray, Mapping)) or not isinstance(
+        items_val, Iterable
+    ):
+        raise WiringError(
+            f"Map input for {map_name!r} must be a non-string, non-mapping iterable, "
+            f"got {type(items_val).__name__}"
+        )
+    return list(items_val)
+
+
+def _select_route_target(
+    route_key: Any,
+    trans: RouteTransition,
+) -> tuple[object, str]:
+    try:
+        matched = route_key in trans.cases
+    except TypeError as exc:
+        raise WiringError(
+            f"Route key {route_key!r} of type {type(route_key).__name__} is unhashable"
+        ) from exc
+    if matched:
+        return route_key, trans.cases[route_key]
+    if trans.default_id is not None:
+        return _DEFAULT_ROUTE_KEY, trans.default_id
+    raise WiringError(
+        f"Route key {route_key!r} did not match any case and no default branch exists"
+    )
+
+
+def _type_hint_or_any(tp: Any) -> Any:
+    return Any if tp is inspect.Parameter.empty else tp
+
+
+def _param_hint_maps(
+    sig: inspect.Signature,
+) -> tuple[list[Any], dict[str, Any], Any, Any]:
+    pos_hints: list[Any] = []
+    kw_hints: dict[str, Any] = {}
+    var_pos_hint: Any = Any
+    var_kw_hint: Any = Any
+    for param in sig.parameters.values():
+        hint = _type_hint_or_any(param.annotation)
+        if param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            pos_hints.append(hint)
+        if param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            kw_hints[param.name] = hint
+        if param.kind == inspect.Parameter.VAR_POSITIONAL:
+            var_pos_hint = hint
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            var_kw_hint = hint
+    return pos_hints, kw_hints, var_pos_hint, var_kw_hint
+
+
+def _unwrap_optional(type_hint: Any) -> Any:
+    base = unwrap_annotated(type_hint)
+    if not is_union_origin(get_origin(base)):
+        return base
+    non_none = [
+        arg for arg in get_args(base) if unwrap_annotated(arg) is not type(None)
+    ]
+    return unwrap_annotated(non_none[0]) if len(non_none) == 1 else base
+
+
+def _expects_artifact_ref(type_hint: Any) -> bool:
+    base = unwrap_annotated(type_hint)
+    if base is ArtifactRef:
+        return True
+    if not is_union_origin(get_origin(base)):
+        return False
+    non_none = [
+        unwrapped
+        for arg in get_args(base)
+        if (unwrapped := unwrap_annotated(arg)) is not type(None)
+    ]
+    return bool(non_none) and all(arg is ArtifactRef for arg in non_none)
+
+
+def _map_over_hint(map_plan: _MapPlan) -> Any:
+    return next(
+        (
+            _type_hint_or_any(p.annotation)
+            for p in map_plan.body_plan.entry_params
+            if p.name == map_plan.over_param
+        ),
+        Any,
+    )
+
+
+def _aggregate_elem_hint(type_hint: Any, index: int, count: int) -> Any:
+    base = _unwrap_optional(type_hint)
+    origin = get_origin(base)
+    args = get_args(base)
+    if not args:
+        return Any
+    if origin is tuple:
+        if len(args) == 2 and args[1] is Ellipsis:
+            return args[0]
+        return args[index] if len(args) == count else Any
+    return args[0] if origin in _LIST_AGG_ORIGINS else Any
+
+
+def _initial_loop_artifact(loop_plan: _LoopPlan, scope: _RunScope) -> Any:
+    if loop_plan.uses_pipe:
+        return scope.pipe.artifact if isinstance(scope.pipe, _SinglePipe) else _UNSET
+    if loop_plan.carry_port is not None:
+        return scope.frame_inputs.get(loop_plan.carry_port.name, _UNSET)
+    return _UNSET
 
 
 class Engine:
-    """Pluggable execution engine orchestrating graphs, runners, stores, and plugins."""
+    """Flask-style microkernel executing compiled Streamlet DAGs via 4 slots.
+
+    Slots:
+        1. :class:`ArtifactStore` (``set_store``, default :class:`InMemoryStore`).
+        2. :class:`Worker` (``add_worker``, default :class:`LocalWorker`).
+        3. :class:`TaskMiddleware` (``add_middleware``, FIFO outside defaults).
+        4. :class:`Observer` (``add_observer``, exception-isolated hooks).
+    """
 
     def __init__(
         self,
-        default_runner: Runner | None = None,
         *,
-        runners: Sequence[tuple[Iterable[str] | str, Runner] | Runner]
-        | Mapping[Any, Runner]
-        | None = None,
-        artifact_store: ArtifactStore | None = None,
-        plugins: Sequence[FlowPlugin] | None = None,
+        workers: Sequence[Worker] | None = None,
+        default_worker: Worker | None = None,
+        store: ArtifactStore | None = None,
+        middlewares: Sequence[TaskMiddleware] | None = None,
+        observers: Sequence[Observer] | None = None,
+        plugins: Sequence[StreamletPlugin] | None = None,
+        use_defaults: bool = True,
         strict_tags: bool = False,
         max_steps: int = 10_000,
     ) -> None:
-        if isinstance(max_steps, bool) or not isinstance(max_steps, int):
-            raise TypeError(f"max_steps must be an int, got {type(max_steps).__name__}")
-        if max_steps < 1:
-            raise ValueError(f"max_steps must be >= 1, got {max_steps}")
-        self.default_runner: Runner = (
-            default_runner if default_runner is not None else LocalRunner()
+        self.extensions: dict[str, Any] = {}
+        self._max_steps = validate_positive_int("max_steps", max_steps)
+        self._use_defaults = bool(use_defaults)
+        self._strict_tags = bool(strict_tags)
+        self._default_worker: Worker = (
+            _ensure_protocol(default_worker, Worker, "default_worker")
+            if default_worker is not None
+            else LocalWorker()
         )
-        self._runners: list[tuple[frozenset[str], Runner]] = []
-        raw_runners: Any = runners
-        if raw_runners is not None:
-            if isinstance(raw_runners, Mapping):
-                for raw_tags, runner in raw_runners.items():
-                    self.register_runner(runner, raw_tags)
-            elif isinstance(raw_runners, Sequence) and not isinstance(
-                raw_runners, (str, bytes, bytearray)
-            ):
-                for entry in raw_runners:
-                    if isinstance(entry, tuple) and len(entry) == 2:
-                        raw_tags, runner = entry
-                        self.register_runner(runner, raw_tags)
-                    else:
-                        self.register_runner(entry)
-            else:
-                raise TypeError(
-                    "runners must be a Sequence or Mapping of Runner entries, "
-                    f"got {type(raw_runners).__name__}"
-                )
-        self.artifact_store: ArtifactStore = (
-            artifact_store if artifact_store is not None else InMemoryArtifactStore()
+        self._store: ArtifactStore = (
+            _ensure_protocol(store, ArtifactStore, "store")
+            if store is not None
+            else InMemoryStore()
         )
-        self.plugins: tuple[FlowPlugin, ...] = (
-            tuple(plugins) if plugins is not None else ()
+        self._default_middlewares: tuple[TaskMiddleware, ...] = (
+            (ValidationMiddleware(), TimeoutMiddleware(), RetryMiddleware())
+            if self._use_defaults
+            else ()
         )
-        self.strict_tags = strict_tags
-        self.max_steps = max_steps
+        self._workers: list[tuple[Worker, frozenset[str]]] = []
+        self._middlewares: list[TaskMiddleware] = []
+        self._observers: list[Observer] = []
+        self._plugins: list[StreamletPlugin] = []
+
+        for worker in workers or ():
+            self.add_worker(worker)
+        for mw in middlewares or ():
+            self.add_middleware(mw)
+        for observer in observers or ():
+            self.add_observer(observer)
+        for plugin in plugins or ():
+            self.register_plugin(plugin)
 
     @property
-    def runners(self) -> tuple[tuple[frozenset[str], Runner], ...]:
-        """Return registered `(capability_tags, runner)` pairs in registration order."""
-        return tuple(self._runners)
+    def workers(self) -> tuple[Worker, ...]:
+        """Registered tag-matched workers in registration order."""
+        return tuple(worker for worker, _ in self._workers)
 
-    def register_runner(
+    @property
+    def default_worker(self) -> Worker:
+        """Fallback worker for untagged tasks (and unmatched when not strict)."""
+        return self._default_worker
+
+    @property
+    def store(self) -> ArtifactStore:
+        """Configured artifact store."""
+        return self._store
+
+    @property
+    def middlewares(self) -> tuple[TaskMiddleware, ...]:
+        """Mounted middleware stack in FIFO outer-to-inner execution order."""
+        return (*self._middlewares, *self._default_middlewares)
+
+    @property
+    def observers(self) -> tuple[Observer, ...]:
+        """Registered lifecycle observers."""
+        return tuple(self._observers)
+
+    @property
+    def plugins(self) -> tuple[StreamletPlugin, ...]:
+        """Registered plugins whose ``init_engine`` completed successfully."""
+        return tuple(self._plugins)
+
+    @property
+    def strict_tags(self) -> bool:
+        """Whether unmatched tagged tasks raise :class:`WiringError`."""
+        return self._strict_tags
+
+    @property
+    def max_steps(self) -> int:
+        """Maximum combined loop iterations and dynamic subflow expansions."""
+        return self._max_steps
+
+    def register_plugin(self, plugin: StreamletPlugin) -> None:
+        """Validate and initialize a :class:`StreamletPlugin` on this engine.
+
+        Records ``plugin`` only after ``plugin.init_engine(self)`` succeeds.
+        """
+        _ensure_protocol(plugin, StreamletPlugin, "plugin")
+        plugin.init_engine(self)
+        self._plugins.append(plugin)
+
+    def add_worker(
         self,
-        runner: Runner,
+        worker: Worker,
         tags: Iterable[str] | str | None = None,
     ) -> None:
-        """Register a capability-tagged Runner plugin."""
-        if not isinstance(runner, Runner):
-            raise TypeError(
-                f"runner must satisfy Runner protocol, got {type(runner).__name__}"
-            )
-        raw_tags = tags if tags is not None else getattr(runner, "tags", None)
-        normalized = normalize_tags(raw_tags)
-        if not normalized:
+        """Register a tag-matched worker.
+
+        Uses ``worker.tags`` when ``tags`` is ``None``; otherwise overrides with
+        ``tags`` so untagged third-party adapters can be mounted explicitly.
+
+        Raises:
+            TypeError: If ``worker`` does not implement :class:`Worker`.
+            ValueError: If the effective tag set is empty.
+        """
+        _ensure_protocol(worker, Worker, "worker")
+        effective_tags = (
+            normalize_tags(worker.tags) if tags is None else normalize_tags(tags)
+        )
+        if not effective_tags:
             raise ValueError(
-                "Runner capability tags cannot be empty; provide non-empty tags "
-                "or set runner.tags"
+                "Registered worker must declare at least one non-empty tag"
             )
-        self._runners.append((normalized, runner))
+        self._workers.append((worker, effective_tags))
 
-    def _select_runner(self, spec: NodeSpec) -> Runner:
-        if not spec.tags:
-            return self.default_runner
-        matches = [
-            (idx, worker_tags, runner)
-            for idx, (worker_tags, runner) in enumerate(self._runners)
-            if spec.tags.issubset(worker_tags)
-        ]
-        if matches:
-            _, _, best = min(
-                matches,
-                key=lambda item: (len(item[1]) - len(spec.tags), item[0]),
+    def set_store(self, store: ArtifactStore) -> None:
+        """Replace the engine's :class:`ArtifactStore`."""
+        self._store = _ensure_protocol(store, ArtifactStore, "store")
+
+    def add_middleware(self, middleware: TaskMiddleware) -> None:
+        """Append a custom :class:`TaskMiddleware` in FIFO order outside defaults.
+
+        Raises:
+            ValueError: If ``use_defaults=True`` and a built-in
+                :class:`RetryMiddleware` is supplied (prevents double retries).
+        """
+        _ensure_protocol(middleware, TaskMiddleware, "middleware")
+        if self._use_defaults and isinstance(middleware, RetryMiddleware):
+            raise ValueError(
+                "RetryMiddleware is already mounted when use_defaults=True; "
+                "pass use_defaults=False to install a custom RetryMiddleware"
             )
-            return best
-        if self.strict_tags:
-            req = sorted(spec.tags)
-            avail = [sorted(w) for w, _ in self._runners]
-            raise WiringError(
-                f"No runner matches required tags {req!r} on node {spec.name!r}; "
-                f"registered capabilities: {avail!r}",
-                node_name=spec.name,
-            )
-        return self.default_runner
+        self._middlewares.append(middleware)
 
-    async def _emit_plugin_hook(self, hook_name: str, *args: Any) -> None:
-        for plugin in self.plugins:
-            hook = getattr(plugin, hook_name, None)
-            if hook is not None:
-                res = hook(*args)
-                if inspect.isawaitable(res):
-                    await res
-
-    async def _emit_vertex_status(
-        self,
-        vertex_id: str,
-        spec: NodeSpec,
-        status: TaskStatus,
-        *,
-        attempt: int = 1,
-        error: str | None = None,
-    ) -> None:
-        await self._emit_plugin_hook(
-            "on_task_event",
-            TaskEvent(
-                vertex_id=vertex_id,
-                node_name=spec.name,
-                status=status,
-                tags=spec.tags,
-                attempt=attempt,
-                error=error,
-            ),
-        )
-
-    async def _store_try_result(
-        self,
-        *,
-        ok: bool,
-        value: Any = None,
-        error: Exception | None = None,
-        node_name: str,
-        run_id: str,
-        key: str,
-        result_port: PortSpec = _RESULT_PORT,
-    ) -> Artifact[Any]:
-        return await self.artifact_store.put(
-            Result(ok=ok, value=value, error=error, node_name=node_name),
-            result_port,
-            run_id=run_id,
-            key=key,
-        )
-
-    async def _wrap_try_success(
-        self,
-        artifact: Artifact[Any],
-        port: PortSpec,
-        *,
-        node_name: str,
-        run_id: str,
-        key: str,
-        result_port: PortSpec = _RESULT_PORT,
-    ) -> Artifact[Any]:
-        raw_val = await self.artifact_store.get(artifact, port)
-        return await self._store_try_result(
-            ok=True,
-            value=raw_val,
-            node_name=node_name,
-            run_id=run_id,
-            key=key,
-            result_port=result_port,
-        )
+    def add_observer(self, observer: Observer) -> None:
+        """Register a lifecycle :class:`Observer`."""
+        self._observers.append(_ensure_protocol(observer, Observer, "observer"))
 
     def run(
         self,
-        target: GraphSpec | Any,
+        target: Flow[Any] | Node[Any, Any],
         *args: Any,
-        wiring: WiringPlan | None = None,
         **kwargs: Any,
     ) -> Any:
-        """Synchronously execute a GraphSpec or Flow outside a running event loop."""
+        """Execute a :class:`Flow` or :class:`Node` synchronously.
+
+        Raises:
+            RuntimeError: If called while an asyncio event loop is already running.
+        """
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            return asyncio.run(self.arun(target, *args, wiring=wiring, **kwargs))
+            return asyncio.run(self.arun(target, *args, **kwargs))
         raise RuntimeError(
-            "Engine.run() cannot be called from a running event loop; "
+            "Engine.run() cannot be called inside a running event loop; "
             "use 'await engine.arun(...)' instead"
         )
 
     async def arun(
         self,
-        target: GraphSpec | Any,
+        target: Flow[Any] | Node[Any, Any],
         *args: Any,
-        wiring: WiringPlan | None = None,
         **kwargs: Any,
     ) -> Any:
-        """Asynchronously execute a GraphSpec, Flow, or Node."""
-        if hasattr(target, "_to_flow") and callable(target._to_flow):
-            target = target._to_flow()
-        if isinstance(target, GraphSpec):
-            graph = target
-            plan = wiring if wiring is not None else compile_wiring(graph)
-        elif hasattr(target, "graph") and hasattr(target, "wiring"):
-            graph = target.graph
-            plan = wiring if wiring is not None else target.wiring
-        else:
-            raise TypeError(
-                "Engine expects a Flow, GraphSpec, or Node, "
-                f"got {type(target).__name__}"
-            )
+        """Execute a :class:`Flow` or :class:`Node` asynchronously."""
+        if isinstance(target, _NodeLike):
+            return await self._arun_node(target, args, kwargs)
+        if isinstance(target, _FlowLike):
+            return await self._arun_flow(target, args, kwargs)
+        raise TypeError(
+            f"Engine.arun() expects a Flow or Node, got {type(target).__name__}"
+        )
 
-        if plan.deferred_error is not None:
-            raise plan.deferred_error
-
-        bound = plan.signature.bind(*args, **kwargs)
-        explicit_args = set(bound.arguments)
-        bound.apply_defaults()
-
-        run_id = uuid.uuid4().hex
-        scope = _RunScope()
-        for hp in plan.hoisted_params:
-            val = bound.arguments[hp.name]
-            if hp.name not in explicit_args:
-                val = _isolate_value(val)
-            scope.hoisted_artifacts[hp.name] = await self.artifact_store.put(
-                val,
-                hp,
-                run_id=run_id,
-                key=f"input:{hp.name}",
-            )
-
-        counter = _StepCounter(self.max_steps)
-        await self._emit_plugin_hook("on_flow_start", graph, run_id)
-        try:
-            final_art = await self._execute_graph(
-                graph,
-                plan,
-                scope,
-                run_id=run_id,
-                counter=counter,
-            )
-            final_val = await self.artifact_store.get(final_art, plan.output_port)
-        except BaseException as exc:
-            await self._emit_plugin_hook("on_flow_end", graph, run_id, exc)
-            raise
-
-        await self._emit_plugin_hook("on_flow_end", graph, run_id, None)
-        return final_val
-
-    async def _resolve_binding(
+    async def _arun_node(
         self,
-        binding: ParamBinding,
-        scope: _RunScope,
-        *,
-        override_pipe_name: str | None = None,
+        target: _NodeLike,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
     ) -> Any:
-        param = binding.param
-        src = binding.source
-        if override_pipe_name is not None and param.name == override_pipe_name:
-            if scope.last_artifact is None:
-                raise WiringError(f"Missing loop carry-over value for {param.name!r}")
-            return await self.artifact_store.get(scope.last_artifact[0], param)
-        if isinstance(src, BoundValueSource):
-            return _isolate_value(src.value)
-        if isinstance(src, PipeSource):
-            if scope.last_artifact is None:
-                raise WiringError(
-                    f"Missing upstream pipe output for parameter {param.name!r}"
-                )
-            return await self.artifact_store.get(scope.last_artifact[0], param)
-        if isinstance(src, DomainSource):
-            key = canonical_domain_key(src.domain_type)
-            slots = scope.domain_artifacts.get(key, {})
-            art = slots.get(src.producer_name)
-            if art is None and len(slots) == 1:
-                art = next(iter(slots.values()))
-            if art is None:
-                raise WiringError(
-                    f"Missing Domain artifact {src.domain_type!r} for {param.name!r}"
-                )
-            return await self.artifact_store.get(art, param)
-        if isinstance(src, ProducerNameSource):
-            art = scope.named_artifacts.get(src.producer_name)
-            if art is None:
-                raise WiringError(
-                    f"Missing named artifact {src.producer_name!r} for {param.name!r}"
-                )
-            return await self.artifact_store.get(art, param)
-        if isinstance(src, HoistedInputSource):
-            art = scope.hoisted_artifacts.get(src.input_name)
-            if art is None:
-                raise WiringError(
-                    f"Missing flow argument {src.input_name!r} for {param.name!r}"
-                )
-            return await self.artifact_store.get(art, param)
-        if isinstance(src, OptionalScopeSource):
-            art = None
-            if src.producer_name is not None:
-                art = scope.named_artifacts.get(src.producer_name)
-            if art is None and src.domain_type is not None:
-                key = canonical_domain_key(src.domain_type)
-                slots = scope.domain_artifacts.get(key, {})
-                if slots:
-                    art = next(reversed(slots.values()))
-            return (
-                await self.artifact_store.get(art, param)
-                if art is not None
-                else _isolate_value(param.default)
+        spec = target.spec
+        vid = next_vertex_id("n")
+        flow_graph = _single_node_flow_graph(vid, spec)
+        run_id = uuid.uuid4().hex
+        runtime = _Runtime(
+            engine=self,
+            run_id=run_id,
+            step_counter=_StepCounter(self._max_steps),
+        )
+        flow_error: BaseException | None = None
+        try:
+            await self._emit_observer_hook("on_flow_start", run_id, flow_graph)
+            merged_args, merged_kwargs = merge_bound_call(spec, args, kwargs)
+            result = await self._execute_task(
+                runtime,
+                vid,
+                spec,
+                merged_args,
+                merged_kwargs,
             )
-        raise WiringError(f"Unsupported binding source {src!r} for {param.name!r}")
+            return _unwrap_raw(result)
+        except BaseException as exc:
+            flow_error = exc
+            raise
+        finally:
+            await self._emit_observer_hook(
+                "on_flow_end", run_id, flow_graph, flow_error, delay_cancel=True
+            )
 
-    async def _resolve_args(
+    async def _arun_flow(
         self,
-        vw: VertexWiring,
-        scope: _RunScope,
-        *,
-        override_pipe_name: str | None = None,
+        target: _FlowLike,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        flow_graph, plan = _get_or_compile_flow(target)
+        # Enforce two-stage Depends before on_flow_start and execution step 0.
+        resolve_unresolved_depends(plan)
+        bound = plan.signature.bind(*args, **kwargs)
+        # Keep only explicit caller arguments so each node/fallback keeps its
+        # own default unless a required fallback parameter falls back to primary.
+        run_id = uuid.uuid4().hex
+        runtime = _Runtime(
+            engine=self,
+            run_id=run_id,
+            step_counter=_StepCounter(self._max_steps),
+        )
+        scope = _RunScope(frame_inputs=dict(bound.arguments))
+        flow_error: BaseException | None = None
+        try:
+            await self._emit_observer_hook("on_flow_start", run_id, flow_graph)
+            raw_out = await self._execute_graph(runtime, plan, scope)
+            return await self._finalize_output(raw_out)
+        except BaseException as exc:
+            flow_error = exc
+            raise
+        finally:
+            await self._emit_observer_hook(
+                "on_flow_end", run_id, flow_graph, flow_error, delay_cancel=True
+            )
+
+    def _select_worker(self, task: TaskSpec) -> Worker:
+        if not task.tags:
+            return self._default_worker
+        best_worker: Worker | None = None
+        best_slack = -1
+        for worker, worker_tags in self._workers:
+            if task.tags <= worker_tags:
+                slack = len(worker_tags) - len(task.tags)
+                if best_worker is None or slack < best_slack:
+                    best_worker = worker
+                    best_slack = slack
+        if best_worker is not None:
+            return best_worker
+        if self._strict_tags:
+            raise WiringError(
+                f"No worker matches required tags {sorted(task.tags)!r} "
+                f"for node {task.name!r}",
+                node_name=task.name,
+            )
+        return self._default_worker
+
+    def _build_chain(self) -> NextTaskCall:
+        async def _terminal(
+            task: TaskSpec,
+            args: tuple[Any, ...],
+            kwargs: dict[str, Any],
+            ctx: TaskContext,
+        ) -> Any:
+            worker = self._select_worker(task)
+            return await worker.execute(task, args, kwargs, ctx)
+
+        stack = (*self._middlewares, *self._default_middlewares)
+        return functools.reduce(
+            lambda nxt, mw: functools.partial(_invoke_middleware, mw, nxt),
+            reversed(stack),
+            _terminal,
+        )
+
+    async def _deref(self, value: Any, *, type_hint: Any = Any) -> Any:
+        if isinstance(value, ArtifactRef):
+            if _expects_artifact_ref(type_hint):
+                return value
+            return await self._store.get(value, type_hint=_type_hint_or_any(type_hint))
+        return value
+
+    async def _deref_call_args(
+        self,
+        sig: inspect.Signature,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
     ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-        args: list[Any] = []
-        kwargs: dict[str, Any] = {}
-        for binding in vw.bindings:
-            val = await self._resolve_binding(
-                binding, scope, override_pipe_name=override_pipe_name
+        pos_hints, kw_hints, var_pos_hint, var_kw_hint = _param_hint_maps(sig)
+        pos_list: list[Any] = [
+            await self._deref(
+                val,
+                type_hint=pos_hints[idx] if idx < len(pos_hints) else var_pos_hint,
             )
-            if binding.param.param_kind == inspect.Parameter.POSITIONAL_ONLY:
-                args.append(val)
-            else:
-                kwargs[binding.param.name] = val
-        return tuple(args), kwargs
-
-    async def _run_with_lifecycle(
-        self,
-        *,
-        vertex_id: str,
-        spec: NodeSpec,
-        run_id: str,
-        try_mode: bool,
-        body: Callable[[], Awaitable[Artifact[Any]]],
-        result_port: PortSpec = _RESULT_PORT,
-    ) -> Artifact[Any]:
-        """Run a vertex body with QUEUED/RUNNING/COMPLETED/FAILED/CANCELLED events."""
-        await self._emit_vertex_status(vertex_id, spec, TaskStatus.QUEUED)
-        await self._emit_vertex_status(vertex_id, spec, TaskStatus.RUNNING)
-        try:
-            artifact = await body()
-        except asyncio.CancelledError:
-            await self._emit_vertex_status(vertex_id, spec, TaskStatus.CANCELLED)
-            raise
-        except Exception as exc:
-            if try_mode:
-                art = await self._store_try_result(
-                    ok=False,
-                    error=exc,
-                    node_name=spec.name,
-                    run_id=run_id,
-                    key=f"{vertex_id}:{spec.name}",
-                    result_port=result_port,
-                )
-                await self._emit_vertex_status(
-                    vertex_id, spec, TaskStatus.COMPLETED, error=str(exc)
-                )
-                return art
-            await self._emit_vertex_status(
-                vertex_id, spec, TaskStatus.FAILED, error=str(exc)
-            )
-            raise
-
-        await self._emit_vertex_status(vertex_id, spec, TaskStatus.COMPLETED)
-        return artifact
-
-    async def _invoke_runner_with_policies(
-        self,
-        *,
-        vertex_id: str,
-        spec: NodeSpec,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-        run_id: str,
-    ) -> Artifact[Any]:
-        """Enforce validation, retry (with attempt & RETRYING), and timeout budget."""
-        runner = self._select_runner(spec)
-        call_args, call_kwargs = _validate_node_inputs(spec, args, kwargs)
-        cancel_event = threading.Event()
-        cfg = spec.retry
-        attempts = (cfg.retry_count + 1) if cfg is not None else 1
-
-        async def _attempt_loop() -> Artifact[Any]:
-            for attempt_idx in range(attempts):
-                if cancel_event.is_set():
-                    raise asyncio.CancelledError
-                ctx = ExecutionContext(
-                    run_id=run_id,
-                    vertex_id=vertex_id,
-                    attempt=attempt_idx + 1,
-                    artifact_store=self.artifact_store,
-                    metadata={
-                        "_engine_validated": True,
-                        "_engine_managed": True,
-                        "_cancel_event": cancel_event,
-                    },
-                )
-                try:
-                    artifact = await runner.execute(spec, call_args, call_kwargs, ctx)
-                    if (
-                        isinstance(artifact, ValueArtifact)
-                        and not spec.output.is_subflow
-                        and not spec.output.is_stream
-                    ):
-                        validated = _validate_node_output(spec, artifact.value)
-                        artifact = await self.artifact_store.put(
-                            validated,
-                            spec.output,
-                            run_id=run_id,
-                            key=f"{vertex_id}:{spec.name}",
-                        )
-                    return artifact
-                except (KeyboardInterrupt, SystemExit, asyncio.CancelledError):
-                    raise
-                except _SyncAwaitableRejected as marker:
-                    raise marker.error from None
-                except Exception as exc:
-                    if cfg is None or not cfg.should_retry(exc):
-                        raise
-                    if attempt_idx == cfg.retry_count:
-                        raise NodeRetryExhaustedException(
-                            f"Node {spec.name!r} exhausted {cfg.retry_count} retries",
-                            node_name=spec.name,
-                            retry_count=cfg.retry_count,
-                            last_exception=exc,
-                        ) from exc
-                    await self._emit_vertex_status(
-                        vertex_id,
-                        spec,
-                        TaskStatus.RETRYING,
-                        attempt=attempt_idx + 2,
-                        error=str(exc),
-                    )
-                    delay = cfg.get_delay(attempt_idx)
-                    if delay > 0:
-                        await asyncio.sleep(delay)
-            raise AssertionError("unreachable")
-
-        try:
-            if spec.timeout is not None:
-                return await _await_with_budget(
-                    _attempt_loop(), spec.timeout, spec.name
-                )
-            return await _attempt_loop()
-        finally:
-            cancel_event.set()
-
-    async def _run_node_spec(
-        self,
-        *,
-        vertex_id: str,
-        spec: NodeSpec,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-        run_id: str,
-    ) -> Artifact[Any]:
-        eff_try = spec.try_mode
-        result_port = (
-            build_port_spec("return", wrap_result_annotation(spec.output.annotation))
-            if eff_try
-            else _RESULT_PORT
-        )
-
-        async def _body() -> Artifact[Any]:
-            artifact = await self._invoke_runner_with_policies(
-                vertex_id=vertex_id,
-                spec=spec,
-                args=args,
-                kwargs=kwargs,
-                run_id=run_id,
-            )
-            if eff_try and not spec.output.is_subflow:
-                return await self._wrap_try_success(
-                    artifact,
-                    spec.output,
-                    node_name=spec.name,
-                    run_id=run_id,
-                    key=f"{vertex_id}:{spec.name}",
-                    result_port=result_port,
-                )
-            return artifact
-
-        return await self._run_with_lifecycle(
-            vertex_id=vertex_id,
-            spec=spec,
-            run_id=run_id,
-            try_mode=eff_try,
-            body=_body,
-            result_port=result_port,
-        )
-
-    async def _run_subflow_spec(
-        self,
-        *,
-        vertex_id: str,
-        spec: NodeSpec,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-        scope: _RunScope,
-        run_id: str,
-        counter: _StepCounter,
-    ) -> Artifact[Any]:
-        eff_try = spec.try_mode
-        sub_out_port = build_port_spec("return", spec.output.subflow_output_type)
-        result_port = (
-            build_port_spec(
-                "return", wrap_result_annotation(spec.output.subflow_output_type)
-            )
-            if eff_try
-            else _RESULT_PORT
-        )
-
-        async def _body() -> Artifact[Any]:
-            plan_art = await self._invoke_runner_with_policies(
-                vertex_id=vertex_id,
-                spec=spec,
-                args=args,
-                kwargs=kwargs,
-                run_id=run_id,
-            )
-            flow_obj = (
-                plan_art.value
-                if isinstance(plan_art, ValueArtifact)
-                else await self.artifact_store.get(plan_art, spec.output)
-            )
-            if not (hasattr(flow_obj, "graph") and hasattr(flow_obj, "wiring")):
-                raise ValidationOutputException(
-                    f"Dynamic subflow node {spec.name!r} must return a Flow, "
-                    f"got {type(flow_obj).__name__}",
-                    node_name=spec.name,
-                )
-            sub_graph: GraphSpec = flow_obj.graph
-            sub_wiring: WiringPlan = flow_obj.wiring
-            if sub_wiring.deferred_error is not None:
-                raise sub_wiring.deferred_error
-            child_scope = scope.clone()
-            for hp in sub_wiring.hoisted_params:
-                if hp.name in child_scope.hoisted_artifacts:
-                    continue
-                if hp.name in child_scope.named_artifacts:
-                    child_scope.hoisted_artifacts[hp.name] = (
-                        child_scope.named_artifacts[hp.name]
-                    )
-                    continue
-                if hp.is_domain:
-                    d_key = canonical_domain_key(hp.annotation)
-                    slots = child_scope.domain_artifacts.get(d_key, {})
-                    if len(slots) == 1:
-                        child_scope.hoisted_artifacts[hp.name] = next(
-                            iter(slots.values())
-                        )
-                        continue
-                if hp.has_default:
-                    child_scope.hoisted_artifacts[
-                        hp.name
-                    ] = await self.artifact_store.put(
-                        _isolate_value(hp.default),
-                        hp,
-                        run_id=run_id,
-                        key=f"{vertex_id}:default:{hp.name}",
-                    )
-                    continue
-                raise WiringError(
-                    f"Missing parameter {hp.name!r} for dynamic subflow returned by "
-                    f"{spec.name!r}",
-                    node_name=spec.name,
-                )
-
-            sub_art = await self._execute_graph(
-                sub_graph,
-                sub_wiring,
-                child_scope,
-                run_id=run_id,
-                counter=counter,
-            )
-            sub_val = await self.artifact_store.get(sub_art, sub_out_port)
-            if sub_out_port.adapter is not None:
-                try:
-                    sub_val = sub_out_port.adapter.validate_python(sub_val)
-                except ValidationError as exc:
-                    raise ValidationOutputException(
-                        f"Dynamic subflow output validation failed for "
-                        f"{spec.name!r}: {exc}",
-                        validation_error=exc,
-                        node_name=spec.name,
-                    ) from exc
-
-            if eff_try:
-                return await self._store_try_result(
-                    ok=True,
-                    value=sub_val,
-                    node_name=spec.name,
-                    run_id=run_id,
-                    key=f"{vertex_id}:{spec.name}",
-                    result_port=result_port,
-                )
-            return await self.artifact_store.put(
-                sub_val,
-                sub_out_port,
-                run_id=run_id,
-                key=f"{vertex_id}:{spec.name}",
-            )
-
-        return await self._run_with_lifecycle(
-            vertex_id=vertex_id,
-            spec=spec,
-            run_id=run_id,
-            try_mode=eff_try,
-            body=_body,
-            result_port=result_port,
-        )
-
-    async def _execute_scope_vertex(
-        self,
-        vertex: ScopeVertex,
-        scope_plan: WiringPlan,
-        scope: _RunScope,
-        *,
-        run_id: str,
-        counter: _StepCounter,
-        override_pipe_name: str | None = None,
-    ) -> Artifact[Any]:
-        exec_scope = scope.clone() if vertex.try_mode else scope
-        saved_hoisted = dict(exec_scope.hoisted_artifacts)
-        seeded_domains: list[tuple[Any, str]] = []
-        scope_name = vertex.name or vertex.body.name or "scope"
-        wrapped_ann = (
-            wrap_result_annotation(scope_plan.output_type) if vertex.try_mode else None
-        )
-        try_port = (
-            build_port_spec(scope_name, wrapped_ann)
-            if wrapped_ann is not None
-            else _RESULT_PORT
-        )
-
-        if vertex.bound_inputs:
-            hp_by_name = {hp.name: hp for hp in scope_plan.hoisted_params}
-            for k, val in vertex.bound_inputs.items():
-                if k == override_pipe_name:
-                    continue
-                port = hp_by_name.get(k) or build_port_spec(k, Any)
-                art = await self.artifact_store.put(
-                    _isolate_value(val),
-                    port,
-                    run_id=run_id,
-                    key=f"{vertex.id}:bound:{k}",
-                )
-                exec_scope.hoisted_artifacts[k] = art
-                if port.is_domain:
-                    d_key = canonical_domain_key(port.annotation)
-                    if not exec_scope.domain_artifacts.get(d_key):
-                        exec_scope.domain_artifacts[d_key] = {k: art}
-                        seeded_domains.append((d_key, k))
-
-        try:
-            body_art = await self._execute_graph(
-                vertex.body,
-                scope_plan,
-                exec_scope,
-                run_id=run_id,
-                counter=counter,
-                initial_override_pipe=override_pipe_name,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            if vertex.try_mode:
-                err_art = await self._store_try_result(
-                    ok=False,
-                    error=exc,
-                    node_name=scope_name,
-                    run_id=run_id,
-                    key=f"{vertex.id}:{scope_name}",
-                    result_port=try_port,
-                )
-                scope.record_output(
-                    scope_name,
-                    err_art,
-                    try_port,
-                    effective_type=wrapped_ann,
-                    is_domain=is_domain_type(wrapped_ann),
-                )
-                return err_art
-            raise
-        finally:
-            if not vertex.try_mode:
-                exec_scope.hoisted_artifacts = saved_hoisted
-                for d_key, k in seeded_domains:
-                    if (d_key, k) not in exec_scope.written_domain:
-                        slots = exec_scope.domain_artifacts.get(d_key)
-                        if slots is not None and k in slots:
-                            slots.pop(k, None)
-                            if not slots:
-                                exec_scope.domain_artifacts.pop(d_key, None)
-
-        if vertex.try_mode:
-            inner_port = (
-                scope_plan.output_port
-                if scope_plan.output_port.annotation is not inspect.Parameter.empty
-                else (
-                    exec_scope.last_artifact[1]
-                    if exec_scope.last_artifact is not None
-                    else _ANY_PORT
-                )
-            )
-            ok_art = await self._wrap_try_success(
-                body_art,
-                inner_port,
-                node_name=scope_name,
-                run_id=run_id,
-                key=f"{vertex.id}:{scope_name}",
-                result_port=try_port,
-            )
-            scope.record_output(
-                scope_name,
-                ok_art,
-                try_port,
-                effective_type=wrapped_ann,
-                is_domain=is_domain_type(wrapped_ann),
-            )
-            return ok_art
-
-        return body_art
-
-    async def _run_concurrent_tasks(
-        self,
-        coros: Sequence[Coroutine[Any, Any, _T]],
-    ) -> list[_T]:
-        """Run branch coroutines concurrently with fail-fast sibling cancellation."""
-        if not coros:
-            return []
-        tasks = [asyncio.create_task(c) for c in coros]
-        pending = set(tasks)
-        try:
-            while pending:
-                done, pending = await asyncio.wait(
-                    pending,
-                    return_when=asyncio.FIRST_EXCEPTION,
-                )
-                for task in done:
-                    exc = task.exception()
-                    if exc is not None:
-                        for p in pending:
-                            p.cancel()
-                        if pending:
-                            await asyncio.gather(*pending, return_exceptions=True)
-                        raise exc
-            return [t.result() for t in tasks]
-        except BaseException:
-            for t in tasks:
-                if not t.done():
-                    t.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
-
-    async def _execute_parallel_vertex(
-        self,
-        vertex: ParallelVertex,
-        vw: VertexWiring,
-        branch_plans: tuple[WiringPlan, ...],
-        scope: _RunScope,
-        *,
-        run_id: str,
-        counter: _StepCounter,
-        override_pipe_name: str | None = None,
-    ) -> Artifact[Any]:
-        async def _run_branch(
-            branch: GraphSpec, bplan: WiringPlan
-        ) -> tuple[Artifact[Any], _RunScope]:
-            branch_scope = scope.clone()
-            art = await self._execute_graph(
-                branch,
-                bplan,
-                branch_scope,
-                run_id=run_id,
-                counter=counter,
-                initial_override_pipe=override_pipe_name,
-            )
-            return art, branch_scope
-
-        results = await self._run_concurrent_tasks(
-            [
-                _run_branch(b, bp)
-                for b, bp in zip(vertex.branches, branch_plans, strict=True)
-            ]
-        )
-
-        domain_branch_writers: dict[Any, list[tuple[int, str, Artifact[Any]]]] = {}
-        for b_idx, (_, bscope) in enumerate(results):
-            for k in bscope.written_named:
-                scope.named_artifacts[k] = bscope.named_artifacts[k]
-                scope.written_named.add(k)
-            for dk, pn in bscope.written_domain:
-                domain_branch_writers.setdefault(dk, []).append(
-                    (b_idx, pn, bscope.domain_artifacts[dk][pn])
-                )
-        for dk, entries in domain_branch_writers.items():
-            touched_branches = {b_idx for b_idx, _, _ in entries}
-            unique_prods = {pn for _, pn, _ in entries}
-            if len(touched_branches) == 1 and len(unique_prods) == 1:
-                _, pn, art = entries[-1]
-                scope.replace_domain_artifact(dk, pn, art)
-            else:
-                for _, pn, art in entries:
-                    scope.domain_artifacts.setdefault(dk, {})[pn] = art
-                    scope.written_domain.add((dk, pn))
-
-        if vw.parallel_mode == "homogeneous":
-            values = [
-                await self.artifact_store.get(art, bp.output_port)
-                for (art, _), bp in zip(results, branch_plans, strict=True)
-            ]
-            agg_port = build_port_spec("parallel", vw.parallel_output_type)
-            agg_art = await self.artifact_store.put(
-                values,
-                agg_port,
-                run_id=run_id,
-                key=f"{vertex.id}:parallel",
-            )
-            scope.last_artifact = (agg_art, agg_port)
-            return agg_art
-
-        scope.last_artifact = None
-        return results[-1][0]
-
-    async def _execute_map_vertex(
-        self,
-        vertex: MapVertex,
-        vw: VertexWiring,
-        plan: WiringPlan,
-        scope: _RunScope,
-        *,
-        run_id: str,
-        counter: _StepCounter,
-        override_pipe_name: str | None = None,
-    ) -> Artifact[Any]:
-        mapped_param = vw.mapped_param
-        if mapped_param is None:
-            raise WiringError(f"MapVertex {vertex.id!r} missing mapped_param")
-
-        map_name = vertex.name or vertex.body.name or "map"
-        body_plan = plan.map_body_plans[vertex.id]
-
-        if override_pipe_name == mapped_param.name and scope.last_artifact is not None:
-            seq_art, seq_port = scope.last_artifact
-        elif vw.mapped_from_hoisted is not None:
-            seq_art = scope.hoisted_artifacts[vw.mapped_from_hoisted]
-            seq_ann: Any = (
-                cast("Any", Sequence)[mapped_param.annotation]
-                if mapped_param.annotation not in (inspect.Parameter.empty, Any)
-                else Sequence[Any]
-            )
-            seq_port = next(
-                (hp for hp in plan.hoisted_params if hp.name == vw.mapped_from_hoisted),
-                None,
-            ) or build_port_spec(mapped_param.name, seq_ann)
-        elif scope.last_artifact is not None:
-            seq_art, seq_port = scope.last_artifact
-        else:
-            raise WiringError(f".map() on {map_name!r} missing upstream sequence")
-
-        items_raw = await self.artifact_store.get(seq_art, seq_port)
-        if not isinstance(items_raw, Iterable):
-            raise TypeError(
-                f".map() on {map_name!r} requires an Iterable, "
-                f"got {type(items_raw).__name__}"
-            )
-        items = list(items_raw)
-
-        non_mapped_override = (
-            override_pipe_name if override_pipe_name != mapped_param.name else None
-        )
-        base_by_name = {
-            b.param.name: await self._resolve_binding(
-                b, scope, override_pipe_name=non_mapped_override
-            )
-            for b in vw.bindings
-            if b.param.name != mapped_param.name
+            for idx, val in enumerate(args)
+        ]
+        deref_kw = {
+            name: await self._deref(val, type_hint=kw_hints.get(name, var_kw_hint))
+            for name, val in kwargs.items()
         }
+        return tuple(pos_list), deref_kw
 
-        item_out = body_plan.output_type
-        list_ann: Any = (
-            cast("Any", list)[item_out]
-            if item_out not in (inspect.Parameter.empty, Any)
-            else list[Any]
-        )
-        out_port = build_port_spec(map_name, list_ann)
+    async def _materialize(self, value: Any, *, type_hint: Any = Any) -> Any:
+        unwrapped = _unwrap_raw(value)
+        if isinstance(unwrapped, _ParallelOutput):
+            return tuple([await self._materialize(item) for item in unwrapped.items])
+        if isinstance(unwrapped, ArtifactRef):
+            return await self._deref(unwrapped, type_hint=type_hint)
+        return unwrapped
 
-        async def _run_item(idx: int, item: Any) -> Any:
-            item_scope = scope.clone()
-            item_art = await self.artifact_store.put(
-                _isolate_value(item),
-                mapped_param,
-                run_id=run_id,
-                key=f"{vertex.id}[{idx}]:{mapped_param.name}",
-            )
-            item_scope.hoisted_artifacts[mapped_param.name] = item_art
-            if mapped_param.is_domain:
-                item_scope.replace_domain_artifact(
-                    canonical_domain_key(mapped_param.annotation),
-                    mapped_param.name,
-                    item_art,
-                )
-            for b in vw.bindings:
-                if b.param.name == mapped_param.name:
-                    continue
-                item_scope.hoisted_artifacts[
-                    b.param.name
-                ] = await self.artifact_store.put(
-                    _isolate_value(base_by_name[b.param.name]),
-                    b.param,
-                    run_id=run_id,
-                    key=f"{vertex.id}[{idx}]:{b.param.name}",
-                )
-            art = await self._execute_graph(
-                vertex.body,
-                body_plan,
-                item_scope,
-                run_id=run_id,
-                counter=counter,
-            )
-            return await self.artifact_store.get(art, body_plan.output_port)
+    async def _finalize_output(self, raw_out: Any) -> Any:
+        unwrapped = _unwrap_raw(raw_out)
+        if isinstance(unwrapped, _ParallelOutput):
+            return tuple([await self._materialize(item) for item in unwrapped.items])
+        return unwrapped
 
-        mapped_values = await self._run_concurrent_tasks(
-            [_run_item(i, item) for i, item in enumerate(items)]
-        )
-        agg_art = await self.artifact_store.put(
-            mapped_values,
-            out_port,
-            run_id=run_id,
-            key=f"{vertex.id}:map",
-        )
-        scope.record_output(
-            map_name,
-            agg_art,
-            out_port,
-            effective_type=list_ann,
-            is_domain=is_domain_type(list_ann),
-        )
-        return agg_art
-
-    async def _eval_predicate(
+    async def _emit_observer_hook(
         self,
-        pred: Any,
-        value: Any,
-        *,
-        run_id: str = "predicate",
-        vertex_id: str = "predicate",
-    ) -> bool:
-        if isinstance(pred, NodeSpec) or (
-            hasattr(pred, "spec") and isinstance(pred.spec, NodeSpec)
-        ):
-            pred_spec = pred if isinstance(pred, NodeSpec) else pred.spec
-            p_args, p_kwargs = merge_bound_call(
-                pred_spec, (value,), {}, isolate=_isolate_value
-            )
-            art = await self._invoke_runner_with_policies(
-                vertex_id=vertex_id,
-                spec=pred_spec,
-                args=p_args,
-                kwargs=p_kwargs,
-                run_id=run_id,
-            )
-            return bool(await self.artifact_store.get(art, pred_spec.output))
-        if hasattr(pred, "graph") and hasattr(pred, "wiring"):
-            return bool(await self.arun(pred, value))
-        if hasattr(pred, "arun") and callable(pred.arun):
-            return bool(await pred.arun(value))
-        res = pred(value)
-        if inspect.isawaitable(res):
-            res = await res
-        return bool(res)
+        hook_name: str,
+        *args: Any,
+        delay_cancel: bool = False,
+    ) -> None:
+        pending_cancel: asyncio.CancelledError | None = None
+        for observer in self._observers:
+            hook = getattr(observer, hook_name)
+            try:
+                res = hook(*args)
+                if inspect.isawaitable(res):
+                    await res
+            except asyncio.CancelledError as exc:
+                if not delay_cancel:
+                    raise
+                if pending_cancel is None:
+                    pending_cancel = exc
+            except Exception:
+                logger.exception(
+                    "Observer %s.%s raised an exception",
+                    type(observer).__name__,
+                    hook_name,
+                )
+        if pending_cancel is not None:
+            raise pending_cancel
 
-    async def _emit_skipped_vertices(
+    async def _emit_skipped(
         self,
+        runtime: _Runtime,
         graph: GraphSpec,
         vertex_ids: Iterable[str],
     ) -> None:
-        for v in _collect_vertices_by_ids(graph, vertex_ids):
-            await self._emit_plugin_hook(
-                "on_task_event",
-                TaskEvent(
-                    vertex_id=v.id,
-                    node_name=_vertex_name(v),
-                    status=TaskStatus.SKIPPED,
-                    tags=_vertex_tags(v),
+        for vid, name, tags in _collect_vertices_by_ids(graph, vertex_ids):
+            await runtime.emit_status(vid, name, TaskStatus.SKIPPED, tags=tags)
+
+    async def _resolve_source(
+        self,
+        source: BindingSource,
+        scope: _RunScope,
+        type_hint: Any,
+        consumer_name: str,
+    ) -> Any:
+        resolver = _SOURCE_RESOLVERS.get(type(source))
+        if resolver is None:
+            raise WiringError(f"Unsupported binding source: {type(source).__name__}")
+        return await resolver(self, source, scope, type_hint, consumer_name)
+
+    async def _resolve_bindings(
+        self,
+        bindings: Mapping[str, BindingSource],
+        scope: _RunScope,
+        params_by_name: Mapping[str, Any],
+        consumer_name: str,
+    ) -> dict[str, Any]:
+        resolved: dict[str, Any] = {}
+        for name, source in bindings.items():
+            hint = params_by_name.get(name, Any)
+            val = await self._resolve_source(source, scope, hint, consumer_name)
+            if val is not _UNSET:
+                resolved[name] = val
+        return resolved
+
+    async def _run_dynamic_subflow(
+        self,
+        runtime: _Runtime,
+        spec: NodeSpec,
+        sub_plan: _ExecutionPlan,
+    ) -> Any:
+        runtime.step_counter.increment(node_name=spec.name)
+        sub_scope = _RunScope()
+        sub_runtime = runtime.with_context(terminal_skip_put_id=None)
+        raw_sub = await self._execute_graph(sub_runtime, sub_plan, sub_scope)
+        return await self._finalize_output(raw_sub)
+
+    async def _persist_task_output(
+        self,
+        runtime: _Runtime,
+        vertex_id: str,
+        spec: NodeSpec,
+        result: Any,
+        *,
+        skip_store_put: bool,
+        type_hint: Any,
+    ) -> Any:
+        if isinstance(result, ArtifactRef):
+            return result
+        if skip_store_put:
+            return _RawValue(result)
+        return await self._store.put(
+            result,
+            run_id=runtime.run_id,
+            key=runtime.next_store_key(vertex_id, spec.name),
+            type_hint=_type_hint_or_any(type_hint),
+        )
+
+    async def _execute_subflow_output(
+        self,
+        runtime: _Runtime,
+        vertex_id: str,
+        spec: NodeSpec,
+        subflow_obj: _FlowLike,
+        *,
+        skip_store_put: bool,
+    ) -> Any:
+        _, sub_plan = _get_or_compile_flow(subflow_obj)
+        resolve_unresolved_depends(sub_plan)
+        req_entry = [p.name for p in sub_plan.entry_params if not p.has_default]
+        if req_entry:
+            raise WiringError(
+                f"Dynamic subflow returned by {spec.name!r} must not require "
+                f"unbound entry parameter(s) {req_entry!r}",
+                node_name=spec.name,
+            )
+        sub_out = await self._run_dynamic_subflow(runtime, spec, sub_plan)
+        return await self._persist_task_output(
+            runtime,
+            vertex_id,
+            spec,
+            sub_out,
+            skip_store_put=skip_store_put,
+            type_hint=spec.output.subflow_output_type,
+        )
+
+    async def _execute_task(
+        self,
+        runtime: _Runtime,
+        vertex_id: str,
+        spec: NodeSpec,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        *,
+        skip_store_put: bool = False,
+    ) -> Any:
+        task_spec = _build_task_spec(vertex_id, spec)
+        attempt_box = [1]
+
+        def _record_attempt(attempt_num: int) -> None:
+            attempt_box[0] = attempt_num
+
+        ctx = TaskContext(
+            run_id=runtime.run_id,
+            task_id=vertex_id,
+            store=self._store,
+            attempt=1,
+            cancel_event=None,
+            metadata={},
+            item_index=runtime.item_index,
+            iteration=runtime.iteration,
+            emit=runtime.emit_task_event,
+            record_attempt=_record_attempt,
+        )
+        await runtime.emit_status(
+            vertex_id, spec.name, TaskStatus.QUEUED, tags=spec.tags
+        )
+        t0 = time.perf_counter()
+        await runtime.emit_status(
+            vertex_id, spec.name, TaskStatus.RUNNING, tags=spec.tags
+        )
+        try:
+            call_args, call_kwargs = await self._deref_call_args(
+                task_spec.signature, args, kwargs
+            )
+            chain = self._build_chain()
+            raw_result = await chain(task_spec, call_args, call_kwargs, ctx)
+            if isinstance(raw_result, (*ir._REGISTERED_FLOW_TYPES, _FlowLike)):
+                artifact = await self._execute_subflow_output(
+                    runtime,
+                    vertex_id,
+                    spec,
+                    cast("_FlowLike", raw_result),
+                    skip_store_put=skip_store_put,
+                )
+            elif spec.output.is_subflow:
+                raise NodeValidationError(
+                    f"Subflow node {spec.name!r} must return a Flow, "
+                    f"got {type(raw_result).__name__}",
+                    phase="output",
+                    node_name=spec.name,
+                )
+            else:
+                # store.put runs strictly outside the middleware onion.
+                artifact = await self._persist_task_output(
+                    runtime,
+                    vertex_id,
+                    spec,
+                    raw_result,
+                    skip_store_put=skip_store_put,
+                    type_hint=spec.output.annotation,
+                )
+        except asyncio.CancelledError:
+            await runtime.emit_status(
+                vertex_id,
+                spec.name,
+                TaskStatus.CANCELLED,
+                tags=spec.tags,
+                attempt=attempt_box[0],
+                duration_ms=_elapsed_ms(t0),
+            )
+            raise
+        except Exception as exc:
+            await runtime.emit_status(
+                vertex_id,
+                spec.name,
+                TaskStatus.FAILED,
+                tags=spec.tags,
+                attempt=attempt_box[0],
+                duration_ms=_elapsed_ms(t0),
+                error=_format_error(exc),
+            )
+            raise
+
+        await runtime.emit_status(
+            vertex_id,
+            spec.name,
+            TaskStatus.COMPLETED,
+            tags=spec.tags,
+            attempt=attempt_box[0],
+            duration_ms=_elapsed_ms(t0),
+        )
+        return artifact
+
+    async def _exec_task_vertex(
+        self,
+        runtime: _Runtime,
+        plan: _ExecutionPlan,
+        vertex: TaskVertex,
+        scope: _RunScope,
+    ) -> Any:
+        bindings = plan.vertex_wiring.get(vertex.id, {})
+        hints = {p.name: p.annotation for p in vertex.spec.params}
+        resolved = await self._resolve_bindings(
+            bindings, scope, hints, vertex.spec.name
+        )
+        args, kwargs = _build_call_args_from_values(vertex.spec, resolved)
+        skip_put = runtime.terminal_skip_put_id == vertex.id
+        artifact = await self._execute_task(
+            runtime,
+            vertex.id,
+            vertex.spec,
+            args,
+            kwargs,
+            skip_store_put=skip_put,
+        )
+        scope.node_artifacts[vertex.spec.uid] = artifact
+        scope.pipe = _SinglePipe(artifact)
+        scope.fallback_error = None
+        return artifact
+
+    async def _exec_scope_vertex(
+        self,
+        runtime: _Runtime,
+        plan: _ExecutionPlan,
+        vertex: ScopeVertex,
+        scope: _RunScope,
+    ) -> Any:
+        scope_plan = plan.scope_plans[vertex.id]
+        hints = {p.name: p.annotation for p in scope_plan.body_plan.entry_params}
+        resolved = await self._resolve_bindings(
+            scope_plan.entry_bindings, scope, hints, scope_plan.scope_name
+        )
+        inner_scope = scope.child_frame(resolved, fallback_error=scope.fallback_error)
+        if not vertex.try_mode:
+            out = await self._execute_graph(
+                runtime.with_context(terminal_skip_put_id=None),
+                scope_plan.body_plan,
+                inner_scope,
+            )
+            _commit_scope(scope, inner_scope)
+            return out
+        return await self._exec_safe_scope(
+            runtime, vertex, scope_plan, inner_scope, scope
+        )
+
+    async def _exec_safe_scope(
+        self,
+        runtime: _Runtime,
+        vertex: ScopeVertex,
+        scope_plan: _ScopePlan,
+        inner_scope: _RunScope,
+        outer_scope: _RunScope,
+    ) -> Any:
+        body_runtime = runtime.with_context(
+            terminal_skip_put_id=scope_plan.terminal_skip_put_id
+        )
+        res_obj: Result[Any]
+        try:
+            raw = await self._execute_graph(
+                body_runtime, scope_plan.body_plan, inner_scope
+            )
+            value = await self._materialize(
+                raw, type_hint=scope_plan.body_plan.output_port.annotation
+            )
+            res_obj = Result(ok=True, value=value, node_name=scope_plan.scope_name)
+        except _PASSTHROUGH_ERRORS:
+            raise
+        except Exception as exc:
+            err_node = getattr(exc, "node_name", None) or scope_plan.scope_name
+            res_obj = Result(ok=False, error=exc, node_name=err_node)
+
+        # Store put stays strictly outside the safe() catch block.
+        try:
+            artifact = await self._store.put(
+                res_obj,
+                run_id=runtime.run_id,
+                key=runtime.next_store_key(vertex.id, scope_plan.scope_name),
+                type_hint=wrap_result_annotation(
+                    scope_plan.body_plan.output_port.annotation
                 ),
             )
+        except Exception as exc:
+            await runtime.emit_status(
+                vertex.id,
+                scope_plan.scope_name,
+                TaskStatus.FAILED,
+                error=_format_error(exc),
+            )
+            raise
 
-    async def _execute_loop_vertex(
+        outer_scope.pipe = _SinglePipe(artifact)
+        outer_scope.fallback_error = None
+        return artifact
+
+    async def _exec_parallel_vertex(
         self,
-        vertex: LoopVertex,
-        plan: WiringPlan,
+        runtime: _Runtime,
+        plan: _ExecutionPlan,
+        vertex: ParallelVertex,
         scope: _RunScope,
-        *,
-        run_id: str,
-        counter: _StepCounter,
-        override_pipe_name: str | None = None,
-    ) -> Artifact[Any]:
-        body_plan = plan.loop_plans[vertex.id]
-        carry_port = plan.loop_carry_port.get(vertex.id)
-        carry_param = plan.loop_carry_param.get(vertex.id)
-        loop_art: Artifact[Any] = ValueArtifact(value=None)
-        override_entry: str | None = override_pipe_name
-        saved_hoisted = dict(scope.hoisted_artifacts)
+    ) -> Any:
+        branch_plans = plan.parallel_plans[vertex.id]
+        branch_scopes = [scope.branch_scope() for _ in branch_plans]
+        sub_runtime = runtime.with_context(terminal_skip_put_id=None)
+        coros = [
+            self._execute_graph(sub_runtime, b_plan, b_scope)
+            for b_plan, b_scope in zip(branch_plans, branch_scopes, strict=True)
+        ]
+        results = await _run_concurrent_tasks(coros)
+        for b_scope in branch_scopes:
+            scope.node_artifacts.update(b_scope.node_artifacts)
+        items = tuple(_unwrap_raw(r) for r in results)
+        scope.pipe = _ParallelPipe(items)
+        scope.fallback_error = None
+        return _ParallelOutput(items)
 
-        try:
-            for iter_idx in range(vertex.max_steps):
-                loop_art = await self._execute_graph(
-                    vertex.body,
-                    body_plan,
-                    scope,
-                    run_id=run_id,
-                    counter=counter,
-                    initial_override_pipe=override_entry,
+    async def _read_map_items(
+        self,
+        map_plan: _MapPlan,
+        scope: _RunScope,
+    ) -> list[Any]:
+        if not map_plan.uses_pipe:
+            over_src = map_plan.entry_bindings.get(map_plan.over_param)
+            resolved = (
+                None
+                if over_src is None
+                else await self._resolve_source(over_src, scope, Any, map_plan.map_name)
+            )
+            raw_val = None if resolved is _UNSET else await self._materialize(resolved)
+            return _validate_map_input_runtime(raw_val, map_plan.map_name)
+        if isinstance(scope.pipe, _ParallelPipe):
+            target_hint = _map_over_hint(map_plan)
+            raw_val = [
+                await self._materialize(item, type_hint=target_hint)
+                for item in scope.pipe.artifacts
+            ]
+        elif isinstance(scope.pipe, _SinglePipe):
+            raw_val = await self._materialize(scope.pipe.artifact)
+        else:
+            raw_val = None
+        return _validate_map_input_runtime(raw_val, map_plan.map_name)
+
+    async def _exec_map_vertex(
+        self,
+        runtime: _Runtime,
+        plan: _ExecutionPlan,
+        vertex: MapVertex,
+        scope: _RunScope,
+    ) -> Any:
+        map_plan = plan.map_plans[vertex.id]
+        items = await self._read_map_items(map_plan, scope)
+        if items:
+            extra_bindings = {
+                name: src
+                for name, src in map_plan.entry_bindings.items()
+                if name != map_plan.over_param
+            }
+            extra_hints = {
+                p.name: p.annotation for p in map_plan.body_plan.entry_params
+            }
+            base_frame = (
+                await self._resolve_bindings(
+                    extra_bindings, scope, extra_hints, map_plan.map_name
                 )
-                out_val = await self.artifact_store.get(loop_art, body_plan.output_port)
-                if vertex.until is not None and await self._eval_predicate(
-                    vertex.until,
-                    out_val,
-                    run_id=run_id,
-                    vertex_id=f"{vertex.id}:until",
-                ):
-                    break
-                if iter_idx + 1 < vertex.max_steps and carry_param is not None:
-                    scope.hoisted_artifacts[carry_param] = loop_art
-                    scope.last_artifact = (loop_art, body_plan.output_port)
-                    if carry_port is not None and carry_port.is_domain:
-                        d_key = canonical_domain_key(carry_port.annotation)
-                        scope.replace_domain_artifact(d_key, carry_param, loop_art)
-                    override_entry = carry_param
-        finally:
-            scope.hoisted_artifacts = saved_hoisted
+                if extra_bindings
+                else {}
+            )
 
-        scope.last_artifact = (loop_art, body_plan.output_port)
-        return loop_art
+            async def _run_item(idx: int, item: Any) -> Any:
+                item_scope = scope.child_frame(
+                    {**base_frame, map_plan.over_param: item},
+                    fallback_error=scope.fallback_error,
+                )
+                item_runtime = runtime.with_context(
+                    item_index=idx,
+                    terminal_skip_put_id=None,
+                )
+                raw = await self._execute_graph(
+                    item_runtime, map_plan.body_plan, item_scope
+                )
+                return await self._materialize(raw)
+
+            results = list(
+                await _run_concurrent_tasks(
+                    [_run_item(idx, item) for idx, item in enumerate(items)]
+                )
+            )
+        else:
+            results = []
+        artifact = await self._store.put(
+            results,
+            run_id=runtime.run_id,
+            key=runtime.next_store_key(vertex.id, map_plan.map_name),
+            type_hint=map_plan.output_type,
+        )
+        scope.pipe = _SinglePipe(artifact)
+        scope.fallback_error = None
+        return artifact
+
+    async def _eval_loop_until(
+        self,
+        runtime: _Runtime,
+        vertex: LoopVertex,
+        loop_plan: _LoopPlan,
+        current_art: Any,
+        scope: _RunScope,
+        iter_idx: int,
+    ) -> bool:
+        pred = vertex.until
+        if pred is None:
+            return False
+        current_val = await self._materialize(
+            current_art, type_hint=loop_plan.body_plan.output_port.annotation
+        )
+        iter_rt = runtime.with_context(iteration=iter_idx, terminal_skip_put_id=None)
+        if loop_plan.until_flow_plan is not None:
+            pred_frame = (
+                {loop_plan.until_param_name: current_val}
+                if loop_plan.until_param_name is not None
+                else {}
+            )
+            pred_scope = scope.child_frame(pred_frame)
+            pred_out = await self._execute_graph(
+                iter_rt, loop_plan.until_flow_plan, pred_scope
+            )
+            return bool(await self._materialize(pred_out))
+        if _unwrap_until_spec(pred) is not None:
+            raise WiringError(
+                f"Loop {loop_plan.loop_name!r} 'until' node predicate was not compiled"
+            )
+        if not callable(pred):
+            raise TypeError(
+                f"Loop 'until' predicate must be callable, got {type(pred).__name__}"
+            )
+        if inspect.iscoroutinefunction(pred):
+            return bool(await pred(current_val))
+        raw = await asyncio.to_thread(pred, current_val)
+        if inspect.isawaitable(raw):
+            return bool(await raw)
+        return bool(raw)
+
+    async def _prepare_loop_scope(
+        self,
+        loop_plan: _LoopPlan,
+        scope: _RunScope,
+    ) -> _RunScope:
+        if loop_plan.uses_pipe:
+            return scope.child_frame(
+                pipe=scope.pipe, fallback_error=scope.fallback_error
+            )
+        if not loop_plan.entry_bindings:
+            return scope.child_frame(fallback_error=scope.fallback_error)
+        hints = {p.name: p.annotation for p in loop_plan.body_plan.entry_params}
+        resolved = await self._resolve_bindings(
+            loop_plan.entry_bindings, scope, hints, loop_plan.loop_name
+        )
+        return scope.child_frame(resolved, fallback_error=scope.fallback_error)
+
+    async def _exec_loop_vertex(
+        self,
+        runtime: _Runtime,
+        plan: _ExecutionPlan,
+        vertex: LoopVertex,
+        scope: _RunScope,
+    ) -> Any:
+        loop_plan = plan.loop_plans[vertex.id]
+        carry_port = loop_plan.carry_port
+        base_scope = await self._prepare_loop_scope(loop_plan, scope)
+        current_art = _initial_loop_artifact(loop_plan, base_scope)
+        for iter_idx in range(vertex.max_steps):
+            runtime.step_counter.increment(node_name=loop_plan.loop_name)
+            iter_scope = base_scope.branch_scope()
+            if iter_idx > 0 and carry_port is not None:
+                if loop_plan.uses_pipe:
+                    iter_scope.pipe = _SinglePipe(current_art)
+                else:
+                    iter_scope.frame_inputs[carry_port.name] = current_art
+            iter_rt = runtime.with_context(
+                iteration=iter_idx, terminal_skip_put_id=None
+            )
+            raw_body_out = _unwrap_raw(
+                await self._execute_graph(iter_rt, loop_plan.body_plan, iter_scope)
+            )
+            current_art = (
+                await self._materialize(raw_body_out)
+                if isinstance(raw_body_out, _ParallelOutput)
+                else raw_body_out
+            )
+            if vertex.until is not None and await self._eval_loop_until(
+                runtime, vertex, loop_plan, current_art, scope, iter_idx
+            ):
+                break
+        else:
+            if vertex.until is not None:
+                raise MaxStepsError(
+                    f"Loop {loop_plan.loop_name!r} exhausted max_steps="
+                    f"{vertex.max_steps} without satisfying 'until'",
+                    node_name=loop_plan.loop_name,
+                    steps=runtime.step_counter.count,
+                    max_steps=vertex.max_steps,
+                )
+
+        scope.pipe = _NO_PIPE if current_art is _UNSET else _SinglePipe(current_art)
+        scope.fallback_error = None
+        return current_art
+
+    async def _exec_fallback_vertex(
+        self,
+        runtime: _Runtime,
+        plan: _ExecutionPlan,
+        vertex: FallbackVertex,
+        scope: _RunScope,
+    ) -> Any:
+        fb_plan: _FallbackPlan = plan.fallback_plans[vertex.id]
+        sub_runtime = runtime.with_context(terminal_skip_put_id=None)
+        shared_inputs: dict[str, Any] | None = None
+        if fb_plan.entry_bindings is None:
+            primary_scope = scope.branch_scope()
+        else:
+            hints = {p.name: p.annotation for p in fb_plan.primary_plan.entry_params}
+            shared_inputs = await self._resolve_bindings(
+                fb_plan.entry_bindings, scope, hints, fb_plan.fallback_name
+            )
+            primary_scope = scope.child_frame(
+                shared_inputs, fallback_error=scope.fallback_error
+            )
+        try:
+            primary_out = await self._execute_graph(
+                sub_runtime, fb_plan.primary_plan, primary_scope
+            )
+        except _PASSTHROUGH_ERRORS:
+            raise
+        except Exception as exc:
+            matched: Exception | None = exc
+            if fb_plan.fallback_error_types is not None:
+                matched = _match_fallback_exception(exc, fb_plan.fallback_error_types)
+            if matched is None:
+                await self._emit_skipped(
+                    runtime, vertex.fallback, tuple(vertex.fallback.vertices)
+                )
+                raise
+            fb_scope = (
+                scope.branch_scope(fallback_error=matched)
+                if shared_inputs is None
+                else scope.child_frame(shared_inputs, fallback_error=matched)
+            )
+            fb_out = await self._execute_graph(
+                sub_runtime, fb_plan.fallback_plan, fb_scope
+            )
+            _commit_scope(scope, fb_scope)
+            return fb_out
+
+        await self._emit_skipped(
+            runtime, vertex.fallback, tuple(vertex.fallback.vertices)
+        )
+        _commit_scope(scope, primary_scope)
+        return primary_out
 
     async def _execute_graph(
         self,
-        graph: GraphSpec,
-        plan: WiringPlan,
+        runtime: _Runtime,
+        plan: _ExecutionPlan,
         scope: _RunScope,
-        *,
-        run_id: str,
-        counter: _StepCounter,
-        initial_override_pipe: str | None = None,
-    ) -> Artifact[Any]:
-        next_edges: dict[str, str] = {}
-        route_edges: dict[str, RouteTransition] = {}
-        back_edges: dict[str, list[tuple[int, BackEdgeTransition]]] = {}
-
-        for edge_idx, trans in enumerate(graph.transitions):
-            if isinstance(trans, NextTransition):
-                next_edges[trans.from_id] = trans.to_id
-            elif isinstance(trans, RouteTransition):
-                route_edges[trans.from_id] = trans
-            elif isinstance(trans, BackEdgeTransition):
-                back_edges.setdefault(trans.from_id, []).append((edge_idx, trans))
-
-        edge_jumps: dict[int, int] = {}
-        cur_id: str | None = graph.entry_id
-        last_art: Artifact[Any] = ValueArtifact(value=None)
-        override_pipe_on_next: str | None = initial_override_pipe
-
+    ) -> Any:
+        cur_id: str | None = plan.graph.entry_id
+        last_out: Any = None
         while cur_id is not None:
-            vertex = graph.vertices[cur_id]
-
-            if not isinstance(vertex, (LoopVertex, ScopeVertex)):
-                counter.step(_vertex_name(vertex))
-            vw = plan.vertex_wiring.get(cur_id, VertexWiring())
-
-            if isinstance(vertex, TaskVertex):
-                args, kwargs = await self._resolve_args(
-                    vw, scope, override_pipe_name=override_pipe_on_next
-                )
-                override_pipe_on_next = None
-                if vertex.spec.output.is_subflow:
-                    last_art = await self._run_subflow_spec(
-                        vertex_id=vertex.id,
-                        spec=vertex.spec,
-                        args=args,
-                        kwargs=kwargs,
-                        scope=scope,
-                        run_id=run_id,
-                        counter=counter,
-                    )
-                    raw_out_type = vertex.spec.output.subflow_output_type
-                else:
-                    last_art = await self._run_node_spec(
-                        vertex_id=vertex.id,
-                        spec=vertex.spec,
-                        args=args,
-                        kwargs=kwargs,
-                        run_id=run_id,
-                    )
-                    raw_out_type = vertex.spec.output.annotation
-                eff_type = (
-                    wrap_result_annotation(raw_out_type)
-                    if vertex.spec.try_mode
-                    else raw_out_type
-                )
-                rec_port = (
-                    build_port_spec(vertex.spec.name, eff_type)
-                    if (vertex.spec.try_mode or vertex.spec.output.is_subflow)
-                    else vertex.spec.output
-                )
-                eff_domain = is_domain_type(eff_type)
-                out_domain_key = canonical_domain_key(eff_type) if eff_domain else None
-                refined_domain = out_domain_key is not None and any(
-                    b.param.is_domain
-                    and (
-                        canonical_domain_key(b.param.annotation) == out_domain_key
-                        or is_type_compatible(eff_type, b.param.annotation)
-                    )
-                    for b in vw.bindings
-                )
-                scope.record_output(
-                    vertex.spec.name,
-                    last_art,
-                    rec_port,
-                    effective_type=eff_type,
-                    is_domain=eff_domain,
-                    replace_domain=refined_domain,
-                )
-            elif isinstance(vertex, ScopeVertex):
-                last_art = await self._execute_scope_vertex(
-                    vertex,
-                    plan.scope_plans[vertex.id],
-                    scope,
-                    run_id=run_id,
-                    counter=counter,
-                    override_pipe_name=override_pipe_on_next,
-                )
-                override_pipe_on_next = None
-            elif isinstance(vertex, ParallelVertex):
-                last_art = await self._execute_parallel_vertex(
-                    vertex,
-                    vw,
-                    plan.parallel_plans[vertex.id],
-                    scope,
-                    run_id=run_id,
-                    counter=counter,
-                    override_pipe_name=override_pipe_on_next,
-                )
-                override_pipe_on_next = None
-            elif isinstance(vertex, MapVertex):
-                last_art = await self._execute_map_vertex(
-                    vertex,
-                    vw,
-                    plan,
-                    scope,
-                    run_id=run_id,
-                    counter=counter,
-                    override_pipe_name=override_pipe_on_next,
-                )
-                override_pipe_on_next = None
-            elif isinstance(vertex, LoopVertex):
-                last_art = await self._execute_loop_vertex(
-                    vertex,
-                    plan,
-                    scope,
-                    run_id=run_id,
-                    counter=counter,
-                    override_pipe_name=override_pipe_on_next,
-                )
-                override_pipe_on_next = None
-
-            jumped = False
-            last_port = (
-                scope.last_artifact[1] if scope.last_artifact is not None else _ANY_PORT
+            vertex = plan.graph.vertices[cur_id]
+            executor = _VERTEX_EXECUTORS.get(type(vertex))
+            if executor is None:
+                raise WiringError(f"Unsupported vertex type: {type(vertex).__name__}")
+            last_out = await executor(self, runtime, plan, vertex, scope)
+            next_id = plan.next_edges.get(cur_id)
+            if next_id is not None:
+                cur_id = next_id
+                continue
+            route = plan.route_edges.get(cur_id)
+            if route is None:
+                break
+            scope.frame_inputs.clear()
+            scope.pipe = _NO_PIPE
+            scope.fallback_error = None
+            route_key = await self._materialize(last_out)
+            chosen_key, target_id = _select_route_target(route_key, route)
+            all_ids: set[str] = set()
+            for vids in route.branch_vertex_ids.values():
+                all_ids.update(vids)
+            all_ids.update(route.default_vertex_ids)
+            chosen_ids = (
+                set(route.default_vertex_ids)
+                if chosen_key is _DEFAULT_ROUTE_KEY
+                else set(route.branch_vertex_ids.get(chosen_key, ()))
             )
-            for edge_idx, edge in back_edges.get(cur_id, ()):
-                out_val = await self.artifact_store.get(last_art, last_port)
-                should_jump = (
-                    True
-                    if edge.when is None
-                    else await self._eval_predicate(
-                        edge.when,
-                        out_val,
-                        run_id=run_id,
-                        vertex_id=f"{cur_id}:back",
-                    )
-                )
-                if should_jump:
-                    jumps = edge_jumps.get(edge_idx, 0)
-                    if jumps >= edge.max_jumps:
-                        raise MaxStepsExceededException(
-                            f"Back-edge {edge.from_id}->{edge.to_id} exceeded "
-                            f"max_jumps={edge.max_jumps}",
-                            node_name=_vertex_name(vertex),
-                            steps=jumps,
-                            max_steps=edge.max_jumps,
-                        )
-                    edge_jumps[edge_idx] = jumps + 1
-                    if scope.last_artifact is not None:
-                        carry_port, ambig = find_vertex_carry_port(
-                            graph,
-                            plan,
-                            edge.to_id,
-                            scope.last_artifact[1].annotation,
-                            bound_names=plan.bound_names,
-                        )
-                        if ambig:
-                            raise WiringError(
-                                "Ambiguous back-edge carry-over between "
-                                f"parameters {list(ambig)!r} on vertex {edge.to_id!r}"
-                            )
-                        if carry_port is not None:
-                            override_pipe_on_next = carry_port.name
-                            scope.hoisted_artifacts[carry_port.name] = last_art
-                            if carry_port.is_domain:
-                                d_key = canonical_domain_key(carry_port.annotation)
-                                scope.replace_domain_artifact(
-                                    d_key, carry_port.name, last_art
-                                )
-                    cur_id = edge.to_id
-                    jumped = True
-                    break
-            if jumped:
-                continue
+            reachable = _reachable_from(plan, target_id)
+            skipped = all_ids - chosen_ids - reachable
+            if skipped:
+                await self._emit_skipped(runtime, plan.graph, skipped)
+            cur_id = target_id
+        return last_out
 
-            if cur_id in route_edges:
-                rtrans = route_edges[cur_id]
-                route_port = (
-                    scope.last_artifact[1]
-                    if scope.last_artifact is not None
-                    else _ANY_PORT
-                )
-                route_key = await self.artifact_store.get(last_art, route_port)
-                try:
-                    matched_case = route_key in rtrans.cases
-                except TypeError as exc:
-                    raise LookupError(
-                        f"Unhashable route key {route_key!r} from node "
-                        f"{_vertex_name(vertex)!r}"
-                    ) from exc
-                chosen_id = (
-                    rtrans.cases[route_key] if matched_case else rtrans.default_id
-                )
-                if chosen_id is None:
-                    raise LookupError(
-                        f"No route matched key {route_key!r} from node "
-                        f"{_vertex_name(vertex)!r}"
-                    )
-                for key, vids in rtrans.branch_vertex_ids.items():
-                    if not matched_case or key != route_key:
-                        await self._emit_skipped_vertices(graph, vids)
-                if matched_case and rtrans.default_vertex_ids:
-                    await self._emit_skipped_vertices(graph, rtrans.default_vertex_ids)
-                cur_id = chosen_id
-                continue
 
-            cur_id = next_edges.get(cur_id)
+async def _resolve_bound_value(
+    engine: Engine,
+    source: BoundValueSource,
+    _scope: _RunScope,
+    type_hint: Any,
+    _consumer_name: str,
+) -> Any:
+    return await engine._deref(source.value, type_hint=type_hint)
 
-        return last_art
+
+async def _resolve_depends(
+    engine: Engine,
+    source: DependsSource,
+    scope: _RunScope,
+    type_hint: Any,
+    consumer_name: str,
+) -> Any:
+    val = scope.node_artifacts.get(source.node_uid, _UNSET)
+    if val is _UNSET:
+        if source.optional:
+            return _UNSET
+        raise WiringError(
+            f"Missing runtime Depends({source.node_name!r}) value for "
+            f"node {consumer_name!r}",
+            node_name=consumer_name,
+        )
+    return await engine._deref(val, type_hint=type_hint)
+
+
+async def _resolve_pipe(
+    engine: Engine,
+    _source: PipeSource,
+    scope: _RunScope,
+    type_hint: Any,
+    consumer_name: str,
+) -> Any:
+    if isinstance(scope.pipe, _ParallelPipe):
+        return tuple([await engine._materialize(item) for item in scope.pipe.artifacts])
+    if isinstance(scope.pipe, _SinglePipe):
+        return await engine._materialize(scope.pipe.artifact, type_hint=type_hint)
+    raise WiringError(
+        f"Missing upstream pipe value for node {consumer_name!r}",
+        node_name=consumer_name,
+    )
+
+
+async def _resolve_pipe_unpack(
+    engine: Engine,
+    source: PipeUnpackSource,
+    scope: _RunScope,
+    type_hint: Any,
+    consumer_name: str,
+) -> Any:
+    if not isinstance(scope.pipe, _ParallelPipe):
+        raise WiringError(
+            f"Expected parallel upstream pipe for node {consumer_name!r}",
+            node_name=consumer_name,
+        )
+    return await engine._materialize(
+        scope.pipe.artifacts[source.index], type_hint=type_hint
+    )
+
+
+async def _resolve_pipe_aggregate(
+    engine: Engine,
+    source: PipeAggregateSource,
+    scope: _RunScope,
+    type_hint: Any,
+    consumer_name: str,
+) -> Any:
+    if isinstance(scope.pipe, _SinglePipe):
+        return await engine._materialize(scope.pipe.artifact, type_hint=type_hint)
+    if isinstance(scope.pipe, _ParallelPipe):
+        count = len(scope.pipe.artifacts)
+        items = [
+            await engine._materialize(
+                item, type_hint=_aggregate_elem_hint(type_hint, idx, count)
+            )
+            for idx, item in enumerate(scope.pipe.artifacts)
+        ]
+        return items if source.container == "list" else tuple(items)
+    raise WiringError(
+        f"Missing upstream pipe value for node {consumer_name!r}",
+        node_name=consumer_name,
+    )
+
+
+async def _resolve_fallback_error(
+    _engine: Engine,
+    _source: FallbackErrorSource,
+    scope: _RunScope,
+    _type_hint: Any,
+    _consumer_name: str,
+) -> Any:
+    return scope.fallback_error
+
+
+async def _resolve_entry_input(
+    engine: Engine,
+    source: EntryInputSource,
+    scope: _RunScope,
+    type_hint: Any,
+    _consumer_name: str,
+) -> Any:
+    val = scope.frame_inputs.get(source.input_name, _UNSET)
+    if val is not _UNSET:
+        return await engine._deref(val, type_hint=type_hint)
+    if source.default is not inspect.Parameter.empty:
+        return await engine._deref(source.default, type_hint=type_hint)
+    return _UNSET
+
+
+_SOURCE_RESOLVERS: dict[
+    type[Any],
+    Callable[[Engine, Any, _RunScope, Any, str], Awaitable[Any]],
+] = {
+    BoundValueSource: _resolve_bound_value,
+    DependsSource: _resolve_depends,
+    PipeSource: _resolve_pipe,
+    PipeUnpackSource: _resolve_pipe_unpack,
+    PipeAggregateSource: _resolve_pipe_aggregate,
+    FallbackErrorSource: _resolve_fallback_error,
+    EntryInputSource: _resolve_entry_input,
+}
+
+_VERTEX_EXECUTORS: dict[
+    type[Any],
+    Callable[[Engine, _Runtime, _ExecutionPlan, Any, _RunScope], Awaitable[Any]],
+] = {
+    TaskVertex: Engine._exec_task_vertex,
+    ScopeVertex: Engine._exec_scope_vertex,
+    ParallelVertex: Engine._exec_parallel_vertex,
+    MapVertex: Engine._exec_map_vertex,
+    LoopVertex: Engine._exec_loop_vertex,
+    FallbackVertex: Engine._exec_fallback_vertex,
+}

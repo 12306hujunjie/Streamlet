@@ -1,15 +1,32 @@
-"""Build-time type-driven wiring compiler for Streamlet v2."""
+"""Deterministic 3-rule wiring compiler and immutable ``FlowGraph`` builder."""
 
 from __future__ import annotations
 
+import collections.abc
+import graphlib
 import inspect
-from collections.abc import Iterable, Sequence
+import typing
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, TypeAlias, Union, cast, get_args, get_origin
+from typing import (
+    Any,
+    Literal,
+    TypeAlias,
+    Union,
+    cast,
+    get_args,
+    get_origin,
+)
 
 from .exceptions import WiringError
 from .ir import (
-    BackEdgeTransition,
+    Depends,
+    FallbackVertex,
+    FlowGraph,
+    GraphEdge,
+    GraphNode,
+    GraphNodeKind,
     GraphSpec,
     LoopVertex,
     MapVertex,
@@ -21,9 +38,9 @@ from .ir import (
     ScopeVertex,
     TaskVertex,
     Vertex,
-    build_port_spec,
-    extract_sequence_element_type,
-    is_domain_type,
+    _extract_depends,
+    _FlowLike,
+    _NodeLike,
     is_union_origin,
     unwrap_annotated,
     wrap_result_annotation,
@@ -32,1375 +49,1972 @@ from .ir import (
 __all__ = [
     "BindingSource",
     "BoundValueSource",
-    "DomainSource",
-    "HoistedInputSource",
-    "OptionalScopeSource",
-    "ParamBinding",
+    "DependsSource",
+    "EntryInputSource",
+    "FallbackErrorSource",
+    "PipeAggregateSource",
     "PipeSource",
-    "ProducerNameSource",
-    "VertexWiring",
-    "WiringPlan",
-    "canonical_domain_key",
+    "PipeUnpackSource",
+    "UnresolvedDepends",
+    "_ExecutionPlan",
+    "_FallbackPlan",
+    "_LoopPlan",
+    "_MapPlan",
+    "_ScopePlan",
+    "_unwrap_until_spec",
     "compile_wiring",
-    "is_domain_type",
-    "is_type_compatible",
+    "find_vertex_carry_port",
+    "resolve_unresolved_depends",
 ]
+
+_VAR_PARAM_KINDS: tuple[inspect._ParameterKind, ...] = (
+    inspect.Parameter.VAR_POSITIONAL,
+    inspect.Parameter.VAR_KEYWORD,
+)
+_LIST_AGG_ORIGINS: tuple[Any, ...] = (
+    list,
+    collections.abc.Sequence,
+    collections.abc.MutableSequence,
+    collections.abc.Iterable,
+    collections.abc.Collection,
+)
+_BARE_TYPING_TUPLE: Any = typing.Tuple  # noqa: UP006 - runtime identity vs tuple[()]
+_PARAM_KIND_ORDER: dict[inspect._ParameterKind, int] = {
+    inspect.Parameter.POSITIONAL_ONLY: 0,
+    inspect.Parameter.POSITIONAL_OR_KEYWORD: 1,
+    inspect.Parameter.KEYWORD_ONLY: 2,
+}
 
 
 @dataclass(frozen=True)
 class BoundValueSource:
-    """Resolved from `.bind(param=value)`."""
+    """Rule 1 binding from ``step(k=v)``."""
 
     value: Any
 
 
 @dataclass(frozen=True)
+class DependsSource:
+    """Rule 2 binding from ``Annotated[T, Depends(upstream_node)]``."""
+
+    node_uid: int
+    node_name: str
+    expected_type: Any
+    optional: bool = False
+
+
+@dataclass(frozen=True)
 class PipeSource:
-    """Resolved from the immediate upstream vertex output."""
+    """Rule 3 binding from a single upstream value or map element."""
 
 
 @dataclass(frozen=True)
-class DomainSource:
-    """Resolved uniquely from an upstream Domain type producer."""
+class PipeUnpackSource:
+    """Rule 3 binding unpacking one element of a static parallel upstream."""
 
-    producer_name: str
-    domain_type: Any
-
-
-@dataclass(frozen=True)
-class ProducerNameSource:
-    """Resolved explicitly by `param.name == producer_name`."""
-
-    producer_name: str
+    index: int
 
 
 @dataclass(frozen=True)
-class HoistedInputSource:
-    """Unresolved parameter hoisted into the compiled Flow signature."""
+class PipeAggregateSource:
+    """Rule 3 binding aggregating a static parallel upstream into a container."""
+
+    container: Literal["list", "tuple"]
+
+
+@dataclass(frozen=True)
+class FallbackErrorSource:
+    """Exception injection binding for a typed ``err`` parameter in ``|``."""
+
+    exception_types: tuple[type[Exception], ...]
+
+
+@dataclass(frozen=True)
+class EntryInputSource:
+    """Unbound parameter exposed on the compiled ``Flow.__signature__``."""
 
     input_name: str
-
-
-@dataclass(frozen=True)
-class OptionalScopeSource:
-    """Conditionally produced upstream; falls back to parameter default."""
-
-    domain_type: Any | None
-    producer_name: str | None
+    default: Any = inspect.Parameter.empty
 
 
 BindingSource: TypeAlias = (
     BoundValueSource
+    | DependsSource
     | PipeSource
-    | DomainSource
-    | ProducerNameSource
-    | HoistedInputSource
-    | OptionalScopeSource
+    | PipeUnpackSource
+    | PipeAggregateSource
+    | FallbackErrorSource
+    | EntryInputSource
 )
 
 
 @dataclass(frozen=True)
-class ParamBinding:
-    """Binding decision for a single callable parameter."""
+class UnresolvedDepends:
+    """Deferred ``Depends(node)`` awaiting resolution by an enclosing graph."""
 
-    param: PortSpec
-    source: BindingSource
-
-
-@dataclass(frozen=True)
-class VertexWiring:
-    """Compiled wiring instructions for one vertex."""
-
-    bindings: tuple[ParamBinding, ...] = ()
-    mapped_param: PortSpec | None = None
-    mapped_from_hoisted: str | None = None
-    parallel_mode: Literal["homogeneous", "heterogeneous"] | None = None
-    parallel_output_type: Any = inspect.Parameter.empty
-    deferred_error: WiringError | None = None
+    consumer_name: str
+    param_name: str
+    target_uid: int
+    target_name: str
+    expected_type: Any
+    has_default: bool
+    hint: str = ""
 
 
 @dataclass(frozen=True)
-class WiringPlan:
-    """Complete build-time wiring plan for a GraphSpec."""
+class _ScopePlan:
+    body_plan: _ExecutionPlan
+    entry_bindings: dict[str, BindingSource]
+    scope_name: str
+    terminal_skip_put_id: str | None = None
 
-    vertex_wiring: dict[str, VertexWiring]
-    hoisted_params: tuple[PortSpec, ...]
+
+@dataclass(frozen=True)
+class _MapPlan:
+    body_plan: _ExecutionPlan
+    over_param: str
+    map_name: str
+    uses_pipe: bool
+    entry_bindings: dict[str, BindingSource] = field(default_factory=dict)
+    output_type: Any = list[Any]
+
+
+@dataclass(frozen=True)
+class _LoopPlan:
+    body_plan: _ExecutionPlan
+    carry_port: PortSpec | None
+    uses_pipe: bool
+    loop_name: str
+    until_flow_plan: _ExecutionPlan | None = None
+    until_param_name: str | None = None
+    entry_bindings: dict[str, BindingSource] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _FallbackPlan:
+    primary_plan: _ExecutionPlan
+    fallback_plan: _ExecutionPlan
+    fallback_error_types: tuple[type[Exception], ...] | None
+    entry_bindings: dict[str, BindingSource] | None = None
+    fallback_name: str = "fallback"
+
+
+@dataclass(frozen=True)
+class _ExecutionPlan:
+    """Compiled internal execution plan consumed by :class:`Engine`."""
+
+    graph: GraphSpec
+    topo_order: tuple[str, ...]
+    vertex_wiring: dict[str, dict[str, BindingSource]]
+    next_edges: dict[str, str]
+    route_edges: dict[str, RouteTransition]
+    scope_plans: dict[str, _ScopePlan]
+    parallel_plans: dict[str, tuple[_ExecutionPlan, ...]]
+    map_plans: dict[str, _MapPlan]
+    loop_plans: dict[str, _LoopPlan]
+    fallback_plans: dict[str, _FallbackPlan]
+    entry_params: tuple[PortSpec, ...]
     signature: inspect.Signature
-    output_type: Any
-    output_is_domain: bool
     output_port: PortSpec
-    scope_plans: dict[str, WiringPlan] = field(default_factory=dict)
-    parallel_plans: dict[str, tuple[WiringPlan, ...]] = field(default_factory=dict)
-    loop_plans: dict[str, WiringPlan] = field(default_factory=dict)
-    loop_carry_param: dict[str, str | None] = field(default_factory=dict)
-    loop_carry_port: dict[str, PortSpec | None] = field(default_factory=dict)
-    loop_ambiguous_carry: dict[str, tuple[str, ...]] = field(default_factory=dict)
-    map_body_plans: dict[str, WiringPlan] = field(default_factory=dict)
-    bound_names: frozenset[str] = frozenset()
-    deferred_error: WiringError | None = None
+    unresolved_depends: tuple[UnresolvedDepends, ...]
 
 
 @dataclass(frozen=True)
-class _ProducerSlot:
-    producer_name: str
-    output_type: Any
-    is_domain: bool
-    try_mode: bool
-    depth: int = 0
+class _NodeProdState:
+    out_type: Any
+    guaranteed: bool
+    ambiguous: bool
+    node_name: str
+    fn: Callable[..., Any]
+    producer_vertex_ids: tuple[str, ...]
 
 
+@dataclass
 class _ScopeState:
-    """Tracks active Domain producers, named producers, and immediate pipe output."""
-
-    def __init__(
-        self,
-        *,
-        domain_producers: dict[Any, list[_ProducerSlot]] | None = None,
-        partial_domain_types: dict[Any, list[_ProducerSlot]] | None = None,
-        named_producers: dict[str, _ProducerSlot | None] | None = None,
-        partial_named_producers: dict[str, _ProducerSlot] | None = None,
-        last_output: _ProducerSlot | None = None,
-        depth: int = 0,
-        bound_depth: dict[str, int] | None = None,
-    ) -> None:
-        self.domain_producers: dict[Any, list[_ProducerSlot]] = (
-            {k: list(v) for k, v in domain_producers.items()}
-            if domain_producers
-            else {}
-        )
-        self.partial_domain_types: dict[Any, list[_ProducerSlot]] = (
-            {k: list(v) for k, v in partial_domain_types.items()}
-            if partial_domain_types
-            else {}
-        )
-        self.named_producers: dict[str, _ProducerSlot | None] = (
-            dict(named_producers) if named_producers else {}
-        )
-        self.partial_named_producers: dict[str, _ProducerSlot] = (
-            dict(partial_named_producers) if partial_named_producers else {}
-        )
-        self.last_output: _ProducerSlot | None = last_output
-        self.depth: int = depth
-        self.bound_depth: dict[str, int] = dict(bound_depth) if bound_depth else {}
+    node_states: dict[int, _NodeProdState] = field(default_factory=dict)
+    sealed_uids: dict[int, tuple[str, str]] = field(default_factory=dict)
+    has_pipe: bool = False
+    pipe_types: tuple[Any, ...] = ()
+    is_parallel_pipe: bool = False
+    is_entry: bool = True
+    fallback_primary_entry: tuple[PortSpec, ...] | None = None
+    fallback_error_count: list[int] | None = None
+    fallback_error_types_box: list[tuple[type[Exception], ...]] | None = None
+    fallback_sealed_primary: dict[int, str] | None = None
+    reserved_bound_names: frozenset[str] = field(default_factory=frozenset)
+    fallback_unmatched_defaults: list[PortSpec] | None = None
 
     def clone(self) -> _ScopeState:
-        return _ScopeState(
-            domain_producers=self.domain_producers,
-            partial_domain_types=self.partial_domain_types,
-            named_producers=self.named_producers,
-            partial_named_producers=self.partial_named_producers,
-            last_output=self.last_output,
-            depth=self.depth,
-            bound_depth=self.bound_depth,
+        """Create a shallow copy of scope state for isolated compilation."""
+        return replace(
+            self,
+            node_states=dict(self.node_states),
+            sealed_uids=dict(self.sealed_uids),
         )
 
-    def is_slot_visible_for(self, param_name: str, slot: _ProducerSlot) -> bool:
-        min_depth = self.bound_depth.get(param_name)
-        return min_depth is None or slot.depth >= min_depth
+    def without_pipe(self, *, is_entry: bool = False) -> _ScopeState:
+        """Clone scope preserving ``Depends`` visibility while clearing pipe data."""
+        return replace(
+            self.clone(),
+            has_pipe=False,
+            pipe_types=(),
+            is_parallel_pipe=False,
+            is_entry=is_entry,
+            reserved_bound_names=frozenset(),
+            fallback_unmatched_defaults=None,
+        )
 
-    def register_output(
-        self,
-        slot: _ProducerSlot,
-        *,
-        consumed_domain_types: Iterable[Any] = (),
-    ) -> None:
-        slot = replace(slot, depth=self.depth)
-        self.named_producers[slot.producer_name] = slot
-        self.partial_named_producers.pop(slot.producer_name, None)
-        self.last_output = slot
+    def _with_pipe(
+        self, pipe_types: tuple[Any, ...], *, is_parallel: bool
+    ) -> _ScopeState:
+        return replace(
+            self.clone(),
+            has_pipe=True,
+            pipe_types=pipe_types,
+            is_parallel_pipe=is_parallel,
+            is_entry=False,
+            fallback_primary_entry=None,
+            fallback_error_count=None,
+            fallback_error_types_box=None,
+            reserved_bound_names=frozenset(),
+            fallback_unmatched_defaults=None,
+        )
 
-        if not slot.is_domain:
-            return
+    def with_single_pipe(self, output_type: Any) -> _ScopeState:
+        """Clone scope with a single-output upstream pipe value."""
+        return self._with_pipe((output_type,), is_parallel=False)
 
-        out_key = canonical_domain_key(slot.output_type)
-        # If this node consumed the same Domain type it outputs, refine/replace it.
-        if any(
-            canonical_domain_key(c) == out_key
-            or is_type_compatible(slot.output_type, c)
-            for c in consumed_domain_types
-        ):
-            self.domain_producers[out_key] = [slot]
-        else:
-            existing = self.domain_producers.get(out_key, [])
-            if not any(p.producer_name == slot.producer_name for p in existing):
-                existing.append(slot)
-            self.domain_producers[out_key] = existing
-        self.partial_domain_types.pop(out_key, None)
+    def with_parallel_pipe(self, branch_types: tuple[Any, ...]) -> _ScopeState:
+        """Clone scope with a static parallel tuple upstream pipe value."""
+        return self._with_pipe(branch_types, is_parallel=True)
 
 
-def canonical_domain_key(tp: Any) -> Any:
-    """Unwrap Annotated and single-arm Optional wrappers to the canonical Domain key."""
-    base = unwrap_annotated(tp)
-    origin = get_origin(base)
-    if is_union_origin(origin):
-        non_none = [a for a in get_args(base) if a is not type(None)]
-        if len(non_none) == 1:
-            return unwrap_annotated(non_none[0])
-    return base
+@dataclass
+class _CompileCtx:
+    parent_id: str | None
+    nodes: list[GraphNode]
+    edges: list[GraphEdge]
+    vertex_wiring: dict[str, dict[str, BindingSource]] = field(default_factory=dict)
+    scope_plans: dict[str, _ScopePlan] = field(default_factory=dict)
+    parallel_plans: dict[str, tuple[_ExecutionPlan, ...]] = field(default_factory=dict)
+    map_plans: dict[str, _MapPlan] = field(default_factory=dict)
+    loop_plans: dict[str, _LoopPlan] = field(default_factory=dict)
+    fallback_plans: dict[str, _FallbackPlan] = field(default_factory=dict)
+    entry_params: list[PortSpec] = field(default_factory=list)
+    unresolved: list[UnresolvedDepends] = field(default_factory=list)
+
+
+def _dedupe_types(types_seq: Sequence[Any]) -> tuple[Any, ...]:
+    try:
+        return tuple(dict.fromkeys(types_seq))
+    except TypeError:
+        unique: list[Any] = []
+        for tp in types_seq:
+            if not any(existing is tp or existing == tp for existing in unique):
+                unique.append(tp)
+        return tuple(unique)
+
+
+def _merge_union_types(types_seq: Sequence[Any]) -> Any:
+    if not types_seq:
+        return Any
+    if any(tp is inspect.Parameter.empty or tp is Any for tp in types_seq):
+        return Any
+    unique = _dedupe_types(types_seq)
+    if len(unique) == 1:
+        return unique[0]
+    return cast("Any", Union)[unique]
+
+
+def _list_type(elem: Any) -> Any:
+    inner = Any if elem is inspect.Parameter.empty else elem
+    return cast("Any", list)[inner]
+
+
+def _tuple_type(elems: Sequence[Any]) -> Any:
+    normalized = tuple(Any if e is inspect.Parameter.empty else e for e in elems)
+    return cast("Any", tuple)[normalized]
+
+
+def _sequence_type(elem: Any) -> Any:
+    inner = Any if elem is inspect.Parameter.empty else elem
+    return cast("Any", collections.abc.Sequence)[inner]
+
+
+def _pipe_source_type(in_scope: _ScopeState) -> Any:
+    if in_scope.is_parallel_pipe:
+        return _tuple_type(in_scope.pipe_types)
+    if in_scope.pipe_types:
+        return in_scope.pipe_types[0]
+    return inspect.Parameter.empty
 
 
 def _is_void_type(tp: Any) -> bool:
-    return tp in (None, type(None))
+    base = unwrap_annotated(tp)
+    return base is None or base is type(None)
 
 
-def is_type_compatible(source_type: Any, target_type: Any) -> bool:
-    """Return True when a value of `source_type` satisfies `target_type`."""
-    if source_type is inspect.Parameter.empty or target_type is inspect.Parameter.empty:
-        return True
-    if source_type is Any or target_type is Any or target_type is object:
-        return True
+def _is_empty_or_top(tp: Any) -> bool:
+    base = unwrap_annotated(tp)
+    return base is inspect.Parameter.empty or base is Any or base is object
 
-    src = unwrap_annotated(source_type)
-    tgt = unwrap_annotated(target_type)
-    if src is Any or tgt is Any or tgt is object:
-        return True
-    if src == tgt:
-        return True
 
-    src_origin = get_origin(src)
-    tgt_origin = get_origin(tgt)
-
-    if is_union_origin(src_origin):
-        return all(is_type_compatible(arm, tgt) for arm in get_args(src))
-    if is_union_origin(tgt_origin):
-        return any(is_type_compatible(src, arm) for arm in get_args(tgt))
-
-    if src_origin is not None and tgt_origin is not None:
-        if src_origin != tgt_origin:
-            if not (
-                isinstance(src_origin, type)
-                and isinstance(tgt_origin, type)
-                and issubclass(src_origin, tgt_origin)
-            ):
-                return False
-        src_args = get_args(src)
-        tgt_args = get_args(tgt)
-        if not tgt_args:
-            return True
-        if len(src_args) != len(tgt_args):
-            return False
-        return all(
-            is_type_compatible(sa, ta)
-            for sa, ta in zip(src_args, tgt_args, strict=True)
-        )
-
-    if src_origin is not None and tgt_origin is None and isinstance(tgt, type):
-        if isinstance(src_origin, type) and issubclass(src_origin, tgt):
-            return True
-        return False
-
-    if (
-        src_origin is None
-        and tgt_origin is None
-        and isinstance(src, type)
-        and isinstance(tgt, type)
+def _extract_exception_types(annotation: Any) -> tuple[type[Exception], ...] | None:
+    """Return normalized exception subclasses when ``annotation`` types an error."""
+    if _is_empty_or_top(annotation):
+        return None
+    base = unwrap_annotated(annotation)
+    if isinstance(base, type) and issubclass(base, Exception):
+        return (base,)
+    if not is_union_origin(get_origin(base)):
+        return None
+    non_none = [
+        arm
+        for arm in (unwrap_annotated(raw) for raw in get_args(base))
+        if arm is not None and arm is not type(None)
+    ]
+    if not non_none:
+        return None
+    if not all(
+        isinstance(arm, type) and issubclass(arm, Exception) for arm in non_none
     ):
-        if src is bool and tgt is int:
-            return False
-        return issubclass(src, tgt)
-
-    return False
+        return None
+    return tuple(non_none)
 
 
-def _effective_node_output(spec: NodeSpec) -> tuple[Any, bool]:
-    base_out = (
-        spec.output.subflow_output_type
-        if spec.output.is_subflow
-        else spec.output.annotation
+def _build_signature(entry_params: Sequence[PortSpec], output_port: PortSpec) -> Any:
+    ordered = sorted(
+        entry_params,
+        key=lambda p: (
+            1 if p.param_kind == inspect.Parameter.KEYWORD_ONLY else 0,
+            1 if p.has_default else 0,
+            _PARAM_KIND_ORDER.get(p.param_kind, 1),
+        ),
     )
-    eff_type = wrap_result_annotation(base_out) if spec.try_mode else base_out
-    return eff_type, is_domain_type(eff_type)
-
-
-def _find_matching_domain_key(
-    target_type: Any,
-    pool: dict[Any, list[_ProducerSlot]],
-) -> tuple[Any | None, list[_ProducerSlot]]:
-    key = canonical_domain_key(target_type)
-    if key in pool:
-        return key, pool[key]
-    matches: list[tuple[Any, list[_ProducerSlot]]] = []
-    for k, slots in pool.items():
-        if slots and is_type_compatible(slots[0].output_type, target_type):
-            matches.append((k, slots))
-    if len(matches) == 1:
-        return matches[0]
-    if len(matches) > 1:
-        combined: list[_ProducerSlot] = []
-        for _, slots in matches:
-            combined.extend(slots)
-        return matches[0][0], combined
-    return None, []
-
-
-class _HoistRegistry:
-    """Collects hoisted unresolved parameters in topological order."""
-
-    def __init__(self) -> None:
-        self.params: dict[str, PortSpec] = {}
-
-    def add(self, port: PortSpec) -> BindingSource:
-        existing = self.params.get(port.name)
-        if existing is not None:
-            if not (
-                is_type_compatible(existing.annotation, port.annotation)
-                or is_type_compatible(port.annotation, existing.annotation)
-            ):
-                raise WiringError(
-                    f"Conflicting hoisted parameter types for {port.name!r}: "
-                    f"{existing.annotation!r} vs {port.annotation!r}"
-                )
-            if (
-                existing.has_default
-                and port.has_default
-                and existing.default != port.default
-            ):
-                raise WiringError(
-                    f"Conflicting default values for hoisted parameter {port.name!r}"
-                )
-            # Keep the hoisted parameter required if ANY consumer lacks a default.
-            if existing.has_default and not port.has_default:
-                self.params[port.name] = port
-        else:
-            self.params[port.name] = port
-        return HoistedInputSource(port.name)
-
-    def build_signature(
-        self, return_annotation: Any
-    ) -> tuple[tuple[PortSpec, ...], inspect.Signature]:
-        required: list[PortSpec] = []
-        optional: list[PortSpec] = []
-        for port in self.params.values():
-            if port.has_default:
-                optional.append(port)
-            else:
-                required.append(port)
-        ordered = tuple(required + optional)
-        sig_params = [
+    params: list[inspect.Parameter] = []
+    seen_non_pos_only = False
+    for p in ordered:
+        kind = p.param_kind
+        if kind == inspect.Parameter.POSITIONAL_ONLY and seen_non_pos_only:
+            kind = inspect.Parameter.POSITIONAL_OR_KEYWORD
+        if kind != inspect.Parameter.POSITIONAL_ONLY:
+            seen_non_pos_only = True
+        params.append(
             inspect.Parameter(
                 name=p.name,
-                kind=inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                kind=kind,
                 default=p.default if p.has_default else inspect.Parameter.empty,
                 annotation=p.annotation,
             )
-            for p in ordered
-        ]
-        return ordered, inspect.Signature(
-            parameters=sig_params,
-            return_annotation=return_annotation,
         )
+    return inspect.Signature(
+        parameters=params,
+        return_annotation=output_port.annotation,
+    )
 
 
-def _resolve_node_params(
-    spec: NodeSpec,
-    scope: _ScopeState,
-    hoist: _HoistRegistry,
-    *,
-    allow_pipe: bool,
-) -> tuple[VertexWiring, set[Any]]:
-    """Resolve parameters of a TaskVertex against scope."""
-    regular_params = [
-        p
-        for p in spec.params
-        if p.param_kind
-        not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
-    ]
+def _narrower_annotation(prev: Any, param: Any) -> Any:
+    if _is_empty_or_top(param):
+        return prev
+    if _is_empty_or_top(prev):
+        return param
+    if prev == param:
+        return prev
+    return _merge_union_types([prev, param])
 
-    preliminary: dict[str, BindingSource] = {}
-    consumed_domains: set[Any] = set()
-    consumed_last_output = False
-    unresolved_indices: list[int] = []
 
-    for idx, p in enumerate(regular_params):
-        # Level 1: explicit .bind() on Node
-        if p.name in spec.bound_kwargs:
-            preliminary[p.name] = BoundValueSource(spec.bound_kwargs[p.name])
+def _merge_entry_params(
+    existing: list[PortSpec],
+    incoming: Sequence[PortSpec],
+    context_label: str,
+) -> list[PortSpec]:
+    by_name: dict[str, PortSpec] = {p.name: p for p in existing}
+    merged: list[PortSpec] = list(existing)
+    for param in incoming:
+        if param.name not in by_name:
+            by_name[param.name] = param
+            merged.append(param)
             continue
-
-        # Level 2: explicit producer name match (`param.name == producer_name`)
-        if p.name in scope.named_producers:
-            slot = scope.named_producers[p.name]
-            if slot is None:
-                raise WiringError(
-                    f"Ambiguous producer name {p.name!r} referenced by node "
-                    f"{spec.name!r}",
-                    node_name=spec.name,
-                )
-            if scope.is_slot_visible_for(p.name, slot):
-                if not is_type_compatible(slot.output_type, p.annotation):
-                    raise WiringError(
-                        f"Parameter {p.name!r} on node {spec.name!r} expects "
-                        f"{p.annotation!r}, but upstream producer {p.name!r} outputs "
-                        f"{slot.output_type!r}",
-                        node_name=spec.name,
-                    )
-                preliminary[p.name] = ProducerNameSource(p.name)
-                if (
-                    scope.last_output is not None
-                    and slot.producer_name == scope.last_output.producer_name
-                ):
-                    consumed_last_output = True
-                if slot.is_domain:
-                    consumed_domains.add(canonical_domain_key(slot.output_type))
-                continue
-
-        if p.name in scope.partial_named_producers:
-            slot = scope.partial_named_producers[p.name]
-            if scope.is_slot_visible_for(p.name, slot):
-                if not is_type_compatible(slot.output_type, p.annotation):
-                    raise WiringError(
-                        f"Parameter {p.name!r} on node {spec.name!r} expects "
-                        f"{p.annotation!r}, but conditional producer {p.name!r} "
-                        f"outputs {slot.output_type!r}",
-                        node_name=spec.name,
-                    )
-                if not p.has_default:
-                    raise WiringError(
-                        f"Parameter {p.name!r} on node {spec.name!r} depends on "
-                        f"conditional branch output {p.name!r} and must provide "
-                        "a default",
-                        node_name=spec.name,
-                    )
-                preliminary[p.name] = OptionalScopeSource(
-                    domain_type=None,
-                    producer_name=p.name,
-                )
-                continue
-
-        # Level 3: unique Domain type matching (multi-producer ambiguity -> WiringError)
-        if p.is_domain:
-            d_key, raw_slots = _find_matching_domain_key(
-                p.annotation, scope.domain_producers
+        prev = by_name[param.name]
+        if prev.has_default and param.has_default and prev.default != param.default:
+            raise WiringError(
+                f"Conflicting default values for entry parameter {param.name!r} "
+                f"in {context_label}: {prev.default!r} vs {param.default!r}"
             )
-            slots = [s for s in raw_slots if scope.is_slot_visible_for(p.name, s)]
-            if len(slots) > 1:
-                names = ", ".join(s.producer_name for s in slots)
-                raise WiringError(
-                    f"Ambiguous Domain type {p.annotation!r} for parameter "
-                    f"{p.name!r} on node {spec.name!r} (producers: {names}); "
-                    "disambiguate by naming the parameter after the producer",
-                    node_name=spec.name,
-                )
-            if len(slots) == 1:
-                slot = slots[0]
-                preliminary[p.name] = DomainSource(
-                    producer_name=slot.producer_name,
-                    domain_type=slot.output_type,
-                )
-                if (
-                    scope.last_output is not None
-                    and slot.producer_name == scope.last_output.producer_name
-                ):
-                    consumed_last_output = True
-                consumed_domains.add(d_key)
-                continue
+        has_default = prev.has_default and param.has_default
+        default = prev.default if has_default else inspect.Parameter.empty
+        merged_param = PortSpec(
+            name=prev.name,
+            annotation=_narrower_annotation(prev.annotation, param.annotation),
+            default=default,
+            has_default=has_default,
+            param_kind=inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+        by_name[param.name] = merged_param
+        merged = [merged_param if p.name == param.name else p for p in merged]
+    return merged
 
-            p_key, raw_p_slots = _find_matching_domain_key(
-                p.annotation, scope.partial_domain_types
-            )
-            p_slots = [s for s in raw_p_slots if scope.is_slot_visible_for(p.name, s)]
-            if p_slots:
-                if not p.has_default:
-                    raise WiringError(
-                        f"Parameter {p.name!r} ({p.annotation!r}) on node "
-                        f"{spec.name!r} is only guaranteed on some conditional "
-                        "branches and must have a default value",
-                        node_name=spec.name,
-                    )
-                preliminary[p.name] = OptionalScopeSource(
-                    domain_type=p_key,
-                    producer_name=None,
-                )
-                continue
 
-        unresolved_indices.append(idx)
-
-    # Level 4: immediate 1-arg pipe compatibility
-    if (
-        allow_pipe
-        and scope.last_output is not None
-        and not consumed_last_output
-        and unresolved_indices
+def _validate_depends_target(dep: Depends, consumer_name: str, param_name: str) -> Any:
+    target = dep.node
+    if not isinstance(target, _NodeLike) or not isinstance(
+        getattr(target, "spec", None), NodeSpec
     ):
-        pipe_indices = [
-            i
-            for i in unresolved_indices
-            if scope.is_slot_visible_for(regular_params[i].name, scope.last_output)
-        ]
-        required_pipe = [i for i in pipe_indices if not regular_params[i].has_default]
-        target_idx: int | None = None
-        if len(required_pipe) == 1:
-            target_idx = required_pipe[0]
-        elif len(pipe_indices) == 1:
-            target_idx = pipe_indices[0]
-
-        if target_idx is not None:
-            target_param = regular_params[target_idx]
-            last = scope.last_output
-            if is_type_compatible(last.output_type, target_param.annotation):
-                preliminary[target_param.name] = PipeSource()
-                unresolved_indices.remove(target_idx)
-                if last.is_domain:
-                    consumed_domains.add(canonical_domain_key(last.output_type))
-            elif (
-                not last.is_domain
-                and not _is_void_type(last.output_type)
-                and last.output_type is not inspect.Parameter.empty
-            ):
-                raise WiringError(
-                    f"Cannot pipe output of {last.producer_name!r} "
-                    f"({last.output_type!r}) into parameter {target_param.name!r} "
-                    f"({target_param.annotation!r}) of node {spec.name!r}",
-                    node_name=spec.name,
-                )
-
-    # Level 5: hoist onto Flow signature
-    for idx in unresolved_indices:
-        p = regular_params[idx]
-        preliminary[p.name] = hoist.add(p)
-
-    regular_names = {p.name for p in regular_params}
-    ordered_bindings = tuple(
-        [ParamBinding(param=p, source=preliminary[p.name]) for p in regular_params]
-        + [
-            ParamBinding(
-                param=build_port_spec(extra_k, Any),
-                source=BoundValueSource(extra_v),
-            )
-            for extra_k, extra_v in spec.bound_kwargs.items()
-            if extra_k not in regular_names
-        ]
-    )
-    return VertexWiring(bindings=ordered_bindings), consumed_domains
-
-
-def _resolve_map_vertex(
-    vertex: MapVertex,
-    scope: _ScopeState,
-    hoist: _HoistRegistry,
-    *,
-    allow_pipe: bool,
-    bound_names: frozenset[str] = frozenset(),
-) -> tuple[VertexWiring, _ProducerSlot, WiringPlan]:
-    body_plan, _ = _compile_subgraph(
-        vertex.body,
-        _ScopeState(),
-        _HoistRegistry(),
-        allow_entry_pipe=False,
-        bound_names=bound_names,
-    )
-    map_name = vertex.name or vertex.body.name or "map"
-
-    if allow_pipe and scope.last_output is not None:
-        has_upstream = True
-        is_seq, elem_type = extract_sequence_element_type(scope.last_output.output_type)
-        if not is_seq:
-            raise WiringError(
-                f".map() on node {map_name!r} requires an upstream Sequence/list, "
-                f"got {scope.last_output.output_type!r}",
-                node_name=map_name,
-            )
-    else:
-        has_upstream = False
-        elem_type = Any
-
-    scoped_bindings: dict[str, BindingSource] = {}
-    remaining: list[PortSpec] = []
-
-    for p in body_plan.hoisted_params:
-        if p.name == vertex.over:
-            remaining.append(p)
-            continue
-        if p.name in scope.named_producers:
-            slot = scope.named_producers[p.name]
-            if slot is None:
-                raise WiringError(
-                    f"Ambiguous producer name {p.name!r} referenced by mapped "
-                    f"node {map_name!r}",
-                    node_name=map_name,
-                )
-            if scope.is_slot_visible_for(p.name, slot) and is_type_compatible(
-                slot.output_type, p.annotation
-            ):
-                scoped_bindings[p.name] = ProducerNameSource(p.name)
-                continue
-        if p.name in scope.partial_named_producers:
-            slot = scope.partial_named_producers[p.name]
-            if (
-                scope.is_slot_visible_for(p.name, slot)
-                and is_type_compatible(slot.output_type, p.annotation)
-                and p.has_default
-            ):
-                scoped_bindings[p.name] = OptionalScopeSource(
-                    domain_type=None, producer_name=p.name
-                )
-                continue
-        if p.is_domain:
-            _, raw_slots = _find_matching_domain_key(
-                p.annotation, scope.domain_producers
-            )
-            slots = [s for s in raw_slots if scope.is_slot_visible_for(p.name, s)]
-            if len(slots) == 1:
-                scoped_bindings[p.name] = DomainSource(
-                    producer_name=slots[0].producer_name,
-                    domain_type=slots[0].output_type,
-                )
-                continue
-            p_key, raw_p_slots = _find_matching_domain_key(
-                p.annotation, scope.partial_domain_types
-            )
-            p_slots = [s for s in raw_p_slots if scope.is_slot_visible_for(p.name, s)]
-            if p_slots and p.has_default:
-                scoped_bindings[p.name] = OptionalScopeSource(
-                    domain_type=p_key, producer_name=None
-                )
-                continue
-        remaining.append(p)
-
-    mapped_param: PortSpec | None = None
-    deferred_error: WiringError | None = None
-    if vertex.over is not None:
-        mapped_param = next((p for p in remaining if p.name == vertex.over), None)
-        if mapped_param is None:
-            raise WiringError(
-                f".map(over={vertex.over!r}) parameter not found or already bound "
-                f"on node {map_name!r}",
-                node_name=map_name,
-            )
-        if has_upstream and not is_type_compatible(elem_type, mapped_param.annotation):
-            raise WiringError(
-                f".map(over={vertex.over!r}) expects {mapped_param.annotation!r}, "
-                f"incompatible with upstream element type {elem_type!r}",
-                node_name=map_name,
-            )
-    else:
-        if not remaining:
-            raise WiringError(
-                f".map() on node {map_name!r} found no unbound parameter to map over",
-                node_name=map_name,
-            )
-        if len(remaining) == 1:
-            candidate = remaining[0]
-            if has_upstream and not is_type_compatible(elem_type, candidate.annotation):
-                raise WiringError(
-                    f".map() parameter {candidate.name!r} "
-                    f"({candidate.annotation!r}) on node {map_name!r} is "
-                    f"incompatible with upstream element type {elem_type!r}",
-                    node_name=map_name,
-                )
-            mapped_param = candidate
-        else:
-            compat = [
-                p
-                for p in remaining
-                if not has_upstream or is_type_compatible(elem_type, p.annotation)
-            ]
-            if len(compat) == 1:
-                mapped_param = compat[0]
-            elif len(compat) > 1:
-                req_compat = [p for p in compat if not p.has_default]
-                if len(req_compat) == 1:
-                    mapped_param = req_compat[0]
-                else:
-                    err = WiringError(
-                        f".map() on node {map_name!r} has multiple compatible "
-                        "parameters; specify `over='param_name'`",
-                        node_name=map_name,
-                    )
-                    if has_upstream:
-                        raise err
-                    deferred_error = err
-                    mapped_param = req_compat[0] if req_compat else compat[0]
-            else:
-                raise WiringError(
-                    f".map() on node {map_name!r} has no parameter compatible with "
-                    f"element type {elem_type!r}",
-                    node_name=map_name,
-                )
-
-    mapped_from_hoisted: str | None = None
-    bindings: list[ParamBinding] = []
-    for p in body_plan.hoisted_params:
-        if p.name == mapped_param.name:
-            if not has_upstream:
-                seq_ann: Any = (
-                    cast("Any", Sequence)[p.annotation]
-                    if p.annotation not in (inspect.Parameter.empty, Any)
-                    else Sequence[Any]
-                )
-                hoist.add(build_port_spec(p.name, seq_ann))
-                mapped_from_hoisted = p.name
-            bindings.append(ParamBinding(param=p, source=PipeSource()))
-        elif p.name in scoped_bindings:
-            bindings.append(ParamBinding(param=p, source=scoped_bindings[p.name]))
-        else:
-            bindings.append(ParamBinding(param=p, source=hoist.add(p)))
-
-    item_out = body_plan.output_type
-    list_ann: Any = (
-        cast("Any", list)[item_out]
-        if item_out not in (inspect.Parameter.empty, Any)
-        else list[Any]
-    )
-    out_slot = _ProducerSlot(
-        producer_name=map_name,
-        output_type=list_ann,
-        is_domain=is_domain_type(list_ann),
-        try_mode=False,
-    )
-    return (
-        VertexWiring(
-            bindings=tuple(bindings),
-            mapped_param=mapped_param,
-            mapped_from_hoisted=mapped_from_hoisted,
-            deferred_error=deferred_error,
-        ),
-        out_slot,
-        body_plan,
-    )
-
-
-def _join_branch_scopes(
-    pre_scope: _ScopeState,
-    branch_scopes: list[_ScopeState],
-) -> _ScopeState:
-    """Compute SSA join across branches (intersection guaranteed, diff partial)."""
-    if not branch_scopes:
-        return pre_scope.clone()
-
-    joined = pre_scope.clone()
-
-    all_domain_keys: set[Any] = set()
-    for sc in branch_scopes:
-        all_domain_keys.update(sc.domain_producers.keys())
-
-    new_domain_producers: dict[Any, list[_ProducerSlot]] = {}
-    new_partial_domains: dict[Any, list[_ProducerSlot]] = dict(
-        pre_scope.partial_domain_types
-    )
-
-    for key in all_domain_keys:
-        present_in_all = all(
-            key in sc.domain_producers and bool(sc.domain_producers[key])
-            for sc in branch_scopes
+        raise WiringError(
+            f"Depends() on parameter {param_name!r} of node {consumer_name!r} "
+            f"must reference a @node object, got {type(target).__name__}"
         )
-        if present_in_all:
-            first_slots = branch_scopes[0].domain_producers[key]
-            if all(sc.domain_producers[key] == first_slots for sc in branch_scopes):
-                new_domain_producers[key] = list(first_slots)
-            else:
-                rep = first_slots[0]
-                new_domain_producers[key] = [
-                    _ProducerSlot(
-                        producer_name=rep.producer_name,
-                        output_type=rep.output_type,
-                        is_domain=True,
-                        try_mode=any(
-                            s.try_mode
-                            for sc in branch_scopes
-                            for s in sc.domain_producers[key]
-                        ),
-                        depth=max(
-                            s.depth
-                            for sc in branch_scopes
-                            for s in sc.domain_producers[key]
-                        ),
-                    )
-                ]
-            new_partial_domains.pop(key, None)
-        else:
-            collected: list[_ProducerSlot] = []
-            for sc in branch_scopes:
-                collected.extend(sc.domain_producers.get(key, ()))
-            if collected:
-                new_partial_domains[key] = collected
+    return target.spec
 
-    joined.domain_producers = new_domain_producers
-    joined.partial_domain_types = new_partial_domains
 
-    all_names: set[str] = set()
-    for sc in branch_scopes:
-        all_names.update(sc.named_producers.keys())
-
-    new_named: dict[str, _ProducerSlot | None] = {}
-    new_partial_named: dict[str, _ProducerSlot] = dict(
-        pre_scope.partial_named_producers
+def _missing_depends_hint(in_scope: _ScopeState, target_spec: NodeSpec) -> str:
+    matches = [
+        state.node_name
+        for state in in_scope.node_states.values()
+        if state.fn is target_spec.fn
+    ]
+    if not matches:
+        return ""
+    return (
+        f" (found bound/other copy {matches[0]!r} of the same function; "
+        "save the bound node and pass Depends(bound_node))"
     )
-    for name in all_names:
-        in_all = all(name in sc.named_producers for sc in branch_scopes)
-        if in_all:
-            first_slot = branch_scopes[0].named_producers[name]
-            if any(sc.named_producers[name] is None for sc in branch_scopes):
-                new_named[name] = None
-            elif all(sc.named_producers[name] == first_slot for sc in branch_scopes):
-                new_named[name] = first_slot
-            elif first_slot is not None and all(
-                sc.named_producers[name] is not None
-                and is_type_compatible(
-                    sc.named_producers[name].output_type,  # type: ignore[union-attr]
-                    first_slot.output_type,
-                )
-                and is_type_compatible(
-                    first_slot.output_type,
-                    sc.named_producers[name].output_type,  # type: ignore[union-attr]
-                )
-                for sc in branch_scopes
-            ):
-                new_named[name] = first_slot
-            else:
-                new_named[name] = None
-            new_partial_named.pop(name, None)
-        else:
-            sample = next(
-                sc.named_producers[name]
-                for sc in branch_scopes
-                if name in sc.named_producers and sc.named_producers[name] is not None
+
+
+def _resolve_single_depends(
+    ctx: _CompileCtx,
+    in_scope: _ScopeState,
+    consumer_id: str,
+    consumer_name: str,
+    param: PortSpec,
+    dep: Depends,
+) -> DependsSource:
+    target_spec = _validate_depends_target(dep, consumer_name, param.name)
+    uid = target_spec.uid
+
+    if uid in in_scope.sealed_uids:
+        sealed_name, container = in_scope.sealed_uids[uid]
+        raise WiringError(
+            f"Node {consumer_name!r} cannot Depends({sealed_name!r}) on parameter "
+            f"{param.name!r}: produced inside sealed {container!r} scope"
+        )
+    if (
+        in_scope.fallback_sealed_primary is not None
+        and uid in in_scope.fallback_sealed_primary
+    ):
+        raise WiringError(
+            f"Fallback node {consumer_name!r} cannot Depends("
+            f"{in_scope.fallback_sealed_primary[uid]!r}) from its own primary branch"
+        )
+
+    state = in_scope.node_states.get(uid)
+    if state is None:
+        ctx.unresolved.append(
+            UnresolvedDepends(
+                consumer_name=consumer_name,
+                param_name=param.name,
+                target_uid=uid,
+                target_name=target_spec.name,
+                expected_type=param.annotation,
+                has_default=param.has_default,
+                hint=_missing_depends_hint(in_scope, target_spec),
             )
-            if sample is not None:
-                new_partial_named[name] = sample
+        )
+        return DependsSource(
+            node_uid=uid,
+            node_name=target_spec.name,
+            expected_type=param.annotation,
+            optional=param.has_default,
+        )
 
-    joined.named_producers = new_named
-    joined.partial_named_producers = new_partial_named
+    if state.ambiguous:
+        raise WiringError(
+            f"Ambiguous Depends({state.node_name!r}) on parameter {param.name!r} "
+            f"of node {consumer_name!r}: upstream node may execute multiple times"
+        )
+    if not state.guaranteed and not param.has_default:
+        raise WiringError(
+            f"Conditional Depends({state.node_name!r}) on parameter {param.name!r} "
+            f"of node {consumer_name!r} requires a default value"
+        )
+    for prod_vid in state.producer_vertex_ids:
+        ctx.edges.append(
+            GraphEdge(
+                source=prod_vid,
+                target=consumer_id,
+                kind="depends",
+                label=state.node_name,
+            )
+        )
+    return DependsSource(
+        node_uid=uid,
+        node_name=state.node_name,
+        expected_type=param.annotation,
+        optional=not state.guaranteed,
+    )
 
-    branch_outputs = [sc.last_output for sc in branch_scopes]
-    if all(out is not None for out in branch_outputs):
-        concrete = [out for out in branch_outputs if out is not None]
-        first = concrete[0]
-        if all(
-            is_type_compatible(o.output_type, first.output_type)
-            and is_type_compatible(first.output_type, o.output_type)
-            for o in concrete
+
+def _resolve_explicit_and_depends(
+    ctx: _CompileCtx,
+    in_scope: _ScopeState,
+    consumer_id: str,
+    consumer_name: str,
+    params: Sequence[PortSpec],
+    bound_kwargs: Mapping[str, Any],
+) -> tuple[dict[str, BindingSource], list[PortSpec]]:
+    """Apply Rule 1 (explicit binding) and Rule 2 (``Depends``)."""
+    bindings: dict[str, BindingSource] = {}
+    remaining: list[PortSpec] = []
+    for param in params:
+        if param.param_kind in _VAR_PARAM_KINDS:
+            continue
+        if param.name in bound_kwargs:
+            bindings[param.name] = BoundValueSource(bound_kwargs[param.name])
+            continue
+        dep = (
+            param.depends
+            if param.depends is not None
+            else _extract_depends(param.annotation)
+        )
+        if dep is not None:
+            bindings[param.name] = _resolve_single_depends(
+                ctx, in_scope, consumer_id, consumer_name, param, dep
+            )
+            continue
+        remaining.append(param)
+    return bindings, remaining
+
+
+def _extract_fallback_error_bindings(
+    in_scope: _ScopeState,
+    consumer_name: str,
+    remaining: list[PortSpec],
+) -> tuple[dict[str, BindingSource], list[PortSpec]]:
+    if in_scope.fallback_error_count is None:
+        return {}, remaining
+    bindings: dict[str, BindingSource] = {}
+    non_err: list[PortSpec] = []
+    for param in remaining:
+        if param.name in in_scope.reserved_bound_names:
+            non_err.append(param)
+            continue
+        exc_types = _extract_exception_types(param.annotation)
+        if exc_types is None:
+            non_err.append(param)
+            continue
+        in_scope.fallback_error_count[0] += 1
+        if in_scope.fallback_error_count[0] > 1:
+            raise WiringError(
+                f"Fallback {consumer_name!r} defines multiple exception-typed "
+                "parameters; at most one is supported"
+            )
+        if in_scope.fallback_error_types_box is not None:
+            in_scope.fallback_error_types_box.append(exc_types)
+        bindings[param.name] = FallbackErrorSource(exc_types)
+    return bindings, non_err
+
+
+def _select_fallback_source(
+    matched: PortSpec,
+    param: PortSpec,
+) -> BindingSource:
+    if not param.has_default and matched.has_default:
+        return EntryInputSource(matched.name, matched.default)
+    return EntryInputSource(matched.name)
+
+
+def _bind_fallback_entry_params(
+    primary_entry: Sequence[PortSpec],
+    remaining: Sequence[PortSpec],
+    consumer_name: str,
+    *,
+    unmatched_defaults: list[PortSpec] | None = None,
+) -> dict[str, BindingSource]:
+    primary_by_name = {p.name: p for p in primary_entry}
+    bindings: dict[str, BindingSource] = {}
+    single_rename = len(primary_entry) == 1 and len(remaining) == 1
+    for param in remaining:
+        matched = primary_by_name.get(param.name)
+        if matched is None and single_rename:
+            matched = primary_entry[0]
+        if matched is None:
+            if param.has_default:
+                if unmatched_defaults is not None:
+                    unmatched_defaults.append(param)
+                continue
+            raise WiringError(
+                f"Fallback {consumer_name!r} required parameter {param.name!r} "
+                "cannot be satisfied from primary entry inputs"
+            )
+        bindings[param.name] = _select_fallback_source(matched, param)
+    return bindings
+
+
+def _match_tuple_container(
+    arity: int, base: Any, origin: Any
+) -> Literal["tuple"] | None:
+    if base is tuple or base is _BARE_TYPING_TUPLE:
+        return "tuple"
+    if origin is not tuple:
+        return None
+    args = get_args(base)
+    if args == ((),):
+        args = ()
+    if not args:
+        return "tuple" if arity == 0 else None
+    if len(args) == 2 and args[1] is Ellipsis:
+        return "tuple"
+    return "tuple" if len(args) == arity else None
+
+
+def _match_aggregate_container(
+    arity: int,
+    annotation: Any,
+) -> Literal["list", "tuple"] | None:
+    if _is_empty_or_top(annotation):
+        return "tuple"
+    base = unwrap_annotated(annotation)
+    origin = get_origin(base)
+    if is_union_origin(origin):
+        matched = [
+            kind
+            for arm in get_args(base)
+            if (kind := _match_aggregate_container(arity, arm)) is not None
+        ]
+        return "tuple" if "tuple" in matched else (matched[0] if matched else None)
+    tuple_match = _match_tuple_container(arity, base, origin)
+    if tuple_match is not None:
+        return tuple_match
+    if base in _LIST_AGG_ORIGINS or origin in _LIST_AGG_ORIGINS:
+        return "list"
+    return None
+
+
+def _try_parallel_unpack(
+    arity: int,
+    req: Sequence[PortSpec],
+    opt: Sequence[PortSpec],
+) -> dict[str, BindingSource] | None:
+    if arity == 0:
+        return None
+    if len(req) == arity:
+        return {param.name: PipeUnpackSource(idx) for idx, param in enumerate(req)}
+    if not req and len(opt) == arity:
+        return {param.name: PipeUnpackSource(idx) for idx, param in enumerate(opt)}
+    return None
+
+
+def _wire_parallel_pipe(
+    in_scope: _ScopeState,
+    remaining: Sequence[PortSpec],
+    consumer_name: str,
+) -> dict[str, BindingSource]:
+    arity = len(in_scope.pipe_types)
+    req = [p for p in remaining if not p.has_default]
+    opt = [p for p in remaining if p.has_default]
+    unpacked = _try_parallel_unpack(arity, req, opt)
+    if unpacked is not None:
+        return unpacked
+    single_target = (
+        req[0] if len(req) == 1 else (opt[0] if not req and len(opt) == 1 else None)
+    )
+    if single_target is not None:
+        container = _match_aggregate_container(arity, single_target.annotation)
+        if container is not None:
+            return {single_target.name: PipeAggregateSource(container)}
+        raise WiringError(
+            f"Node {consumer_name!r} parameter {single_target.name!r} "
+            f"({single_target.annotation!r}) cannot accept {arity} parallel outputs"
+        )
+    if not req:
+        return {}
+    raise WiringError(
+        f"Node {consumer_name!r} expects {len(req)} required parameter(s) "
+        f"({[p.name for p in req]!r}) which do not match {arity} "
+        "parallel upstream output(s)"
+    )
+
+
+def _wire_single_pipe(
+    in_scope: _ScopeState,
+    remaining: Sequence[PortSpec],
+    consumer_name: str,
+) -> dict[str, BindingSource]:
+    src_type = (
+        in_scope.pipe_types[0] if in_scope.pipe_types else inspect.Parameter.empty
+    )
+    req = [p for p in remaining if not p.has_default]
+    opt = [p for p in remaining if p.has_default]
+    if len(req) == 1:
+        return {req[0].name: PipeSource()}
+    if not req and len(opt) == 1:
+        return {} if _is_void_type(src_type) else {opt[0].name: PipeSource()}
+    if not req:
+        return {}
+    raise WiringError(
+        f"Node {consumer_name!r} has {len(req)} unsatisfied required parameter(s) "
+        f"{[p.name for p in req]!r}; bind them with step(k=v) or Depends(node)"
+    )
+
+
+def _wire_remaining_params(
+    ctx: _CompileCtx,
+    in_scope: _ScopeState,
+    remaining: list[PortSpec],
+    consumer_name: str,
+) -> dict[str, BindingSource]:
+    err_bindings, data_remaining = _extract_fallback_error_bindings(
+        in_scope, consumer_name, remaining
+    )
+    if in_scope.fallback_primary_entry is not None:
+        return {
+            **err_bindings,
+            **_bind_fallback_entry_params(
+                in_scope.fallback_primary_entry,
+                data_remaining,
+                consumer_name,
+                unmatched_defaults=in_scope.fallback_unmatched_defaults,
+            ),
+        }
+    if in_scope.has_pipe:
+        pipe_bindings = (
+            _wire_parallel_pipe(in_scope, data_remaining, consumer_name)
+            if in_scope.is_parallel_pipe
+            else _wire_single_pipe(in_scope, data_remaining, consumer_name)
+        )
+        return {**err_bindings, **pipe_bindings}
+    if in_scope.is_entry:
+        ctx.entry_params = _merge_entry_params(
+            ctx.entry_params, data_remaining, consumer_name
+        )
+        return {
+            **err_bindings,
+            **{p.name: EntryInputSource(p.name) for p in data_remaining},
+        }
+    req = [p for p in data_remaining if not p.has_default]
+    if req:
+        raise WiringError(
+            f"Node {consumer_name!r} on a non-pipe branch has unsatisfied required "
+            f"parameter(s) {[p.name for p in req]!r}"
+        )
+    return err_bindings
+
+
+def _record_task_production(
+    out_scope: _ScopeState,
+    vertex_id: str,
+    spec: NodeSpec,
+    out_type: Any,
+) -> None:
+    prev = out_scope.node_states.get(spec.uid)
+    if prev is not None:
+        out_scope.node_states[spec.uid] = _NodeProdState(
+            out_type=out_type,
+            guaranteed=prev.guaranteed,
+            ambiguous=True,
+            node_name=spec.name,
+            fn=spec.fn,
+            producer_vertex_ids=(*prev.producer_vertex_ids, vertex_id),
+        )
+        return
+    out_scope.node_states[spec.uid] = _NodeProdState(
+        out_type=out_type,
+        guaranteed=True,
+        ambiguous=False,
+        node_name=spec.name,
+        fn=spec.fn,
+        producer_vertex_ids=(vertex_id,),
+    )
+
+
+def _seal_new_uids(
+    pre_scope: _ScopeState,
+    body_out_scope: _ScopeState,
+    target_scope: _ScopeState,
+    container_kind: str,
+) -> None:
+    target_scope.sealed_uids.update(body_out_scope.sealed_uids)
+    for uid, state in body_out_scope.node_states.items():
+        if uid not in pre_scope.node_states or (
+            body_out_scope.node_states[uid] != pre_scope.node_states[uid]
         ):
-            joined.last_output = _ProducerSlot(
-                producer_name=first.producer_name,
-                output_type=first.output_type,
-                is_domain=first.is_domain,
-                try_mode=any(o.try_mode for o in concrete),
-                depth=max(o.depth for o in concrete),
+            target_scope.sealed_uids[uid] = (state.node_name, container_kind)
+
+
+def _filter_resolved_unresolved(
+    unresolved: Sequence[UnresolvedDepends],
+    pre_scope: _ScopeState,
+    body_out_scope: _ScopeState,
+    container_kind: str,
+) -> list[UnresolvedDepends]:
+    kept: list[UnresolvedDepends] = []
+    for item in unresolved:
+        if item.target_uid in body_out_scope.sealed_uids:
+            sealed_name, sealed_kind = body_out_scope.sealed_uids[item.target_uid]
+            raise WiringError(
+                f"Node {item.consumer_name!r} cannot Depends({sealed_name!r}) "
+                f"on parameter {item.param_name!r}: produced inside sealed "
+                f"{sealed_kind!r} scope"
+            )
+        if item.target_uid in body_out_scope.node_states and (
+            item.target_uid not in pre_scope.node_states
+        ):
+            raise WiringError(
+                f"Node {item.consumer_name!r} cannot Depends({item.target_name!r}) "
+                f"on parameter {item.param_name!r}: produced later or in sealed "
+                f"{container_kind!r} scope"
+            )
+        kept.append(item)
+    return kept
+
+
+def _join_exclusive_scopes(
+    pre_scope: _ScopeState,
+    branch_scopes: Sequence[_ScopeState],
+) -> _ScopeState:
+    joined = pre_scope.without_pipe(is_entry=False)
+    joined.fallback_primary_entry = None
+    joined.fallback_error_count = None
+    joined.fallback_error_types_box = None
+    for bs in branch_scopes:
+        joined.sealed_uids.update(bs.sealed_uids)
+    all_uids: set[int] = set()
+    for bs in branch_scopes:
+        all_uids.update(bs.node_states.keys())
+
+    for uid in all_uids:
+        states = [bs.node_states[uid] for bs in branch_scopes if uid in bs.node_states]
+        if not states:
+            continue
+        producer_vids = tuple(
+            dict.fromkeys(vid for s in states for vid in s.producer_vertex_ids)
+        )
+        any_ambig = any(s.ambiguous for s in states)
+        all_guaranteed = len(states) == len(branch_scopes) and all(
+            s.guaranteed for s in states
+        )
+        joined.node_states[uid] = _NodeProdState(
+            out_type=_merge_union_types([s.out_type for s in states]),
+            guaranteed=all_guaranteed and not any_ambig,
+            ambiguous=any_ambig,
+            node_name=states[0].node_name,
+            fn=states[0].fn,
+            producer_vertex_ids=producer_vids,
+        )
+
+    if all(bs.has_pipe for bs in branch_scopes):
+        if all(bs.is_parallel_pipe for bs in branch_scopes) and (
+            len({len(bs.pipe_types) for bs in branch_scopes}) == 1
+        ):
+            arity = len(branch_scopes[0].pipe_types)
+            joined.has_pipe = True
+            joined.is_parallel_pipe = True
+            joined.pipe_types = tuple(
+                _merge_union_types([bs.pipe_types[i] for bs in branch_scopes])
+                for i in range(arity)
             )
         else:
-            types = tuple(dict.fromkeys(o.output_type for o in concrete))
-            if any(t is inspect.Parameter.empty or t is Any for t in types):
-                joined_type: Any = Any
-            else:
-                joined_type = Union[types]  # noqa: UP007
-            joined.last_output = _ProducerSlot(
-                producer_name=first.producer_name,
-                output_type=joined_type,
-                is_domain=is_domain_type(joined_type),
-                try_mode=any(o.try_mode for o in concrete),
-                depth=max(o.depth for o in concrete),
+            joined.has_pipe = True
+            joined.is_parallel_pipe = False
+            joined.pipe_types = (
+                _merge_union_types([_pipe_source_type(bs) for bs in branch_scopes]),
             )
-    else:
-        joined.last_output = None
-
     return joined
 
 
 def _merge_parallel_scopes(
     pre_scope: _ScopeState,
-    branch_scopes: list[_ScopeState],
-) -> tuple[_ScopeState, Literal["homogeneous", "heterogeneous"], Any]:
-    """Merge parallel branch outputs into scope and detect homogeneous list[T]."""
-    merged = pre_scope.clone()
-    pre_domain_names = {
-        k: {s.producer_name for s in slots}
-        for k, slots in pre_scope.domain_producers.items()
-    }
-    pre_named_keys = set(pre_scope.named_producers.keys())
+    branch_scopes: Sequence[_ScopeState],
+    branch_plans: Sequence[_ExecutionPlan],
+) -> _ScopeState:
+    merged = pre_scope.without_pipe(is_entry=False)
+    produced_by_branch: list[set[int]] = []
+    for bs in branch_scopes:
+        merged.sealed_uids.update(bs.sealed_uids)
+        changed = {
+            uid
+            for uid, state in bs.node_states.items()
+            if uid not in pre_scope.node_states or pre_scope.node_states[uid] != state
+        }
+        produced_by_branch.append(changed)
 
-    for sc in branch_scopes:
-        for key, slots in sc.domain_producers.items():
-            pre_names = pre_domain_names.get(key, set())
-            new_slots = [s for s in slots if s.producer_name not in pre_names]
-            if not new_slots:
-                continue
-            target = merged.domain_producers.setdefault(key, [])
-            for ns in new_slots:
-                if not any(t.producer_name == ns.producer_name for t in target):
-                    target.append(ns)
-            if len(new_slots) == 1 and len(target) > 1:
-                touched_branches = sum(
-                    1
-                    for bsc in branch_scopes
-                    if any(
-                        s.producer_name not in pre_names
-                        for s in bsc.domain_producers.get(key, ())
+    for idx, plan in enumerate(branch_plans):
+        for item in plan.unresolved_depends:
+            for other_idx, changed in enumerate(produced_by_branch):
+                if other_idx != idx and item.target_uid in changed:
+                    raise WiringError(
+                        f"Parallel sibling node {item.consumer_name!r} cannot "
+                        f"Depends({item.target_name!r}) on parameter "
+                        f"{item.param_name!r}"
                     )
-                )
-                if touched_branches == 1:
-                    merged.domain_producers[key] = list(new_slots)
 
-        for name, slot in sc.named_producers.items():
-            if name in pre_named_keys and slot == pre_scope.named_producers.get(name):
-                continue
-            if name in merged.named_producers and name not in pre_named_keys:
-                merged.named_producers[name] = None
-            else:
-                merged.named_producers[name] = slot
-
-    branch_outs = [sc.last_output for sc in branch_scopes]
-    non_none = [o for o in branch_outs if o is not None]
-    if len(non_none) == len(branch_scopes) and len(non_none) > 0:
-        first_tp = non_none[0].output_type
-        is_homogeneous = (
-            not _is_void_type(first_tp)
-            and first_tp is not inspect.Parameter.empty
-            and all(
-                o.output_type is not inspect.Parameter.empty
-                and is_type_compatible(o.output_type, first_tp)
-                and is_type_compatible(first_tp, o.output_type)
-                for o in non_none[1:]
-            )
+    all_changed = set().union(*produced_by_branch) if produced_by_branch else set()
+    for uid in all_changed:
+        owners = [
+            branch_scopes[i].node_states[uid]
+            for i, changed in enumerate(produced_by_branch)
+            if uid in changed
+        ]
+        producer_vids = tuple(
+            dict.fromkeys(vid for s in owners for vid in s.producer_vertex_ids)
         )
-        if is_homogeneous:
-            agg_type: Any = (
-                cast("Any", list)[first_tp] if first_tp is not Any else list[Any]
-            )
-            merged.last_output = _ProducerSlot(
-                producer_name="parallel",
-                output_type=agg_type,
-                is_domain=is_domain_type(agg_type),
-                try_mode=False,
-                depth=pre_scope.depth,
-            )
-            return merged, "homogeneous", agg_type
+        first = owners[0]
+        merged.node_states[uid] = _NodeProdState(
+            out_type=first.out_type,
+            guaranteed=first.guaranteed and len(owners) == 1 and not first.ambiguous,
+            ambiguous=len(owners) >= 2 or any(s.ambiguous for s in owners),
+            node_name=first.node_name,
+            fn=first.fn,
+            producer_vertex_ids=producer_vids,
+        )
+    return merged
 
-    merged.last_output = None
-    tail_type = (
-        branch_outs[-1].output_type
-        if (branch_outs and branch_outs[-1] is not None)
-        else inspect.Parameter.empty
+
+def _find_terminal_skip_put_id(body_plan: _ExecutionPlan) -> str | None:
+    if len(body_plan.graph.output_vertex_ids) != 1:
+        return None
+    out_id = body_plan.graph.output_vertex_ids[0]
+    vertex = body_plan.graph.vertices.get(out_id)
+    return out_id if isinstance(vertex, TaskVertex) else None
+
+
+def _compile_task_vertex(
+    ctx: _CompileCtx,
+    vertex: TaskVertex,
+    in_scope: _ScopeState,
+) -> tuple[_ScopeState, PortSpec]:
+    spec = vertex.spec
+    kind: GraphNodeKind = "subflow" if spec.output.is_subflow else "task"
+    ctx.nodes.append(
+        GraphNode(
+            id=vertex.id,
+            name=spec.name,
+            kind=kind,
+            tags=spec.tags,
+            retry=spec.retry,
+            timeout=spec.timeout,
+            parent_id=ctx.parent_id,
+            try_mode=spec.try_mode,
+        )
     )
-    return merged, "heterogeneous", tail_type
+    bindings, remaining = _resolve_explicit_and_depends(
+        ctx, in_scope, vertex.id, spec.name, spec.params, spec.bound_kwargs
+    )
+    bindings.update(_wire_remaining_params(ctx, in_scope, remaining, spec.name))
+    ctx.vertex_wiring[vertex.id] = bindings
+
+    out_type = (
+        spec.output.subflow_output_type
+        if spec.output.is_subflow
+        else spec.output.annotation
+    )
+    out_scope = in_scope.with_single_pipe(out_type)
+    _record_task_production(out_scope, vertex.id, spec, out_type)
+    return out_scope, PortSpec(name="return", annotation=out_type)
 
 
-def _eff_binding_port(v: Vertex, vw: VertexWiring, b: ParamBinding) -> PortSpec:
+def _compile_scope_vertex(
+    ctx: _CompileCtx,
+    vertex: ScopeVertex,
+    in_scope: _ScopeState,
+) -> tuple[_ScopeState, PortSpec]:
+    scope_name = (
+        vertex.name or vertex.body.name or ("safe" if vertex.try_mode else "scope")
+    )
+    ctx.nodes.append(
+        GraphNode(
+            id=vertex.id,
+            name=scope_name,
+            kind="scope",
+            parent_id=ctx.parent_id,
+            try_mode=vertex.try_mode,
+        )
+    )
+    body_in = in_scope.without_pipe(is_entry=True)
+    body_in.fallback_primary_entry = None
+    body_in.reserved_bound_names = in_scope.reserved_bound_names | frozenset(
+        vertex.bound_inputs
+    )
+
+    body_graph, body_plan, body_out_scope = _compile_graph_internal(
+        vertex.body, body_in, parent_id=vertex.id
+    )
+    ctx.nodes.extend(body_graph.nodes)
+    ctx.edges.extend(body_graph.edges)
+
+    raw_entry = body_plan.entry_params
+    raw_names = {p.name for p in raw_entry}
+    unknown_bound = sorted(set(vertex.bound_inputs) - raw_names)
+    if unknown_bound:
+        raise WiringError(
+            f"Unknown or already-bound keyword argument(s) {unknown_bound!r} "
+            f"for {scope_name!r}"
+        )
+
+    bindings, remaining = _resolve_explicit_and_depends(
+        ctx, in_scope, vertex.id, scope_name, raw_entry, vertex.bound_inputs
+    )
+    # Scope bodies already collected fallback error params internally.
+    scope_wire_state = in_scope.clone()
+    scope_wire_state.fallback_error_count = None
+    scope_wire_state.fallback_error_types_box = None
+    scope_wire_state.reserved_bound_names = frozenset()
+    bindings.update(
+        _wire_remaining_params(ctx, scope_wire_state, remaining, scope_name)
+    )
+
+    terminal_skip_id = (
+        _find_terminal_skip_put_id(body_plan) if vertex.try_mode else None
+    )
+    ctx.scope_plans[vertex.id] = _ScopePlan(
+        body_plan=body_plan,
+        entry_bindings=bindings,
+        scope_name=scope_name,
+        terminal_skip_put_id=terminal_skip_id,
+    )
+
+    body_out_ann = body_plan.output_port.annotation
+    if vertex.try_mode:
+        unresolved = _filter_resolved_unresolved(
+            body_plan.unresolved_depends, in_scope, body_out_scope, "safe"
+        )
+        ctx.unresolved.extend(unresolved)
+        out_ann = wrap_result_annotation(body_out_ann)
+        out_scope = in_scope.with_single_pipe(out_ann)
+        _seal_new_uids(in_scope, body_out_scope, out_scope, "safe")
+        return out_scope, PortSpec(name="return", annotation=out_ann)
+
+    ctx.unresolved.extend(body_plan.unresolved_depends)
+    out_scope = body_out_scope.clone()
+    out_scope.is_entry = False
+    out_scope.fallback_primary_entry = None
+    return out_scope, body_plan.output_port
+
+
+def _compile_parallel_vertex(
+    ctx: _CompileCtx,
+    vertex: ParallelVertex,
+    in_scope: _ScopeState,
+) -> tuple[_ScopeState, PortSpec]:
+    ctx.nodes.append(
+        GraphNode(
+            id=vertex.id,
+            name="parallel",
+            kind="parallel",
+            parent_id=ctx.parent_id,
+        )
+    )
+    branch_plans: list[_ExecutionPlan] = []
+    branch_scopes: list[_ScopeState] = []
+    branch_types: list[Any] = []
+    merge_entry = (
+        in_scope.is_entry
+        and not in_scope.has_pipe
+        and in_scope.fallback_primary_entry is None
+    )
+    for branch in vertex.branches:
+        b_in = in_scope.clone()
+        b_graph, b_plan, b_out = _compile_graph_internal(
+            branch, b_in, parent_id=vertex.id
+        )
+        ctx.nodes.extend(b_graph.nodes)
+        ctx.edges.extend(b_graph.edges)
+        branch_plans.append(b_plan)
+        branch_scopes.append(b_out)
+        branch_types.append(b_plan.output_port.annotation)
+        if merge_entry:
+            ctx.entry_params = _merge_entry_params(
+                ctx.entry_params, b_plan.entry_params, "parallel"
+            )
+        ctx.unresolved.extend(b_plan.unresolved_depends)
+
+    ctx.parallel_plans[vertex.id] = tuple(branch_plans)
+    merged = _merge_parallel_scopes(in_scope, branch_scopes, branch_plans)
+    out_types = tuple(branch_types)
+    out_scope = merged.with_parallel_pipe(out_types)
+    return out_scope, PortSpec(name="return", annotation=_tuple_type(out_types))
+
+
+def _select_map_target_param(
+    body_entry: Sequence[PortSpec],
+    map_name: str,
+) -> PortSpec:
+    req = [p for p in body_entry if not p.has_default]
+    opt = [p for p in body_entry if p.has_default]
+    if len(req) == 1:
+        return req[0]
+    if not req and len(opt) == 1:
+        return opt[0]
+    raise WiringError(
+        f"Map body {map_name!r} must have a single target parameter "
+        f"(got {len(req)} required, {len(opt)} optional)"
+    )
+
+
+def _validate_map_pipe_input(
+    body_entry: Sequence[PortSpec],
+    target: PortSpec,
+    map_name: str,
+) -> None:
+    extra_req = [p for p in body_entry if not p.has_default and p.name != target.name]
+    if extra_req:
+        raise WiringError(
+            f"Map {map_name!r} body has unsatisfied required parameter(s) "
+            f"{[p.name for p in extra_req]!r}"
+        )
+
+
+def _wire_map_input(
+    ctx: _CompileCtx,
+    in_scope: _ScopeState,
+    body_entry: Sequence[PortSpec],
+    target: PortSpec,
+    map_name: str,
+) -> tuple[bool, dict[str, BindingSource]]:
+    if in_scope.has_pipe:
+        _validate_map_pipe_input(body_entry, target, map_name)
+        return True, {}
+    seq_ann = _sequence_type(target.annotation)
+    exposed = [
+        PortSpec(name=target.name, annotation=seq_ann) if p.name == target.name else p
+        for p in body_entry
+    ]
+    if in_scope.fallback_primary_entry is None:
+        ctx.entry_params = _merge_entry_params(ctx.entry_params, exposed, map_name)
+        return False, {p.name: EntryInputSource(p.name) for p in exposed}
+    fb_bindings = _bind_fallback_entry_params(
+        in_scope.fallback_primary_entry,
+        exposed,
+        map_name,
+        unmatched_defaults=in_scope.fallback_unmatched_defaults,
+    )
+    if target.name not in fb_bindings:
+        raise WiringError(
+            f"Map {map_name!r} input sequence parameter {target.name!r} cannot be "
+            "satisfied from primary entry inputs"
+        )
+    return False, fb_bindings
+
+
+def _compile_map_vertex(
+    ctx: _CompileCtx,
+    vertex: MapVertex,
+    in_scope: _ScopeState,
+) -> tuple[_ScopeState, PortSpec]:
+    map_name = vertex.name or vertex.body.name or "map"
+    ctx.nodes.append(
+        GraphNode(id=vertex.id, name=map_name, kind="map", parent_id=ctx.parent_id)
+    )
     if (
-        isinstance(v, MapVertex)
-        and vw.mapped_param is not None
-        and b.param.name == vw.mapped_param.name
+        not in_scope.has_pipe
+        and not in_scope.is_entry
+        and in_scope.fallback_primary_entry is None
     ):
-        seq_ann: Any = (
-            cast("Any", Sequence)[b.param.annotation]
-            if b.param.annotation not in (inspect.Parameter.empty, Any)
-            else Sequence[Any]
+        raise WiringError(
+            f"Map {map_name!r} on a non-pipe branch has no input sequence"
         )
-        return build_port_spec(
-            b.param.name,
-            seq_ann,
-            default=b.param.default,
-            param_kind=b.param.param_kind,
+    body_in = in_scope.without_pipe(is_entry=True)
+    body_in.fallback_primary_entry = None
+    body_in.reserved_bound_names = in_scope.reserved_bound_names
+    body_graph, body_plan, body_out = _compile_graph_internal(
+        vertex.body, body_in, parent_id=vertex.id
+    )
+    target = _select_map_target_param(body_plan.entry_params, map_name)
+    uses_pipe, entry_bindings = _wire_map_input(
+        ctx, in_scope, body_plan.entry_params, target, map_name
+    )
+
+    ctx.nodes.extend(body_graph.nodes)
+    ctx.edges.extend(body_graph.edges)
+    unresolved = _filter_resolved_unresolved(
+        body_plan.unresolved_depends, in_scope, body_out, "map"
+    )
+    ctx.unresolved.extend(unresolved)
+    out_ann = _list_type(body_plan.output_port.annotation)
+    ctx.map_plans[vertex.id] = _MapPlan(
+        body_plan=body_plan,
+        over_param=target.name,
+        map_name=map_name,
+        uses_pipe=uses_pipe,
+        entry_bindings=entry_bindings,
+        output_type=out_ann,
+    )
+    out_scope = in_scope.with_single_pipe(out_ann)
+    _seal_new_uids(in_scope, body_out, out_scope, "map")
+    return out_scope, PortSpec(name="return", annotation=out_ann)
+
+
+def _unwrap_until_spec(until: Any) -> NodeSpec | None:
+    """Return the underlying :class:`NodeSpec` for a node predicate, if any."""
+    if isinstance(until, NodeSpec):
+        return until
+    if isinstance(until, _NodeLike) and isinstance(
+        getattr(until, "spec", None), NodeSpec
+    ):
+        return until.spec
+    return None
+
+
+def _wrap_until_graph(vertex_id: str, spec: NodeSpec) -> GraphSpec:
+    vid = f"{vertex_id}:until"
+    return GraphSpec(
+        vertices={vid: TaskVertex(id=vid, spec=spec)},
+        entry_id=vid,
+        output_vertex_ids=(vid,),
+        transitions=(),
+        name=spec.name,
+    )
+
+
+def _compile_loop_until(
+    ctx: _CompileCtx,
+    vertex_id: str,
+    until: Any,
+    in_scope: _ScopeState,
+    loop_name: str,
+) -> tuple[_ExecutionPlan | None, str | None]:
+    if until is None:
+        return None, None
+    node_spec = _unwrap_until_spec(until)
+    if node_spec is not None:
+        until_graph = _wrap_until_graph(vertex_id, node_spec)
+    elif isinstance(until, _FlowLike):
+        until_graph = until._graph_spec
+    else:
+        return None, None
+
+    until_in = in_scope.without_pipe(is_entry=True)
+    until_in.fallback_primary_entry = None
+    until_in.fallback_error_count = None
+    until_in.fallback_error_types_box = None
+    _, until_plan, _ = _compile_graph_internal(until_graph, until_in, parent_id=None)
+    req = [p for p in until_plan.entry_params if not p.has_default]
+    if len(req) > 1:
+        raise WiringError(
+            f"Loop {loop_name!r} 'until' predicate accepts at most 1 required "
+            f"parameter, got {len(req)}"
         )
-    return b.param
+    if len(req) == 1:
+        target: PortSpec | None = req[0]
+    elif until_plan.entry_params:
+        target = until_plan.entry_params[0]
+    else:
+        target = None
+    ctx.unresolved.extend(until_plan.unresolved_depends)
+    return until_plan, target.name if target is not None else None
+
+
+def _is_void_single_pipe(in_scope: _ScopeState) -> bool:
+    return (
+        in_scope.has_pipe
+        and not in_scope.is_parallel_pipe
+        and bool(in_scope.pipe_types)
+        and _is_void_type(in_scope.pipe_types[0])
+    )
+
+
+def _compile_loop_body(
+    vertex: LoopVertex,
+    in_scope: _ScopeState,
+) -> tuple[bool, FlowGraph, _ExecutionPlan, _ScopeState]:
+    entry_vertex = vertex.body.vertices[vertex.body.entry_id]
+    needs_void = _is_void_single_pipe(in_scope) and any(
+        not p.has_default
+        for p in _collect_carry_candidates(
+            entry_vertex,
+            None,
+            frozenset(),
+            exclude_exc=in_scope.fallback_error_count is not None,
+        )
+    )
+    uses_pipe = in_scope.has_pipe and (not _is_void_single_pipe(in_scope) or needs_void)
+    body_in = in_scope.clone() if uses_pipe else in_scope.without_pipe(is_entry=True)
+    if not uses_pipe:
+        body_in.fallback_primary_entry = None
+        body_in.reserved_bound_names = in_scope.reserved_bound_names
+    body_graph, body_plan, body_out = _compile_graph_internal(
+        vertex.body, body_in, parent_id=vertex.id
+    )
+    return uses_pipe, body_graph, body_plan, body_out
+
+
+def _wire_loop_entry(
+    ctx: _CompileCtx,
+    in_scope: _ScopeState,
+    body_plan: _ExecutionPlan,
+    loop_name: str,
+    *,
+    uses_pipe: bool,
+    fb_entry: tuple[PortSpec, ...] | None,
+) -> dict[str, BindingSource]:
+    if fb_entry is not None:
+        return _bind_fallback_entry_params(
+            fb_entry,
+            body_plan.entry_params,
+            loop_name,
+            unmatched_defaults=in_scope.fallback_unmatched_defaults,
+        )
+    if uses_pipe:
+        return {}
+    if in_scope.is_entry:
+        ctx.entry_params = _merge_entry_params(
+            ctx.entry_params, body_plan.entry_params, loop_name
+        )
+        return {p.name: EntryInputSource(p.name) for p in body_plan.entry_params}
+    req = [p for p in body_plan.entry_params if not p.has_default]
+    if req:
+        raise WiringError(
+            f"Loop {loop_name!r} on a non-pipe branch has unsatisfied required "
+            f"parameter(s) {[p.name for p in req]!r}"
+        )
+    return {}
+
+
+def _compile_loop_vertex(
+    ctx: _CompileCtx,
+    vertex: LoopVertex,
+    in_scope: _ScopeState,
+) -> tuple[_ScopeState, PortSpec]:
+    loop_name = vertex.body.name or "loop"
+    ctx.nodes.append(
+        GraphNode(id=vertex.id, name=loop_name, kind="loop", parent_id=ctx.parent_id)
+    )
+    uses_pipe, body_graph, body_plan, body_out = _compile_loop_body(vertex, in_scope)
+    fb_entry = None if uses_pipe else in_scope.fallback_primary_entry
+    ctx.nodes.extend(body_graph.nodes)
+    ctx.edges.extend(body_graph.edges)
+    for out_vid in vertex.body.output_vertex_ids:
+        ctx.edges.append(
+            GraphEdge(
+                source=out_vid,
+                target=vertex.body.entry_id,
+                kind="loop",
+                label=f"max={vertex.max_steps}",
+            )
+        )
+
+    entry_vertex = vertex.body.vertices[vertex.body.entry_id]
+    carry_port = (
+        _find_pipe_carry_port(entry_vertex, body_plan, frozenset())
+        if uses_pipe
+        else _unique_carry_port(body_plan.entry_params)
+    )
+    body_out_ann = body_plan.output_port.annotation
+
+    entry_bindings = _wire_loop_entry(
+        ctx,
+        in_scope,
+        body_plan,
+        loop_name,
+        uses_pipe=uses_pipe,
+        fb_entry=fb_entry,
+    )
+
+    unresolved = _filter_resolved_unresolved(
+        body_plan.unresolved_depends, in_scope, body_out, "loop"
+    )
+    ctx.unresolved.extend(unresolved)
+    until_plan, until_param = _compile_loop_until(
+        ctx, vertex.id, vertex.until, in_scope, loop_name
+    )
+    ctx.loop_plans[vertex.id] = _LoopPlan(
+        body_plan=body_plan,
+        carry_port=carry_port,
+        uses_pipe=uses_pipe,
+        loop_name=loop_name,
+        until_flow_plan=until_plan,
+        until_param_name=until_param,
+        entry_bindings=entry_bindings,
+    )
+    out_scope = in_scope.with_single_pipe(body_out_ann)
+    _seal_new_uids(in_scope, body_out, out_scope, "loop")
+    return out_scope, PortSpec(name="return", annotation=body_out_ann)
+
+
+def _make_fallback_primary_scope(in_scope: _ScopeState) -> _ScopeState:
+    p_in = in_scope.without_pipe(is_entry=True)
+    p_in.reserved_bound_names = in_scope.reserved_bound_names
+    p_in.fallback_unmatched_defaults = (
+        [] if in_scope.fallback_primary_entry is not None else None
+    )
+    return p_in
+
+
+def _merge_nested_fallback_entry(
+    outer_fb_entry: tuple[PortSpec, ...],
+    *extra_groups: Sequence[PortSpec],
+) -> tuple[PortSpec, ...]:
+    seen_names = {p.name for p in outer_fb_entry}
+    extra_defaults: list[PortSpec] = []
+    for group in extra_groups:
+        for param in group:
+            if param.has_default and param.name not in seen_names:
+                seen_names.add(param.name)
+                extra_defaults.append(param)
+    return (*outer_fb_entry, *extra_defaults)
+
+
+def _propagate_unmatched_defaults(
+    target: list[PortSpec] | None,
+    outer_fb_entry: tuple[PortSpec, ...],
+    fb_entry: tuple[PortSpec, ...],
+) -> None:
+    if target is None:
+        return
+    seen = {p.name for p in outer_fb_entry} | {p.name for p in target}
+    target.extend(p for p in fb_entry if p.name not in seen)
+
+
+def _make_fallback_branch_scope(
+    in_scope: _ScopeState,
+    p_out: _ScopeState,
+    primary_entry: tuple[PortSpec, ...],
+) -> _ScopeState:
+    primary_new_uids = {
+        uid: state.node_name
+        for uid, state in p_out.node_states.items()
+        if uid not in in_scope.node_states
+    }
+    fb_in = in_scope.without_pipe(is_entry=True)
+    fb_in.sealed_uids.update(p_out.sealed_uids)
+    fb_in.fallback_primary_entry = primary_entry
+    fb_in.fallback_error_count = [0]
+    fb_in.fallback_error_types_box = []
+    fb_in.fallback_sealed_primary = {
+        **(in_scope.fallback_sealed_primary or {}),
+        **primary_new_uids,
+    }
+    return fb_in
+
+
+def _resolve_fallback_output_ann(p_ann: Any, fb_ann: Any) -> Any:
+    if (
+        p_ann is inspect.Parameter.empty
+        or fb_ann is inspect.Parameter.empty
+        or p_ann is Any
+        or fb_ann is Any
+    ):
+        return Any
+    return p_ann if p_ann == fb_ann else _merge_union_types([p_ann, fb_ann])
+
+
+def _compile_fallback_vertex(
+    ctx: _CompileCtx,
+    vertex: FallbackVertex,
+    in_scope: _ScopeState,
+) -> tuple[_ScopeState, PortSpec]:
+    fb_name = vertex.name or vertex.primary.name or "fallback"
+    ctx.nodes.append(
+        GraphNode(id=vertex.id, name=fb_name, kind="fallback", parent_id=ctx.parent_id)
+    )
+    p_in = _make_fallback_primary_scope(in_scope)
+    p_graph, p_plan, p_out = _compile_graph_internal(
+        vertex.primary, p_in, parent_id=vertex.id
+    )
+    ctx.nodes.extend(p_graph.nodes)
+    ctx.edges.extend(p_graph.edges)
+    ctx.unresolved.extend(p_plan.unresolved_depends)
+
+    outer_fb_entry = in_scope.fallback_primary_entry
+    entry_bindings: dict[str, BindingSource] | None = None
+    if outer_fb_entry is None:
+        wire_state = in_scope.clone()
+        wire_state.fallback_error_count = None
+        wire_state.fallback_error_types_box = None
+        entry_bindings = _wire_remaining_params(
+            ctx, wire_state, list(p_plan.entry_params), fb_name
+        )
+        fb_entry = p_plan.entry_params
+    else:
+        fb_entry = _merge_nested_fallback_entry(
+            outer_fb_entry,
+            p_plan.entry_params,
+            p_in.fallback_unmatched_defaults or (),
+        )
+        _propagate_unmatched_defaults(
+            in_scope.fallback_unmatched_defaults, outer_fb_entry, fb_entry
+        )
+
+    fb_in = _make_fallback_branch_scope(in_scope, p_out, fb_entry)
+    fb_graph, fb_plan, fb_out = _compile_graph_internal(
+        vertex.fallback, fb_in, parent_id=vertex.id
+    )
+    ctx.nodes.extend(fb_graph.nodes)
+    ctx.edges.extend(fb_graph.edges)
+    ctx.unresolved.extend(fb_plan.unresolved_depends)
+    ctx.edges.append(
+        GraphEdge(
+            source=vertex.primary.entry_id,
+            target=vertex.fallback.entry_id,
+            kind="fallback",
+            label="fallback",
+        )
+    )
+
+    err_types: tuple[type[Exception], ...] | None = (
+        fb_in.fallback_error_types_box[0] if fb_in.fallback_error_types_box else None
+    )
+    ctx.fallback_plans[vertex.id] = _FallbackPlan(
+        primary_plan=p_plan,
+        fallback_plan=fb_plan,
+        fallback_error_types=err_types,
+        entry_bindings=entry_bindings,
+        fallback_name=fb_name,
+    )
+
+    out_ann = _resolve_fallback_output_ann(
+        p_plan.output_port.annotation, fb_plan.output_port.annotation
+    )
+    joined = _join_exclusive_scopes(in_scope, [p_out, fb_out])
+    out_scope = joined if joined.is_parallel_pipe else joined.with_single_pipe(out_ann)
+    return out_scope, PortSpec(name="return", annotation=out_ann)
+
+
+_VERTEX_COMPILERS: dict[
+    type[Any],
+    Callable[[_CompileCtx, Any, _ScopeState], tuple[_ScopeState, PortSpec]],
+] = {
+    TaskVertex: _compile_task_vertex,
+    ScopeVertex: _compile_scope_vertex,
+    ParallelVertex: _compile_parallel_vertex,
+    MapVertex: _compile_map_vertex,
+    LoopVertex: _compile_loop_vertex,
+    FallbackVertex: _compile_fallback_vertex,
+}
+
+
+_CarryFn: TypeAlias = Callable[
+    [Any, _ExecutionPlan | None, frozenset[str], bool], tuple[PortSpec, ...]
+]
+
+
+def _collect_carry_candidates(
+    vertex: Vertex,
+    plan: _ExecutionPlan | None,
+    bound_names: frozenset[str],
+    *,
+    exclude_exc: bool = False,
+) -> tuple[PortSpec, ...]:
+    handler = _CARRY_PORT_HANDLERS.get(type(vertex))
+    return () if handler is None else handler(vertex, plan, bound_names, exclude_exc)
+
+
+def _child_plan(mapping: Mapping[str, Any], vid: str, attr: str, fallback: Any) -> Any:
+    sub = mapping.get(vid)
+    return getattr(sub, attr) if sub is not None else fallback
+
+
+def _carry_from_task(
+    vertex: TaskVertex,
+    plan: _ExecutionPlan | None,
+    bound_names: frozenset[str],
+    exclude_exc: bool,
+) -> tuple[PortSpec, ...]:
+    wiring = plan.vertex_wiring.get(vertex.id, {}) if plan is not None else {}
+    fb_err_names = frozenset(
+        name for name, src in wiring.items() if isinstance(src, FallbackErrorSource)
+    )
+    excluded = bound_names | frozenset(vertex.spec.bound_kwargs) | fb_err_names
+    return tuple(
+        p
+        for p in vertex.spec.params
+        if p.param_kind not in _VAR_PARAM_KINDS
+        and p.name not in excluded
+        and p.depends is None
+        and _extract_depends(p.annotation) is None
+        and not (exclude_exc and _extract_exception_types(p.annotation) is not None)
+    )
+
+
+def _carry_from_parallel(
+    vertex: ParallelVertex,
+    plan: _ExecutionPlan | None,
+    bound_names: frozenset[str],
+    exclude_exc: bool,
+) -> tuple[PortSpec, ...]:
+    branch_plans = plan.parallel_plans.get(vertex.id, ()) if plan is not None else ()
+    # Deliberately do NOT deduplicate across parallel branches.
+    ports: list[PortSpec] = []
+    for idx, branch in enumerate(vertex.branches):
+        b_plan = branch_plans[idx] if idx < len(branch_plans) else plan
+        b_entry = branch.vertices[branch.entry_id]
+        ports.extend(
+            _collect_carry_candidates(
+                b_entry, b_plan, bound_names, exclude_exc=exclude_exc
+            )
+        )
+    return tuple(ports)
+
+
+def _carry_from_map(
+    vertex: MapVertex,
+    plan: _ExecutionPlan | None,
+    bound_names: frozenset[str],
+    exclude_exc: bool,
+) -> tuple[PortSpec, ...]:
+    if plan is None:
+        return (PortSpec(name="items", annotation=Any),)
+    map_plan = plan.map_plans.get(vertex.id)
+    if map_plan is not None:
+        return tuple(
+            PortSpec(name=p.name, annotation=_sequence_type(p.annotation))
+            for p in map_plan.body_plan.entry_params
+            if p.name == map_plan.over_param and p.name not in bound_names
+        )
+    return _collect_carry_candidates(
+        vertex.body.vertices[vertex.body.entry_id],
+        plan,
+        bound_names,
+        exclude_exc=exclude_exc,
+    )
+
+
+_CARRY_PORT_HANDLERS: dict[type[Any], _CarryFn] = {
+    TaskVertex: _carry_from_task,
+    ScopeVertex: lambda v, p, b, e: _collect_carry_candidates(
+        v.body.vertices[v.body.entry_id],
+        _child_plan(p.scope_plans, v.id, "body_plan", p) if p is not None else None,
+        b | frozenset(v.bound_inputs),
+        exclude_exc=e,
+    ),
+    ParallelVertex: _carry_from_parallel,
+    MapVertex: _carry_from_map,
+    LoopVertex: lambda v, p, b, e: _collect_carry_candidates(
+        v.body.vertices[v.body.entry_id],
+        _child_plan(p.loop_plans, v.id, "body_plan", p) if p is not None else None,
+        b,
+        exclude_exc=e,
+    ),
+    FallbackVertex: lambda v, p, b, e: _collect_carry_candidates(
+        v.primary.vertices[v.primary.entry_id],
+        _child_plan(p.fallback_plans, v.id, "primary_plan", p)
+        if p is not None
+        else None,
+        b,
+        exclude_exc=e,
+    ),
+}
+
+
+def _unique_carry_port(candidates: Sequence[PortSpec]) -> PortSpec | None:
+    req = [p for p in candidates if not p.has_default]
+    opt = [p for p in candidates if p.has_default]
+    if len(req) == 1:
+        return req[0]
+    if not req and len(opt) == 1:
+        return opt[0]
+    if not req and not opt:
+        return None
+    raise WiringError(
+        f"Loop body entry must have at most 1 carry-over parameter, "
+        f"got {len(req)} required and {len(opt)} optional: "
+        f"{[p.name for p in candidates]!r}"
+    )
+
+
+def _pipe_carry_from_parallel(
+    vertex: ParallelVertex,
+    plan: _ExecutionPlan,
+    bound_names: frozenset[str],
+) -> PortSpec | None:
+    branch_plans = plan.parallel_plans.get(vertex.id, ())
+    sentinel: PortSpec | None = None
+    for idx, branch in enumerate(vertex.branches):
+        b_plan = branch_plans[idx] if idx < len(branch_plans) else plan
+        port = _find_pipe_carry_port(
+            branch.vertices[branch.entry_id], b_plan, bound_names
+        )
+        if sentinel is None and port is not None:
+            sentinel = port
+    return sentinel
+
+
+_PIPE_CARRY_HANDLERS: dict[
+    type[Any], Callable[[Any, _ExecutionPlan, frozenset[str]], PortSpec | None]
+] = {
+    ParallelVertex: _pipe_carry_from_parallel,
+    ScopeVertex: lambda v, p, b: _find_pipe_carry_port(
+        v.body.vertices[v.body.entry_id],
+        _child_plan(p.scope_plans, v.id, "body_plan", p),
+        b | frozenset(v.bound_inputs),
+    ),
+    LoopVertex: lambda v, p, b: _find_pipe_carry_port(
+        v.body.vertices[v.body.entry_id],
+        _child_plan(p.loop_plans, v.id, "body_plan", p),
+        b,
+    ),
+    FallbackVertex: lambda v, p, b: _find_pipe_carry_port(
+        v.primary.vertices[v.primary.entry_id],
+        _child_plan(p.fallback_plans, v.id, "primary_plan", p),
+        b,
+    ),
+}
+
+
+def _find_pipe_carry_port(
+    vertex: Vertex,
+    plan: _ExecutionPlan,
+    bound_names: frozenset[str],
+) -> PortSpec | None:
+    handler = _PIPE_CARRY_HANDLERS.get(type(vertex))
+    if handler is not None:
+        return handler(vertex, plan, bound_names)
+    return find_vertex_carry_port(vertex, plan, bound_names=bound_names)
 
 
 def find_vertex_carry_port(
-    graph: GraphSpec,
-    plan: WiringPlan,
-    target_id: str,
-    exit_type: Any,
+    vertex: Vertex,
+    plan: _ExecutionPlan,
     *,
     bound_names: frozenset[str] = frozenset(),
-) -> tuple[PortSpec | None, tuple[str, ...]]:
-    """Locate the unique entry carry-over port on `target_id` without order bias."""
-    if exit_type is not inspect.Parameter.empty and _is_void_type(exit_type):
-        return None, ()
-    target_v = graph.vertices.get(target_id)
-    if target_v is None:
-        return None, ()
+) -> PortSpec | None:
+    """Find the unique loop carry-over port on ``vertex``, if any.
 
-    if isinstance(target_v, (TaskVertex, MapVertex)):
-        vw = plan.vertex_wiring.get(target_v.id)
-        if vw is None:
-            return None, ()
-        for b in vw.bindings:
-            if isinstance(b.source, PipeSource):
-                eff_port = _eff_binding_port(target_v, vw, b)
-                if is_type_compatible(exit_type, eff_port.annotation):
-                    return eff_port, ()
-                return None, ()
-        compat = [
-            eff
-            for b in vw.bindings
-            if isinstance(b.source, (DomainSource, HoistedInputSource))
-            and is_type_compatible(
-                exit_type,
-                (eff := _eff_binding_port(target_v, vw, b)).annotation,
-            )
-        ]
-        if len(compat) > 1 and bound_names:
-            unbound = [p for p in compat if p.name not in bound_names]
-            if unbound:
-                compat = unbound
-        if not compat:
-            return None, ()
-        if len(compat) == 1:
-            return compat[0], ()
-        req = [p for p in compat if not p.has_default]
-        if len(req) == 1:
-            return req[0], ()
-        cands = req if len(req) > 1 else compat
-        return None, tuple(p.name for p in cands)
+    Supports all IR vertex kinds including :class:`FallbackVertex`, and never
+    deduplicates parallel branch ports by parameter name.
 
-    if isinstance(target_v, ScopeVertex):
-        scope_plan = plan.scope_plans.get(target_v.id)
-        if scope_plan is None:
-            return None, ()
-        found, ambig = find_vertex_carry_port(
-            target_v.body,
-            scope_plan,
-            target_v.body.entry_id,
-            exit_type,
-            bound_names=scope_plan.bound_names,
-        )
-        if ambig:
-            rem = tuple(a for a in ambig if a not in target_v.bound_inputs)
-            return (None, ()) if not rem else (None, ambig)
-        if found is not None and found.name in target_v.bound_inputs:
-            return None, ()
-        return found, ()
+    Args:
+        vertex: Entry vertex of a loop body.
+        plan: Compiled execution plan for the loop body.
+        bound_names: Outer bound parameter names to exclude.
 
-    if isinstance(target_v, LoopVertex):
-        inner_ambig = plan.loop_ambiguous_carry.get(target_v.id)
-        if inner_ambig:
-            return None, inner_ambig
-        inner_port = plan.loop_carry_port.get(target_v.id)
-        if inner_port is not None and is_type_compatible(
-            exit_type, inner_port.annotation
-        ):
-            return inner_port, ()
-        return None, ()
+    Returns:
+        The unique carry-over :class:`PortSpec`, or ``None`` for 0-input repeats.
 
-    ports: dict[str, PortSpec] = {}
-    for branch, bp in zip(
-        target_v.branches,
-        plan.parallel_plans.get(target_v.id, ()),
-        strict=True,
-    ):
-        found, ambig = find_vertex_carry_port(
-            branch,
-            bp,
-            branch.entry_id,
-            exit_type,
-            bound_names=bound_names,
-        )
-        if ambig:
-            return None, ambig
-        if found is not None:
-            ports.setdefault(found.name, found)
-    if len(ports) > 1 and bound_names:
-        unbound_ports = {k: v for k, v in ports.items() if k not in bound_names}
-        if unbound_ports:
-            ports = unbound_ports
-    if len(ports) == 1:
-        return next(iter(ports.values())), ()
-    if len(ports) > 1:
-        return None, tuple(ports.keys())
-    return None, ()
+    Raises:
+        WiringError: If multiple required or ambiguous optional ports remain.
+    """
+    return _unique_carry_port(_collect_carry_candidates(vertex, plan, bound_names))
 
 
-def _compile_subgraph(
+def _ensure_no_outgoing_conflict(
+    src: str,
+    next_edges: dict[str, str],
+    route_edges: dict[str, RouteTransition],
+) -> None:
+    if src in next_edges or src in route_edges:
+        raise WiringError(f"Conflicting or duplicate outgoing edge from vertex {src!r}")
+
+
+def _register_next_transition(
     graph: GraphSpec,
-    initial_scope: _ScopeState,
-    hoist: _HoistRegistry,
-    *,
-    allow_entry_pipe: bool,
-    bound_names: frozenset[str] = frozenset(),
-) -> tuple[WiringPlan, _ScopeState]:
-    """Compile wiring over `graph` starting from `initial_scope`."""
-    vertex_wiring: dict[str, VertexWiring] = {}
-    scope_plans: dict[str, WiringPlan] = {}
-    parallel_plans: dict[str, tuple[WiringPlan, ...]] = {}
-    loop_plans: dict[str, WiringPlan] = {}
-    loop_carry_param: dict[str, str | None] = {}
-    loop_carry_port: dict[str, PortSpec | None] = {}
-    loop_ambiguous_carry: dict[str, tuple[str, ...]] = {}
-    map_body_plans: dict[str, WiringPlan] = {}
+    trans: NextTransition,
+    next_edges: dict[str, str],
+    route_edges: dict[str, RouteTransition],
+    outgoing: dict[str, list[str]],
+) -> None:
+    _ensure_no_outgoing_conflict(trans.from_id, next_edges, route_edges)
+    if trans.to_id not in graph.vertices:
+        raise WiringError(f"Next edge references unknown vertex {trans.to_id!r}")
+    next_edges[trans.from_id] = trans.to_id
+    outgoing.setdefault(trans.from_id, []).append(trans.to_id)
 
-    next_edges: dict[str, list[str]] = {}
+
+def _register_route_transition(
+    graph: GraphSpec,
+    trans: RouteTransition,
+    next_edges: dict[str, str],
+    route_edges: dict[str, RouteTransition],
+    outgoing: dict[str, list[str]],
+) -> None:
+    _ensure_no_outgoing_conflict(trans.from_id, next_edges, route_edges)
+    targets = list(trans.cases.values())
+    if trans.default_id is not None:
+        targets.append(trans.default_id)
+    for tgt in targets:
+        if tgt not in graph.vertices:
+            raise WiringError(f"Route edge references unknown vertex {tgt!r}")
+    route_edges[trans.from_id] = trans
+    outgoing.setdefault(trans.from_id, []).extend(dict.fromkeys(targets))
+
+
+def _toposort_reachable(
+    entry_id: str,
+    outgoing: dict[str, list[str]],
+) -> tuple[str, ...]:
+    reachable: set[str] = {entry_id}
+    queue: deque[str] = deque([entry_id])
+    predecessors: dict[str, set[str]] = {entry_id: set()}
+    while queue:
+        cur = queue.popleft()
+        for tgt in outgoing.get(cur, ()):
+            predecessors.setdefault(tgt, set()).add(cur)
+            if tgt not in reachable:
+                reachable.add(tgt)
+                queue.append(tgt)
+    sorter: graphlib.TopologicalSorter[str] = graphlib.TopologicalSorter(predecessors)
+    try:
+        return tuple(sorter.static_order())
+    except graphlib.CycleError as exc:
+        raise WiringError(f"Cycle detected in workflow graph: {exc}") from exc
+
+
+def _index_forward_dag(
+    graph: GraphSpec,
+) -> tuple[tuple[str, ...], dict[str, str], dict[str, RouteTransition]]:
+    next_edges: dict[str, str] = {}
     route_edges: dict[str, RouteTransition] = {}
+    outgoing: dict[str, list[str]] = {}
     for trans in graph.transitions:
         if isinstance(trans, NextTransition):
-            next_edges.setdefault(trans.from_id, []).append(trans.to_id)
-        elif isinstance(trans, RouteTransition):
-            route_edges[trans.from_id] = trans
-
-    exit_scopes: dict[str, _ScopeState] = {}
-    in_degree: dict[str, int] = dict.fromkeys(graph.vertices, 0)
-    for trans in graph.transitions:
-        if isinstance(trans, NextTransition) and trans.to_id in in_degree:
-            in_degree[trans.to_id] += 1
-        elif isinstance(trans, RouteTransition):
-            for tid in trans.cases.values():
-                if tid in in_degree:
-                    in_degree[tid] += 1
-            if trans.default_id and trans.default_id in in_degree:
-                in_degree[trans.default_id] += 1
-
-    visited: set[str] = set()
-    state_by_vertex: dict[str, tuple[_ScopeState, bool]] = {
-        graph.entry_id: (initial_scope.clone(), allow_entry_pipe)
-    }
-    incoming_scopes: dict[str, list[_ScopeState]] = {}
-
-    queue: list[str] = [graph.entry_id]
-    while queue:
-        vid = queue.pop(0)
-        if vid in visited or vid not in graph.vertices:
-            continue
-        visited.add(vid)
-        vertex = graph.vertices[vid]
-        in_scope, can_pipe = state_by_vertex[vid]
-
-        out_scope = in_scope.clone()
-        if isinstance(vertex, TaskVertex):
-            vw, consumed = _resolve_node_params(
-                vertex.spec,
-                out_scope,
-                hoist,
-                allow_pipe=can_pipe,
-            )
-            vertex_wiring[vid] = vw
-            eff_type, eff_domain = _effective_node_output(vertex.spec)
-            out_scope.register_output(
-                _ProducerSlot(
-                    producer_name=vertex.spec.name,
-                    output_type=eff_type,
-                    is_domain=eff_domain,
-                    try_mode=vertex.spec.try_mode,
-                ),
-                consumed_domain_types=consumed,
-            )
-        elif isinstance(vertex, ScopeVertex):
-            inner_hoist = _HoistRegistry()
-            inner_bound = (
-                frozenset(vertex.bound_inputs) if vertex.bound_inputs else bound_names
-            )
-            body_in = in_scope.clone()
-            if vertex.bound_inputs:
-                body_in.depth += 1
-                for k in vertex.bound_inputs:
-                    body_in.bound_depth[k] = body_in.depth
-            body_plan, body_exit = _compile_subgraph(
-                vertex.body,
-                body_in,
-                inner_hoist,
-                allow_entry_pipe=can_pipe,
-                bound_names=inner_bound,
-            )
-            scope_plans[vid] = body_plan
-            for hp in body_plan.hoisted_params:
-                if hp.name not in vertex.bound_inputs:
-                    hoist.add(hp)
-            if vertex.try_mode:
-                out_scope = in_scope.clone()
-                wrapped = wrap_result_annotation(body_plan.output_type)
-                out_scope.register_output(
-                    _ProducerSlot(
-                        producer_name=vertex.name or vertex.body.name or "flow",
-                        output_type=wrapped,
-                        is_domain=is_domain_type(wrapped),
-                        try_mode=True,
-                    )
-                )
-            else:
-                out_scope = body_exit
-                out_scope.depth = in_scope.depth
-                out_scope.bound_depth = dict(in_scope.bound_depth)
-        elif isinstance(vertex, MapVertex):
-            vw, map_slot, body_plan = _resolve_map_vertex(
-                vertex,
-                out_scope,
-                hoist,
-                allow_pipe=can_pipe,
-                bound_names=bound_names,
-            )
-            vertex_wiring[vid] = vw
-            map_body_plans[vid] = body_plan
-            out_scope.register_output(map_slot)
-        elif isinstance(vertex, ParallelVertex):
-            b_plans: list[WiringPlan] = []
-            b_exits: list[_ScopeState] = []
-            for branch in vertex.branches:
-                bp, be = _compile_subgraph(
-                    branch,
-                    in_scope.clone(),
-                    hoist,
-                    allow_entry_pipe=can_pipe,
-                    bound_names=bound_names,
-                )
-                b_plans.append(bp)
-                b_exits.append(be)
-            parallel_plans[vid] = tuple(b_plans)
-            out_scope, p_mode, p_type = _merge_parallel_scopes(in_scope, b_exits)
-            vertex_wiring[vid] = VertexWiring(
-                parallel_mode=p_mode,
-                parallel_output_type=p_type,
-            )
-        elif isinstance(vertex, LoopVertex):
-            body_plan, body_exit = _compile_subgraph(
-                vertex.body,
-                in_scope.clone(),
-                hoist,
-                allow_entry_pipe=can_pipe,
-                bound_names=bound_names,
-            )
-            loop_plans[vid] = body_plan
-            if body_exit.last_output is None or (
-                body_exit.last_output.output_type is not inspect.Parameter.empty
-                and _is_void_type(body_exit.last_output.output_type)
-            ):
-                carry_port: PortSpec | None = None
-                ambig: tuple[str, ...] = ()
-            else:
-                carry_port, ambig = find_vertex_carry_port(
-                    vertex.body,
-                    body_plan,
-                    vertex.body.entry_id,
-                    body_exit.last_output.output_type,
-                    bound_names=bound_names,
-                )
-            loop_carry_port[vid] = carry_port
-            loop_carry_param[vid] = carry_port.name if carry_port is not None else None
-            loop_ambiguous_carry[vid] = ambig
-            if ambig:
-                vertex_wiring[vid] = VertexWiring(
-                    deferred_error=WiringError(
-                        f"Ambiguous loop carry-over between parameters "
-                        f"{list(ambig)!r} on loop {vertex.body.name or vertex.id!r}; "
-                        "bind constant parameter(s) with .bind(...) so only one "
-                        "carry parameter remains"
-                    )
-                )
-            out_scope = body_exit
-
-        exit_scopes[vid] = out_scope
-
-        if vid in route_edges:
-            rtrans = route_edges[vid]
-            for b_entry in (
-                *rtrans.cases.values(),
-                *((rtrans.default_id,) if rtrans.default_id is not None else ()),
-            ):
-                if b_entry in graph.vertices:
-                    incoming_scopes.setdefault(b_entry, []).append(out_scope)
-                    req = max(1, in_degree.get(b_entry, 1))
-                    if len(incoming_scopes[b_entry]) >= req:
-                        scopes = incoming_scopes[b_entry]
-                        merged_in = (
-                            scopes[0].clone()
-                            if len(scopes) == 1
-                            else _join_branch_scopes(out_scope, scopes)
-                        )
-                        state_by_vertex[b_entry] = (merged_in, False)
-                        queue.append(b_entry)
+            _register_next_transition(graph, trans, next_edges, route_edges, outgoing)
         else:
-            for nxt in next_edges.get(vid, ()):
-                incoming_scopes.setdefault(nxt, []).append(out_scope)
-                if len(incoming_scopes[nxt]) >= max(1, in_degree.get(nxt, 1)):
-                    scopes = incoming_scopes[nxt]
-                    merged_in = (
-                        scopes[0].clone()
-                        if len(scopes) == 1
-                        else _join_branch_scopes(scopes[0], scopes)
-                    )
-                    state_by_vertex[nxt] = (merged_in, True)
-                    queue.append(nxt)
+            _register_route_transition(graph, trans, next_edges, route_edges, outgoing)
+    if graph.entry_id not in graph.vertices:
+        raise WiringError(f"Graph entry vertex {graph.entry_id!r} does not exist")
+    return _toposort_reachable(graph.entry_id, outgoing), next_edges, route_edges
 
-    final_scopes = [
-        exit_scopes[oid] for oid in graph.output_vertex_ids if oid in exit_scopes
-    ]
-    if len(final_scopes) == 1:
-        final_scope = final_scopes[0]
-    elif final_scopes:
-        final_scope = _join_branch_scopes(initial_scope, final_scopes)
+
+def _emit_transition_edges(
+    ctx: _CompileCtx,
+    vid: str,
+    next_edges: dict[str, str],
+    route_edges: dict[str, RouteTransition],
+) -> None:
+    if vid in next_edges:
+        ctx.edges.append(GraphEdge(source=vid, target=next_edges[vid], kind="next"))
+        return
+    route = route_edges.get(vid)
+    if route is None:
+        return
+    for key, tgt in route.cases.items():
+        ctx.edges.append(
+            GraphEdge(source=vid, target=tgt, kind="route", label=str(key))
+        )
+    if route.default_id is not None:
+        ctx.edges.append(
+            GraphEdge(
+                source=vid,
+                target=route.default_id,
+                kind="default",
+                label="default",
+            )
+        )
+
+
+def _enqueue_outgoing_scopes(
+    vid: str,
+    out_scope: _ScopeState,
+    next_edges: dict[str, str],
+    route_edges: dict[str, RouteTransition],
+    incoming: dict[str, list[_ScopeState]],
+) -> None:
+    if vid in next_edges:
+        incoming.setdefault(next_edges[vid], []).append(out_scope.clone())
+        return
+    route = route_edges.get(vid)
+    if route is None:
+        return
+    targets = list(route.cases.values())
+    if route.default_id is not None:
+        targets.append(route.default_id)
+    for tgt in dict.fromkeys(targets):
+        incoming.setdefault(tgt, []).append(out_scope.without_pipe(is_entry=False))
+
+
+def _compile_graph_internal(
+    graph: GraphSpec,
+    initial_scope: _ScopeState,
+    *,
+    parent_id: str | None,
+) -> tuple[FlowGraph, _ExecutionPlan, _ScopeState]:
+    topo_order, next_edges, route_edges = _index_forward_dag(graph)
+    ctx = _CompileCtx(parent_id=parent_id, nodes=[], edges=[])
+    incoming: dict[str, list[_ScopeState]] = {graph.entry_id: [initial_scope.clone()]}
+    out_scopes: dict[str, _ScopeState] = {}
+    out_ports: dict[str, PortSpec] = {}
+
+    for vid in topo_order:
+        vertex = graph.vertices[vid]
+        in_list = incoming[vid]
+        cur_in = (
+            in_list[0]
+            if len(in_list) == 1
+            else _join_exclusive_scopes(initial_scope, in_list)
+        )
+        compiler = _VERTEX_COMPILERS.get(type(vertex))
+        if compiler is None:
+            raise WiringError(f"Unsupported vertex type: {type(vertex).__name__}")
+        cur_out, out_port = compiler(ctx, vertex, cur_in)
+        out_scopes[vid] = cur_out
+        out_ports[vid] = out_port
+        _emit_transition_edges(ctx, vid, next_edges, route_edges)
+        _enqueue_outgoing_scopes(vid, cur_out, next_edges, route_edges, incoming)
+
+    output_ids = tuple(graph.output_vertex_ids)
+    out_scope_list = [out_scopes[vid] for vid in output_ids if vid in out_scopes]
+    if len(out_scope_list) == 1:
+        final_scope = out_scope_list[0]
+    elif out_scope_list:
+        final_scope = _join_exclusive_scopes(initial_scope, out_scope_list)
     else:
         final_scope = initial_scope.clone()
-
-    if final_scope.last_output is not None:
-        out_type = final_scope.last_output.output_type
-    elif len(graph.output_vertex_ids) == 1:
-        last_vw = vertex_wiring.get(graph.output_vertex_ids[0])
-        out_type = (
-            last_vw.parallel_output_type
-            if last_vw is not None and last_vw.parallel_mode == "heterogeneous"
-            else inspect.Parameter.empty
-        )
-    else:
-        out_type = inspect.Parameter.empty
-    ordered_hoisted, signature = hoist.build_signature(out_type)
-
-    subplans: tuple[WiringPlan, ...] = (
-        *scope_plans.values(),
-        *(bp for bps in parallel_plans.values() for bp in bps),
-        *loop_plans.values(),
-        *map_body_plans.values(),
+    out_ann = _merge_union_types(
+        [out_ports[vid].annotation for vid in output_ids if vid in out_ports]
     )
-    deferred_error = next(
-        (vw.deferred_error for vw in vertex_wiring.values() if vw.deferred_error),
-        None,
+    output_port = PortSpec(name="return", annotation=out_ann)
+    entry_params = tuple(ctx.entry_params)
+    flow_graph = FlowGraph(
+        name=graph.name,
+        entry_id=graph.entry_id,
+        output_ids=output_ids,
+        nodes=tuple(ctx.nodes),
+        edges=tuple(ctx.edges),
     )
-    if deferred_error is None:
-        deferred_error = next(
-            (sp.deferred_error for sp in subplans if sp.deferred_error),
-            None,
-        )
-
-    plan = WiringPlan(
-        vertex_wiring=vertex_wiring,
-        hoisted_params=ordered_hoisted,
-        signature=signature,
-        output_type=out_type,
-        output_is_domain=is_domain_type(out_type),
-        output_port=build_port_spec("return", out_type),
-        scope_plans=scope_plans,
-        parallel_plans=parallel_plans,
-        loop_plans=loop_plans,
-        loop_carry_param=loop_carry_param,
-        loop_carry_port=loop_carry_port,
-        loop_ambiguous_carry=loop_ambiguous_carry,
-        map_body_plans=map_body_plans,
-        bound_names=bound_names,
-        deferred_error=deferred_error,
+    plan = _ExecutionPlan(
+        graph=graph,
+        topo_order=topo_order,
+        vertex_wiring=ctx.vertex_wiring,
+        next_edges=next_edges,
+        route_edges=route_edges,
+        scope_plans=ctx.scope_plans,
+        parallel_plans=ctx.parallel_plans,
+        map_plans=ctx.map_plans,
+        loop_plans=ctx.loop_plans,
+        fallback_plans=ctx.fallback_plans,
+        entry_params=entry_params,
+        signature=_build_signature(entry_params, output_port),
+        output_port=output_port,
+        unresolved_depends=tuple(ctx.unresolved),
     )
-    if plan.deferred_error is None:
-        for trans in graph.transitions:
-            if not isinstance(trans, BackEdgeTransition):
-                continue
-            src_scope = exit_scopes.get(trans.from_id)
-            src_out = (
-                src_scope.last_output.output_type
-                if src_scope is not None and src_scope.last_output is not None
-                else inspect.Parameter.empty
-            )
-            _, ambig = find_vertex_carry_port(
-                graph,
-                plan,
-                trans.to_id,
-                src_out,
-                bound_names=bound_names,
-            )
-            if ambig:
-                plan = replace(
-                    plan,
-                    deferred_error=WiringError(
-                        f"Ambiguous back-edge carry-over between parameters "
-                        f"{list(ambig)!r} on vertex {trans.to_id!r}; bind constant "
-                        "parameter(s) first"
-                    ),
-                )
-                break
-    return plan, final_scope
+    return flow_graph, plan, final_scope
 
 
-def compile_wiring(graph: GraphSpec) -> WiringPlan:
-    """Compile and validate dataflow wiring for `graph` at build time."""
-    hoist = _HoistRegistry()
-    plan, _ = _compile_subgraph(
-        graph,
-        _ScopeState(),
-        hoist,
-        allow_entry_pipe=False,
+def compile_wiring(graph: GraphSpec) -> tuple[FlowGraph, _ExecutionPlan]:
+    """Compile a declarative :class:`GraphSpec` into an immutable graph and plan.
+
+    Args:
+        graph: Declarative workflow graph IR.
+
+    Returns:
+        A pair ``(flow_graph, execution_plan)`` where ``flow_graph`` is deeply
+        immutable and safe for inspection or Mermaid rendering.
+
+    Raises:
+        WiringError: On DAG cycles, conflicting edges, invalid ``Depends``
+            boundaries, or unsatisfied/incompatible parameters.
+    """
+    flow_graph, plan, _ = _compile_graph_internal(
+        graph, _ScopeState(is_entry=True), parent_id=None
     )
-    return plan
+    return flow_graph, plan
+
+
+def resolve_unresolved_depends(plan: _ExecutionPlan) -> None:
+    """Reject any remaining unresolved ``Depends`` before execution step 0.
+
+    Args:
+        plan: Compiled execution plan to check.
+
+    Raises:
+        WiringError: If any ``Depends(node)`` was never satisfied by an upstream
+            node in the DAG.
+    """
+    if not plan.unresolved_depends:
+        return
+    first = plan.unresolved_depends[0]
+    raise WiringError(
+        f"Unresolved Depends({first.target_name!r}) on parameter "
+        f"{first.param_name!r} of node {first.consumer_name!r}: upstream node "
+        f"is not present in the workflow DAG{first.hint}"
+    )

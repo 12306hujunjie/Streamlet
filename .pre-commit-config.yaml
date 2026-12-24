@@ -3,13 +3,14 @@
 repos:
   # Ruff - Python linter and formatter (replaces flake8, black, isort)
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.12.9
+    rev: v0.17.7
     hooks:
-      - id: ruff
+      - id: ruff-check
         name: Ruff Linter
         args: [--fix]
       - id: ruff-format
         name: Ruff Formatter
+        types_or: [python, pyi, jupyter]
 
   # Pre-commit hooks for general file checks
   - repo: https://github.com/pre-commit/pre-commit-hooks
@@ -43,9 +44,15 @@ repos:
   # Project quality gates
   - repo: local
     hooks:
+      - id: pdm-lock-check
+        name: Check PDM lockfile
+        entry: pdm lock --check
+        language: system
+        files: ^(pyproject\.toml|pdm\.lock)$
+        pass_filenames: false
       - id: mypy
         name: MyPy Type Checker
-        entry: pdm run mypy src/streamlet/
+        entry: pdm run mypy src/streamlet/ tests/typecheck/
         language: system
         types: [python]
         pass_filenames: false

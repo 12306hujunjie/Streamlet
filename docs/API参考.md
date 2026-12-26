@@ -1,633 +1,666 @@
-# Streamlet API 参考
+# Streamlet v3.0 API 参考文档
 
-> 本文档为 Streamlet v2 微内核公共接口与运行时契约的**唯一事实源（SSOT）**，完整覆盖顶层 `streamlet` 全部 **15** 个导出与扩展 SPI `streamlet.plugins` 全部 **21** 个导出。
+> **文档定位**：本文档为 Streamlet v3.0 公开 API 速查与可执行示例参考，所有架构不变量、分层边界与 SPI 语义以 [核心架构设计文档](核心架构设计文档.md) 为唯一事实源（SSOT）。所有 `python` 代码块均由 `tests/test_docs_examples.py` 在 `python -W error` 隔离进程中自动执行校验。
 
-## 1. 导出总览（15 + 21）
+---
 
-### 顶层 `streamlet`（15 个导出）
+## 1. 顶层导入与纯 stdlib 惰性加载约定
 
-| 分类 | 导出符号 |
-|------|---------|
-| 装饰器与核心类型 | `node`、`Node`、`Flow` |
-| 控制流与容错组合子 | `loop`、`safe`、`Result` |
-| 显式依赖标记 | `Depends` |
-| 执行微内核与策略 | `Engine`、`RetryPolicy` |
-| 异常层次（6 个） | `StreamletError`、`WiringError`、`NodeValidationError`、`NodeTimeoutError`、`RetryExhaustedError`、`MaxStepsError` |
+`streamlet` 顶层包采用 **100% PEP 562 `__getattr__` 惰性导出**（共 92 个公开符号，定义于 `streamlet.__all__`）：
 
-### 扩展 SPI `streamlet.plugins`（21 个导出）
-
-| 分类 | 导出符号 |
-|------|---------|
-| 枚举与类型别名 | `TaskStatus`、`NextTaskCall` |
-| 不可变图快照 | `FlowGraph`、`GraphNode`、`GraphEdge` |
-| 执行与存储 DTO | `ArtifactRef`、`TaskSpec`、`TaskEvent`、`TaskContext` |
-| 插件协议（5 个） | `ArtifactStore`、`Worker`、`TaskMiddleware`、`Observer`、`StreamletPlugin` |
-| 内置默认实现与工具（7 个） | `InMemoryStore`、`LocalWorker`、`ValidationMiddleware`、`TimeoutMiddleware`、`RetryMiddleware`、`LoggingPlugin`、`render_mermaid` |
-
-## 2. 微内核架构与职责边界
-
-### 2.1 Flask 式微内核与 4 个标准插件槽
-
-Streamlet 核心仅负责将声明式 DSL 编译为只读不可变的 `FlowGraph` 并驱动拓扑执行，运行时通过 `Engine` 上的 4 个标准槽位扩展：
-
-1. **`ArtifactStore`**（`set_store`，默认 `InMemoryStore`）：节点间数据持久化与 `ArtifactRef` 零拷贝引用解引用。每次写入分配单调递增、单次写入的 SSA 唯一键 `f"{seq}:{vertex_id}:{name}"`（并发映射、嵌套映射、并行复用子流与多轮循环均无键冲突）。**终端 `[a, b]`（以及 `loop([a, b])`、`route -> [a, b]`、`fallback | [a, b]`）返回物化后的 `tuple`**；配置包装引用的存储时，单任务、`safe()`、`[step, ...]`、`route -> 单任务`、`loop(单任务)` 与动态子流的顶层返回值仍保留为 `ArtifactRef`（调用方按需经 `store.get(...)` 解引用），其中 `safe()` 与 `[step, ...]` 会先物化**内部**载荷再调用 `store.put(...)`（`route` 键与 `loop` 谓词同样仅在内部求值时解引用）。
-2. **`Worker`**（`add_worker(worker, tags=None)`，默认 `LocalWorker`）：按能力标签执行单次任务尝试；返回值可为普通值（由 `Engine` 在中间件洋葱**外层**调用一次 `store.put`）或 `ArtifactRef`（零拷贝透传并跳过急切输出校验与 `store.put`）。
-3. **`TaskMiddleware`**（`add_middleware`，FIFO 外包）：洋葱式包裹 `Worker.execute`。
-   - `use_defaults=True`（默认）执行顺序：
-     `custom_m1 -> custom_m2 -> ... -> ValidationMiddleware -> TimeoutMiddleware -> RetryMiddleware -> Worker.execute`
-     （`store.put` 严格位于最外层中间件之外，存储失败绝不会触发任务重试。）
-   - `use_defaults=True` 时若再次注册内置 `RetryMiddleware`（通过 `middlewares=...` 或 `add_middleware`），立即抛出 `ValueError` 以防止双重嵌套重试；自定义中间件不受限制。
-   - `use_defaults=False` 仅移除默认中间件三件套（`ValidationMiddleware`、`TimeoutMiddleware`、`RetryMiddleware`），**此时 `@node(retry=..., timeout=...)` 与 Pydantic 输入/输出校验均被跳过**，除非用户显式挂载相应中间件；`store` 与 `default_worker` 仍默认装配。
-4. **`Observer`**（`add_observer`）：消费 `FlowGraph` 与 `TaskEvent`（含 `duration_ms` 与真实终态 `attempt`）；协议方法默认空实现，支持同步与异步钩子；单个 `Observer` 抛出 `Exception` 会被隔离记录日志而不中断工作流。
-
-扩展插件遵循 Flask 模式：实现 `StreamletPlugin.init_engine(engine)` 在传入的 `engine` 上完成注册与 `engine.extensions` 命名空间写入，不在可复用的插件实例上绑定可变引擎状态。
-
-### 2.2 三方类型职责边界
-
-| 职责 | 归属组件 | 契约说明 |
-|------|---------|---------|
-| 静态类型检查 | `mypy` / `pyright` | 基于 `Node[P, R]` 与 `Flow[OutT]` 泛型推导与校验 |
-| 运行期校验与类型转换 | `ValidationMiddleware`（Pydantic `TypeAdapter`） | 支持 `dict -> BaseModel`、`list -> tuple`、`Literal`、`TypedDict`、`Field(...)` 自动转换及非法输入拦截（如拒绝 `str -> int`）；适配器经 `functools.lru_cache(maxsize=1024)` 缓存（剥离 `Depends`、保留 `Field`），不可构建或不完整的注解会记录 warning 并负缓存为 `None`（跳过校验）；`unhashable` 注解绕过缓存直接构建 |
-| 核心装配编译 | `wiring.py` | **仅**做纯结构化 DAG 校验、参数元数装配、`Depends` 解析、容器形态聚合（`list`/`Sequence`/`tuple`）与异常类型 `err` 识别，**不做** PEP-484 子类型推导 |
-
-### 2.3 零隐式 `deepcopy` 契约
-
-框架在作用域切换、并行分支与重试之间**不做任何隐式 `deepcopy`**。共享输入或 `Depends` 产出按引用传递，节点函数**不得原地修改**传入的可变对象（`dict`/`list`/`BaseModel` 等）。
-
-## 3. `@node`、`Node[P, R]` 与 `Flow[OutT]`
-
-```signature
-@overload
-def node(func: Callable[P, Coroutine[Any, Any, Flow[R]]], *, name: str | None = None, tags: Iterable[str] | str | None = None, retry: int | RetryPolicy | None = None, timeout: float | None = None) -> Node[P, R]: ...
-@overload
-def node(func: Callable[P, Coroutine[Any, Any, R]], *, name: str | None = None, tags: Iterable[str] | str | None = None, retry: int | RetryPolicy | None = None, timeout: float | None = None) -> Node[P, R]: ...
-@overload
-def node(func: Callable[P, Flow[R]], *, name: str | None = None, tags: Iterable[str] | str | None = None, retry: int | RetryPolicy | None = None, timeout: float | None = None) -> Node[P, R]: ...
-@overload
-def node(func: Callable[P, R], *, name: str | None = None, tags: Iterable[str] | str | None = None, retry: int | RetryPolicy | None = None, timeout: float | None = None) -> Node[P, R]: ...
-@overload
-def node(func: None = None, *, name: str | None = None, tags: Iterable[str] | str | None = None, retry: int | RetryPolicy | None = None, timeout: float | None = None) -> _NodeDecorator: ...
-```
-
-| 参数 | 类型 | 默认值 | 契约说明 |
-|------|------|--------|---------|
-| `func` | `Callable[P, Any] \| None` | `None` | 目标函数（同步、异步或返回 `Flow[OutT]` 的动态子流工厂）；省略时返回装饰器 |
-| `name` | `str \| None` | `func.__name__` | 节点逻辑名（用于事件、日志与 Mermaid 展示） |
-| `tags` | `Iterable[str] \| str \| None` | `None` | 经 `normalize_tags` 规范化为 `frozenset[str]`；拒绝非 `str`、`bytes`/`bytearray`、空串与纯空白串，**不做自动 `.strip()`**（保留非空原串） |
-| `retry` | `int \| RetryPolicy \| None` | `None` | 整数须 `>= 1`（拒绝 `bool`），等价于 `RetryPolicy(max_attempts=n)` |
-| `timeout` | `float \| None` | `None` | 总执行预算（秒，有限实数且 `> 0`，拒绝 `bool`/`NaN`/`Inf`），覆盖重试与退避等待 |
-
-`@node` 显式拒绝 `functools.partial`、非可调用对象、生成器/异步生成器函数及流式返回注解（`Iterator`/`Generator`/`AsyncIterator`/`AsyncGenerator`/`AsyncIterable`），并抛出 `TypeError`。当函数 `__qualname__` 含 `"<locals>"` 且存在未解析注解时，至多捕获 **1 层直接调用帧**的 `f_locals`（排除 `builtins` 与函数 `__globals__`）以解析局部前向引用；模块级 `@node` 零栈帧扫描。
-
-```signature
-class Node(Generic[P, R]):
-    spec: NodeSpec  # 内部类型属性（非 15+21 公开导出）
-    name: str
-    __signature__: inspect.Signature
-    __wrapped__: Callable[..., Any]
-
-    def __call__(self, **kwargs: Any) -> Node[Any, R]: ...
-    def run(self, *args: Any, **kwargs: Any) -> R: ...
-    async def arun(self, *args: Any, **kwargs: Any) -> R: ...
-
-class Flow(Generic[OutT]):
-    name: str
-    __signature__: inspect.Signature
-
-    @property
-    def graph(self) -> FlowGraph: ...
-    def __call__(self, **kwargs: Any) -> Flow[OutT]: ...
-    def to_mermaid(self) -> str: ...
-    def run(self, *args: Any, **kwargs: Any) -> OutT: ...
-    async def arun(self, *args: Any, **kwargs: Any) -> OutT: ...
-```
-
-- **唯一声明式绑定入口 `step(k=v)`**：`Node.__call__` 与 `Flow.__call__` 仅接受关键字参数并返回新实例；空调用 `step()` 原样返回 `self`（不递增节点 `uid`，不破坏 `Depends(node_obj)` 引用）；传入位置参数抛出 `TypeError` 并提示使用 `.run(...)` / `await .arun(...)`；未知参数、仅位置参数（`POSITIONAL_ONLY`）或 `Flow` 上已绑定的参数抛出 `WiringError`；**DSL 全链路拒绝 `functools.partial`**（含 `@node`、`>>`、`[...]`、`{...}`、`|`、`safe`、`loop`、`until`），抛出清晰的 `TypeError` 并提示改用 `@node` + `step(k=v)`。
-- **执行入口**：`step.run(...)` 与 `await step.arun(...)` 使用默认 `Engine()` 执行（或在自定义 `Engine` 上调用 `engine.run(step, ...)` / `await engine.arun(step, ...)`）。直接运行单 `Node` 仍经过 1 节点 `FlowGraph`、`Observer`、`ArtifactStore` 与全部中间件槽位。在运行中的 asyncio 事件循环内调用 `.run()` 会抛出 `RuntimeError` 并提示改用 `await .arun(...)`。
-- **元数据与序列化**：`Node` 通过 `functools.update_wrapper(..., updated=())` 设置 `__wrapped__` 与标准元数据；`Flow.graph` 返回深度不可变只读 `FlowGraph` 快照；`Flow.to_mermaid()` 调用 `render_mermaid(self.graph)`；`Node` 与 `Flow` 均禁止 pickle（`__reduce__` 抛 `TypeError`）。
-- **静态类型提示**：类型检查期 `Node.__call__` / `Flow.__call__` 声明为仅关键字参数（`**kwargs`），运行期保留 `*args` 以输出友好 `TypeError`；`>>`、`|` 等算符接受 `Sequence[object]` / `Mapping[Any, object]` 以支持异构 `[a, b] >> c` 通过 `mypy --strict`。
+- 导入 `streamlet`、声明式 DSL（`@node`/`Node`/`Flow`/`wait`/`safe`/`loop`/`named`/`par`/`Error`）、`Runtime` 及全部 L0/L1 类型时，**仅加载 Python 标准库**，零 `pydantic`/`anyio`/`tenacity`/`threading`/`uuid`/`random`/`logging`/`asyncio` 提前导入；
+- 默认 L2 实现（`LocalBackend`、`JsonCodec`、`InMemoryCheckpointer`）仅在显式访问对应属性或走 `Runtime` 默认执行路径时按需加载。
 
 ```python
-from __future__ import annotations
+import sys
 
-from typing import Annotated
-from pydantic import BaseModel, Field
-from streamlet import Flow, node
-from streamlet.plugins import FlowGraph
+from streamlet import Error, Flow, Node, Runtime, loop, named, node, par, safe, wait
 
-class User(BaseModel):
-    name: str
-    age: int
-
-@node(tags="cpu")
-def normalize(user: User, prefix: str = "v2") -> User:
-    return User(name=f"{prefix}:{user.name}", age=user.age)
-
-@node
-def check_age(user: User) -> Annotated[int, Field(gt=0)]:
-    return user.age
-
-# 空绑定返回 self；step(k=v) 为唯一声明式绑定入口
-assert normalize() is normalize
-flow: Flow[int] = normalize(prefix="prod") >> check_age
-assert isinstance(flow.graph, FlowGraph)
-assert "flowchart TD" in flow.to_mermaid()
-# ValidationMiddleware 自动执行 dict -> BaseModel 转换
-assert flow.run({"name": "Alice", "age": "30"}) == 30
-# 单 Node 可直接执行
-assert normalize.run(user={"name": "Bob", "age": 25}) == User(name="v2:Bob", age=25)
-```
-
-## 4. 三规则装配与 DSL 组合子
-
-### 4.1 三规则参数解析
-
-节点或子图入口的每个非可变参数（忽略 `*args` / `**kwargs`）按以下固定优先级解析：
-
-1. **Rule 1 — 显式绑定 `step(k=v)`**：优先绑定，并可**覆盖**该参数上的 `Depends(...)`。
-2. **Rule 2 — 显式依赖 `Annotated[T, Depends(upstream_node)]`**：
-   - `Depends` 为冻结数据类（`eq=False`，基于对象身份相等与哈希，确保在 `Annotated` 与 `lru_cache` 中安全可用），目标校验在装配编译期完成（非 `@node` 报 `WiringError`）。
-   - `upstream_node` 必须位于外层可达 DAG 上游：保证路径注入缓存结果；条件分支路径**必须**为参数提供默认值（分支未命中时回退默认值）；缺失、下游、跨分支、歧义（同一节点对象多次执行）或引用封闭作用域（`safe` / `loop` / `map` 内部产出的节点，或 `fallback` 引用自身 `primary` 内部节点）均抛出 `WiringError`。
-   - **二阶段外层解析**：为匹配 Python 求值顺序（例如 `ext >> safe(inner)` 先求值右侧），子图编译期会记录 `UnresolvedDepends` 并在外层 `>>` 组合时尝试解析；若在 `.run()` / `.arun()` / `engine.run()` / `engine.arun()` 或动态子流返回边界仍未解析，则在第 0 步执行前抛出 `WiringError`。
-   - 必须置于最外层 `Annotated[...]`（如 `Annotated[T | None, Depends(up)]`）；嵌套在 `Union` 或容器内的 `Depends` 会报 `WiringError`；可与 Pydantic `Field(...)` 任意顺序共存。
-3. **Rule 3 — 紧邻上游管道 `>>` 与入口提升**：
-   - **入口提升**：位于流入口且无上游管道时，剩余参数按种类顺序提升至 `Flow.__signature__`（同一参数名跨并行分支若默认值冲突抛 `WiringError`；任一无默认值则保持必填）。
-   - **单值管道 `A >> B`**：剩余 `1` 个必填参数时注入；`0` 个必填且 `1` 个可选参数时注入（若上游标注为 `None` / `type(None)` 则**跳过**注入，保留下游默认值）；`0` 个必填且非单可选时放行；`>= 2` 个必填参数抛出 `WiringError`。
-   - **并行管道 `[b1, ..., bk] >> C`**：优先级为 **位置解包**（`k` 个必填参数，或 `0` 个必填且 `k` 个可选参数，按位置依次注入）> **容器形态聚合**（单目标参数为 `list` / `Sequence` / `MutableSequence` / `Iterable` / `Collection` 时聚合为 `list`；为裸 `tuple` / `tuple[T, ...]`、未标注/`Any`/`object` 时接受任意元数聚合为 `tuple`，固定长度 `tuple[T1, ..., Tn]` 仅在 `n == k` 时匹配，元数不匹配抛 `WiringError`，`tuple[()]` 仅匹配 `k == 0`）> **`0` 个必填放行**；其余情形抛 `WiringError`。
-   - **终端 `[a, b]`**：直接作为流输出时**始终返回 `tuple`**（如需 `list`，接入接收 `list[T]`/`Sequence[T]` 的下游节点自动转换）。
-
-### 4.2 DSL 算符与组合子
-
-```signature
-@overload
-def safe(step: Node[Any, R]) -> Flow[Result[R]]: ...
-@overload
-def safe(step: Flow[OutT]) -> Flow[Result[OutT]]: ...
-@overload
-def safe(step: Sequence[object]) -> Flow[Result[Any]]: ...
-def loop(
-    step: Node[Any, Any] | Flow[Any] | Sequence[object],
-    *,
-    until: Callable[[Any], Any] | Node[Any, Any] | Flow[Any] | None = None,
-    max_steps: int = 100,
-) -> Flow[Any]: ...
-```
-
-| 语法 | 语义与关键契约 |
-|------|---------------|
-| `a >> b` | 顺序连接；复用 `Flow` 时深克隆顶点 ID，可重复组合 |
-| `[a, b]` | 静态并行扇出；并发执行并 fail-fast 取消 sibling（`asyncio.CancelledError` 等）；终端恒返回 `tuple`；对嵌套 `ArtifactRef` 做递归物化 |
-| `[step, ...]` | 动态序列映射；拒绝 `str`/`bytes`/`bytearray`/`Mapping` 与非可迭代对象（运行期抛 `WiringError`）；每元素独立并发执行；**不受 `Engine.max_steps` 计数限制**（超过 10,000 项不会触发 `MaxStepsError`）；仅支持 `[step, ...]` 形态，空列表或错误省略号位置抛 `WiringError` |
-| `a >> {k: b, ...: d}` | 条件路由；支持 `None` 键，`...` 为默认分支；键不可哈希或未命中且无默认分支时抛出 `WiringError`；未选中分支发出 `TaskStatus.SKIPPED`；路由后清空外层 `frame_inputs` 以防止外层入参泄漏进内部分支 |
-| `primary \| fallback` | 异常回退（详见 4.3）；未进入 `fallback`（主路径成功或异常类型不匹配）时发出 `TaskStatus.SKIPPED`；Python 运算符优先级下 `a >> b \| c` 解析为 **`(a >> b) \| c`** |
-| `safe(step)` | 故障隔离，返回 `Flow[Result[OutT]]`；内部对终端 `TaskVertex` 使用单次 `store.put`（将 `ArtifactRef` 物化后装入 `Result.value`）；`store.put` 位于 `try/except` 之外；`WiringError`、`MaxStepsError` 与非 `Exception` 的 `BaseException` **立即透传** |
-| `step * n` / `loop(...)` | 有界 do-while 循环（`n >= 1`，`max_steps >= 1` 严格正整数）：`step * n` 等价于 `loop(step, max_steps=n)`。每轮体执行**后**求值 `until`（支持同步/异步可调用、`Node` 或 `Flow`，后两者经统一 4 槽位执行并共享 `_StepCounter` 与 `run_id`）；到达 `max_steps` 时若 `until is None` 返回末轮输出，若 `until is not None` 仍为假值则抛出 `MaxStepsError`。结转值绑定到唯一剩余入口参数（或 0 必填纯重复），其余已绑定/`Depends` 参数每轮只读复用；`Engine.max_steps`（默认 `10_000`）**仅计数 `loop` 迭代与动态子流展开** |
-| `-> Flow[OutT]` | 动态子流：返回 `Flow` 实例（不得含未绑定必填入口参数，否则抛 `WiringError`），运行时在独立空白激活帧中执行。`ValidationMiddleware` 在 `task.is_subflow` 为 `True` 时跳过输出值校验（仅非 `Flow` 返回值抛 `NodeValidationError(phase="output")`），`OutT` 作为 `store.put(..., type_hint=OutT)` 传入；展开次数计入 `Engine.max_steps` |
-
-> 说明：因 Python `list` 不重载运算符，并行重复请写 `loop([a, b], max_steps=3)` 而非 `[a, b] * 3`；与 `>>`、`safe` 组合时按需加括号，如 `(src >> [a, b]) >> sink` 或 `safe([a, b])`。
-
-### 4.3 回退（`|`）、容器封装与边界规则
-
-- **统一回退默认值规则**：
-  - `FallbackVertex` 在外层边界一次性编译 `entry_bindings` 并一次性解析 `shared_inputs`（对 `ArtifactRef` 仅执行一次 `store.get` 解引用，同时供给 `primary` 与 `fallback`）。
-  - 显式传入的运行时值（管道、`step(k=v)`、`Depends`、`.run(k=v)` 含显式 `x=None`）同时传给 `primary` 与 `fallback`。
-  - 未传入的可选参数**始终保留 `fallback` 自身的默认值**（例如 `call_openai(model="gpt-4o") | call_ollama(model="llama3")` 与 `fail_def(x=10) | fb_def(x=99)` 分别保留 `"llama3"` 和 `99`）；**仅当 `fallback` 缺少默认值而 `primary` 有默认值时**才回退使用 `primary` 的默认值（例如 `fail_def(x=10) | fb_req(x: int)` 收到 `10`）。
-- **异常参数 `err` 匹配与边界**：
-  - `fallback` 最多声明 **1 个**异常类型参数，仅识别 `issubclass(T, Exception)` 及其与 `None` 的联合（如 `ValueError`、`ValueError | TypeError`、`ValueError | None = None`）。**`err: BaseException` 不会被识别为异常参数**，而是按普通数据参数装配。
-  - 若 `primary` 因重试耗尽抛出 `RetryExhaustedError`，`|` 会同时检查 `isinstance(exc, E)` 与 `exc.last_exception is not None and isinstance(exc.last_exception, E)`，并将匹配的异常对象注入 `err`。
-  - `WiringError`、`MaxStepsError` 以及非 `Exception` 的 `BaseException` 总是立即向上传播，不会被 `|` 或 `safe()` 捕获。
-- **容器封装边界（`ScopeVertex` / `LoopVertex`）**：
-  - `safe(...)`（`ScopeVertex`）与非管道 `loop(...)`（`LoopVertex`）封装内部子图并清空 `fallback_primary_entry`，使其默认值与独立运行该子流保持一致：例如 `fail_def(x=10) | safe(fail_mid(x=50) | fb_req)` 返回 `Result(ok=True, value=50, ...)`，`fail_def(x=10) | loop(fail_mid(x=50) | fb_req, max_steps=1)` 返回 `50`。
-  - 内部嵌套的 `safe` / `loop` / `scope` / `map` 仍会透传外层 `fallback_error` 上下文，因此内层异常参数 `err` 可正确接收外层回退异常。
-- **Python 急切求值边界**：
-  - `boom | loop(rec_req)`（其中 `rec_req` 含两个必填参数 `(x: int, err: ValueError)`）：Python 会先求值 `loop(rec_req)`，因缺少 `fallback` 上下文看到 2 个必填参数而立即抛出 `WiringError`（仅含 1 个异常参数的 `rec_req(err: ValueError)` 则可正常运行）；改写为可选异常参数 `err: ValueError | None = None`（即 `boom | loop(rec_opt, max_steps=1)`）也可正常运行。
-  - `seed >> loop([inc(x), dec_y(y)] >> sum_pair, max_steps=2)`（分支含不同名的必填参数 `x` 与 `y`）：Python 会先独立求值 `loop(...)`（此时无上游管道上下文，看到 2 个必填参数 `['x', 'y']`）并立即抛出 `WiringError`；请让各分支共享同名参数（如 `[inc(x), dec(x)]`）、给额外分支参数提供默认值（如 `[inc(x), dec_y(y=0)]`），或先封装为 `@node` / 子流再传入 `loop(...)`。
-  - `boom | safe([fb_err_ve_item | fb_item_def, ...])`：Python 会先求值 `safe([...])`，使内部 `[..., ...]` 在缺少 `fallback` 上下文下看到 2 个必填参数而抛 `WiringError`；改用原始列表形式 `boom | [fb_err_ve_item | fb_item_def, ...]` 则可由 `FallbackVertex` 统一编译并注入 `err`。
-
-```python
-from __future__ import annotations
-
-from typing import Annotated
-from pydantic import TypeAdapter
-from streamlet import Depends, Flow, Result, RetryPolicy, WiringError, loop, node, safe
-
-@node
-def fetch(x: int) -> int:
-    return x + 1
-
-@node
-def double(x: int) -> int:
-    return x * 2
-
-@node
-def combine(a: int, b: int, seed: Annotated[int, Depends(fetch)]) -> int:
-    return a + b + seed
-
-@node
-def add_one(x: int) -> int:
-    return x + 1
-
-@node
-def route_kind(v: int) -> str | None:
-    return "pos" if v > 0 else (None if v == 0 else "neg")
-
-@node
-def pos_branch() -> str:
-    return "positive"
-
-@node
-def none_branch() -> str:
-    return "zero"
-
-@node
-def other_branch() -> str:
-    return "negative"
-
-# 1. Depends + 并行位置解包 + 终端 tuple
-assert (fetch >> [double, add_one] >> combine).run(2) == (6 + 4 + 3)
-assert (fetch >> [double, add_one]).run(2) == (6, 4)
-
-# 2. 动态映射 [step, ...] 与条件路由（含 None 键）
-@node
-def split_nums(s: str) -> list[int]:
-    return [int(p) for p in s.split(",")]
-
-assert (split_nums >> [double, ...]).run("1,2,3") == [2, 4, 6]
-router = route_kind >> {"pos": pos_branch, None: none_branch, ...: other_branch}
-assert (router.run(1), router.run(0), router.run(-1)) == ("positive", "zero", "negative")
-
-# 3. 统一回退默认规则、RetryExhaustedError.last_exception 解包与容器封装
-@node
-def call_openai(prompt: str, model: str = "gpt-4o") -> str:
-    raise RuntimeError(f"openai down ({model})")
-
-@node
-def call_ollama(prompt: str, model: str = "llama3") -> str:
-    return f"{model}:{prompt}"
-
-assert (call_openai(model="gpt-4o") | call_ollama).run("hi") == "llama3:hi"
-
-@node(retry=RetryPolicy(max_attempts=2, initial_delay=0.0))
-def flaky_conn(x: int) -> int:
-    raise ConnectionError(f"net:{x}")
-
-@node
-def recover_conn(x: int, err: ConnectionError) -> int:
-    assert isinstance(err, ConnectionError)
-    return x + 100
-
-assert (flaky_conn | recover_conn).run(5) == 105
-
-@node
-def fail_def(x: int = 10) -> int:
-    raise ValueError("outer")
-
-@node
-def fail_mid(x: int = 50) -> int:
-    raise ValueError("inner")
-
-@node
-def fb_req(x: int) -> int:
-    return x
-
-assert (fail_def | fb_req).run() == 10
-assert (fail_def | safe(fail_mid | fb_req)).run() == Result(
-    ok=True, value=50, error=None, node_name="fail_mid|fb_req"
+forbidden = {
+    "pydantic",
+    "pydantic_core",
+    "anyio",
+    "tenacity",
+    "threading",
+    "uuid",
+    "random",
+    "logging",
+    "asyncio",
+}
+assert not (forbidden & set(sys.modules))
+assert all(
+    symbol is not None
+    for symbol in (Error, Flow, Node, Runtime, loop, named, node, par, safe, wait)
 )
-assert (fail_def | loop(fail_mid | fb_req, max_steps=1)).run() == 50
+```
 
-# 4. loop do-while 与 safe() + Result JSON 安全往返
-assert loop(add_one, until=lambda v: v >= 5, max_steps=10).run(1) == 5
-assert (add_one * 3).run(1) == 4
+| 导出分组 | 主要公开符号（详见 `streamlet.__all__`） |
+|---|---|
+| 版本 | `__version__` |
+| 声明式 DSL | `node`、`Node`、`Flow`、`named`、`safe`、`loop`、`wait`、`par`、`Error` |
+| 运行时与上下文 | `Runtime`、`current_runtime`、`FlowContext`、`NodeContext`、`current_flow` |
+| 校验与可视化 | `CompiledFlow`、`PipeMode`、`ResolvedRef`、`compile_flow`、`check_backend_capabilities`、`validate_portable`、`render_mermaid` |
+| AST 与路径 | `NodeSpec`、`RetryPolicy`、`OutputRef`、`Expr`、`ExprDescriptor`、`StepPath`、11 冻结 AST（`NodeExpr`/`Bind`/`Seq`/`Par`/`Map`/`Route`/`Catch`/`Safe`/`Loop`/`Wait`/`Named`）、`topology_digest`、`walk_expr` |
+| SPI 契约与 DTO | `ExecutionBackend`、`BackendCapabilities`、`ExecutionHost`、`Checkpointer`、`Codec`、`Middleware`、`NextFn`、`EventSink`、`Plugin`、`RuntimeConfigBuilder`、`WorkerHook`、`WorkerEnv`、`WorkerEnvBuilder`、`FlowStatus`、`NodeStatus`、`UNSET`、`SignalRequest`/`SignalValue`/`SignalPaused`/`SignalResult`、`ErrorRecord`、`Result`、`NodeCall`、`NodeOutcome`、`RunRecord`、`StepRecord`、8 种冻结 `Event` |
+| 框架异常与 Token | `PauseToken`、`StreamletError`、`WiringError`、`InputValidationError`、`OutputValidationError`、`NodeTimeoutError`、`WaitTimeoutError`、`FlowTimeoutError`、`RetryExhaustedError`、`ReplayDeterminismError`、`RunAlreadyExistsError`、`AmbiguousSignalError`、`FlowPausedSignal` |
+| 内置默认实现（L2） | `LocalBackend`、`JsonCodec`、`InMemoryCheckpointer` |
+
+---
+
+## 2. 声明式 DSL
+
+### 2.1 `@node` 装饰器与 `Node[P, R]`
+
+`@node` 将同步或异步 Python 函数包装为不可变 `Node[P, R]`（`Flow[R]` 子类），提供 4 路 `@overload` + `ParamSpec` 静态类型推导，并拒绝 `functools.partial`（抛出 `WiringError`，请改用声明式 `step(k=v)` 绑定）。
+
+| 参数 | 类型与默认值 | 说明 |
+|---|---|---|
+| `id` | `str \| None = None` | 全局唯一确定性节点 ID（默认 `f"{fn.__module__}.{fn.__qualname__}"`；跨进程或启用 `Checkpointer` 时 `__main__` 节点须显式指定非 `__main__` ID） |
+| `name` | `str \| None = None` | 展示与 `step_path` 节点名（默认 `fn.__name__`） |
+| `retry` | `RetryPolicy \| None = None` | 重试与退避策略 |
+| `timeout` | `float \| None = None` | **单次尝试**超时秒数（`> 0`） |
+| `validate` | `bool \| None = None` | 覆盖 `Runtime.validate` 的 Pydantic 入出参校验开关 |
+| `void` | `bool = False` | 为 `True` 时先校验返回注解（若声明）再清空下游管道输出，静态返回类型为 `Node[P, None]` |
+| `tags` | `Iterable[str] = ()` | 不可变标签集合（`frozenset[str]`） |
+| `meta` | `Mapping[str, Any] \| None = None` | 只读元数据字典（`MappingProxyType`） |
+| `spawns` | `Sequence[Flow \| NodeSpec \| Expr] = ()` | 声明该节点允许动态生成的子流白名单 |
+
+`Node[P, R]` 暴露只读属性：`.spec`（`NodeSpec`）、`.fn`、`.id`、`.name`，并继承 `Flow[R]` 的全部运算符与方法。
+
+### 2.2 `Flow[OutT]` 运算符、方法与组合函数
+
+| 语法 / 函数 | 对应 AST | 语义说明 |
+|---|---|---|
+| `a >> b` | `Seq` | 顺序管道（结合律自动扁平化）；上游输出喂入下游剩余未绑定位置参数，下游剩余位置参数为 `0` 时合法丢弃 |
+| `[a, b]` / `par(a, b)` | `Par` | 并行扇出，汇总为 `tuple`；下游可按元数解包或以单参数接收元组；`par(a, b)(x=1)` 支持入口参数绑定 |
+| `[step, ...]` | `Map` | 对上游可迭代对象逐项并发执行，返回 `list` |
+| `step >> {k: b, ...: d}` | `Route` | 消费上游路由键并清空管道后进入匹配分支（`...` 为默认分支） |
+| `a \| fb` / `a \| {Exc: fb(err=Error), ...: d}` | `Catch` | 兜底分支继承 `a` 的上游输入，键支持单异常或 `(ExcA, ExcB)` 元组，通过 `Error` 哨兵注入 `ErrorRecord` |
+| `step * n` / `n * step` | `Loop` | 固定重复执行 `n` 次（`n >= 1`，拒绝 `bool`） |
+| `loop(body, *, until=None, max_steps=N)` | `Loop` | 最多执行 `N` 次；每次若满足 `until(val)` 提前返回，否则返回第 `N` 次产出 |
+| `flow(*args, **kwargs)` | `Bind` | 声明式入口层参数绑定（非执行），支持 `OutputRef` 与 `Catch` 内的 `Error` |
+| `flow.out` | `OutputRef` | 词法引用上游产出（仅 `Node`、`Bind`、`Named` 支持） |
+| `named(alias, target)` | `Named` | 为复合子流或重复出现的节点提供无歧义词法别名 |
+| `safe(target)` | `Safe` | 将正常返回或 `Exception` 统一封装为 `Result[T]` |
+| `wait(key, *, schema=None, timeout=None)` | `Wait` | 声明人工审批或外部信号挂起点，返回经 `schema` 校验的信号值 |
+| `flow.to_mermaid(*, direction="LR")` | — | 渲染确定性 Mermaid 流程图（支持 `LR`/`RL`/`TB`/`TD`/`BT`） |
+| `flow.validate(*, portable=False)` | `CompiledFlow` | 静态编译与接线校验；`portable=True` 追加执行 `validate_portable()` |
+| `flow.run(*args, **kwargs)` / `await flow.arun(...)` | — | 在当前激活 `Runtime` 上同步/异步直跑（位置限定 `self, /`，零业务参数名劫持） |
+
+```python
+import functools
+
+from streamlet import (
+    Error,
+    ErrorRecord,
+    WiringError,
+    named,
+    node,
+    par,
+)
+
+audit_log: list[str] = []
+
 
 @node
-def boom(x: int) -> int:
-    raise KeyError(f"missing:{x}")
+def parse_order(raw: dict[str, int]) -> int:
+    return raw["amount"]
 
-res = safe(boom).run(7)
-assert not res.ok and isinstance(res.error, KeyError)
-ta = TypeAdapter(Result[int])
-restored = ta.validate_json(ta.dump_json(res))
-assert not restored.ok and isinstance(restored.error, KeyError)
 
-# 5. 动态子流与二阶段 Depends 校验
 @node
-def make_sub(k: int) -> Flow[int]:
-    return fetch(x=k) >> add_one
+def risk_score(amount: int, factor: int) -> int:
+    return amount * factor
 
-assert make_sub.run(1) == 3
 
+@node
+def is_large(amount: int, factor: int) -> bool:
+    return amount * factor >= 100
+
+
+@node
+def choose_channel(score: int, large: bool) -> str:
+    return "vip" if large else f"std-{score}"
+
+
+@node
+def vip_approve(amount: int) -> str:
+    if amount > 500:
+        raise ValueError("limit exceeded")
+    return f"vip-ok:{amount}"
+
+
+@node
+def handle_limit(err: ErrorRecord) -> str:
+    assert err.matches(ValueError)
+    return f"fallback:{err.message}"
+
+
+@node(void=True)
+def record_audit(result: str) -> str:
+    audit_log.append(result)
+    return result
+
+
+@node
+def summarize(tag: str) -> str:
+    return f"done:{tag}"
+
+
+# 组合：Seq + par 入口绑定 + .out 词法引用 + Route + Catch(Error) + named + void
+decision = named(
+    "decision",
+    parse_order
+    >> par(risk_score, is_large)(factor=2)
+    >> choose_channel
+    >> {
+        "vip": vip_approve(amount=parse_order.out)
+        | {ValueError: handle_limit(err=Error)},
+        ...: summarize(tag="standard"),
+    },
+)
+workflow = decision >> record_audit >> summarize(tag=decision.out)
+
+compiled = workflow.validate()
+assert len(compiled.retained_expr_ids) == 2
+assert workflow.run({"amount": 60}) == "done:vip-ok:60"
+assert workflow.run({"amount": 600}) == "done:fallback:limit exceeded"
+assert audit_log == ["vip-ok:60", "fallback:limit exceeded"]
+assert workflow.to_mermaid().startswith("flowchart LR")
+
+# @node 显式拒绝 functools.partial
 try:
-    _ = safe(combine).run(1, 2)
-    raise AssertionError("expected WiringError")
+    node(functools.partial(risk_score.fn, factor=2))
 except WiringError:
     pass
+else:
+    raise AssertionError("Expected WiringError for functools.partial")
 ```
 
-## 5. `Depends`、`Result[T]` 与 `RetryPolicy`
+### 2.3 循环、容错 `safe()` 与动态子流（`spawns`）
 
-```signature
-@dataclass(frozen=True, eq=False)
-class Depends:
-    node: Any
-
-@dataclass(frozen=True)
-class Result(Generic[T]):
-    ok: bool
-    value: T | None = None
-    error: Exception | None = None
-    node_name: str | None = None
-    def unwrap(self) -> T: ...
-
-@dataclass(frozen=True)
-class RetryPolicy:
-    max_attempts: int = 3
-    initial_delay: float = 0.5
-    backoff: float = 2.0
-    max_delay: float = 60.0
-    jitter: float = 0.0
-    retry_on: tuple[type[Exception], ...] = (Exception,)
-    def should_retry(self, exc: BaseException) -> bool: ...
-    def build_wait(self) -> wait_base: ...
-    def build_retry(self) -> retry_base: ...
-```
-
-- **`Depends`**：`eq=False` 身份哈希，用于在 `Annotated[T, Depends(upstream)]` 中引用 `@node` 实例；构造时不执行 `isinstance` 检查，统一在 `wiring.py` 编译期验证。
-- **`Result[T]`**：
-  - `unwrap()` 在 `ok=True` 时返回 `value`，否则重抛 `error`（若 `error is None` 则抛 `RuntimeError`）。
-  - JSON 往返采用安全白名单（仅检索 `streamlet.exceptions` 与 `builtins`，**绝不做动态 `importlib` 导入**）：无法无损还原的异常（如自定义异常或需要结构化上下文的 `NodeValidationError`）会**有损降级**为 `RuntimeError("<Type>: <msg>")`。
-  - `Result[T]` 自身声明 `__pydantic_config__ = ConfigDict(arbitrary_types_allowed=True, revalidate_instances="always")`，因此 `Result[T]`、`list[Result[T]]` 以及新建或从 dict 校验的外层 `BaseModel` / `dataclass` 字段均会校验内部 `Result.value`；已实例化的外层 `BaseModel` / `dataclass` 实例仍遵循外层类自身的 `revalidate_instances` 配置。
-- **`RetryPolicy`（基于 `tenacity>=9.0.0`）**：
-  - `max_attempts` 为**总尝试次数**（严格整数 `>= 1`，拒绝 `bool`）；`max_attempts == 1` 时直接重抛原始异常；`max_attempts > 1` 耗尽后抛出 `RetryExhaustedError(..., attempts=max_attempts, last_exception=exc) from exc`。
-  - `initial_delay`、`max_delay`、`jitter` 须为有限非负实数，`backoff` 须为有限实数且 `>= 1.0`（均拒绝 `bool`/`NaN`/`Inf`）；`retry_on` 须为非空 `Exception` 子类元组。
-  - `should_retry(exc)` 拒绝对非 `Exception` 的 `BaseException`（如 `CancelledError`）或 `getattr(exc, "retryable", None) is False` 的异常重试；否则按 `isinstance(exc, self.retry_on)` 判定。
-  - `build_wait()` 对 `max_delay == 0.0` 或（`initial_delay == 0.0` 且 `jitter == 0.0`）短路返回 `wait_none()`（规避 Tenacity 9.2.1 `wait_exponential(multiplier=0.0)` 在大尝试次数下的溢出行为）；当 `initial_delay == 0.0`、`jitter > 0.0` 且 `max_delay > 0.0` 时返回 `_CappedWait(wait_random(0, jitter), max_delay)`。其余情况 `backoff == 1.0` 使用 `wait_fixed`，否则使用 `wait_exponential`，并在 `jitter > 0` 时以 `_CappedWait(wait_combine(..., wait_random(0, jitter)), max_delay)` 严格封顶（不使用已弃用的 `wait_exponential_jitter(initial=...)`）。
-
-## 6. `Engine` 与扩展 SPI（`streamlet.plugins`）
-
-### 6.1 `Engine`
-
-```signature
-class Engine:
-    extensions: dict[str, Any]
-
-    def __init__(
-        self,
-        *,
-        workers: Sequence[Worker] | None = None,
-        default_worker: Worker | None = None,
-        store: ArtifactStore | None = None,
-        middlewares: Sequence[TaskMiddleware] | None = None,
-        observers: Sequence[Observer] | None = None,
-        plugins: Sequence[StreamletPlugin] | None = None,
-        use_defaults: bool = True,
-        strict_tags: bool = False,
-        max_steps: int = 10_000,
-    ) -> None: ...
-
-    @property
-    def workers(self) -> tuple[Worker, ...]: ...
-    @property
-    def default_worker(self) -> Worker: ...
-    @property
-    def store(self) -> ArtifactStore: ...
-    @property
-    def middlewares(self) -> tuple[TaskMiddleware, ...]: ...
-    @property
-    def observers(self) -> tuple[Observer, ...]: ...
-    @property
-    def plugins(self) -> tuple[StreamletPlugin, ...]: ...
-    @property
-    def strict_tags(self) -> bool: ...
-    @property
-    def max_steps(self) -> int: ...
-
-    def register_plugin(self, plugin: StreamletPlugin) -> None: ...
-    def add_worker(self, worker: Worker, tags: Iterable[str] | str | None = None) -> None: ...
-    def set_store(self, store: ArtifactStore) -> None: ...
-    def add_middleware(self, middleware: TaskMiddleware) -> None: ...
-    def add_observer(self, observer: Observer) -> None: ...
-    def run(self, target: Flow[Any] | Node[Any, Any], *args: Any, **kwargs: Any) -> Any: ...
-    async def arun(self, target: Flow[Any] | Node[Any, Any], *args: Any, **kwargs: Any) -> Any: ...
-```
-
-- **Worker 标签路由**：`add_worker(worker, tags=None)` 在 `tags is None` 时读取 `worker.tags`，传入 `tags` 时覆盖以适配无内置 `tags` 的第三方 Worker（生效标签集合不得为空，否则抛 `ValueError`）。**无标签任务（`not task.tags`）总是路由至 `default_worker`**；有标签任务匹配 `task.tags <= worker_tags` 且优先选择额外标签最少者（`len(worker_tags) - len(task.tags)` 最小，平局按注册序）。无匹配时 `strict_tags=True` 抛 `WiringError`，否则回退至 `default_worker`。
-- **Observer 隔离与双取消安全**：`Observer` 钩子抛出 `Exception` 会记录异常日志并继续调用后续观察者；`on_flow_end` 在任务取消路径上会暂存 `asyncio.CancelledError`，确保所有观察者收尾完成后再重抛（绝不吞掉 `KeyboardInterrupt`/`SystemExit`）。
-- **同步运行保护**：在运行中的事件循环内调用 `engine.run(...)` 抛出 `RuntimeError` 并提示 `await engine.arun(...)`。
-
-### 6.2 `streamlet.plugins` DTO 与枚举
-
-```signature
-class TaskStatus(str, Enum):
-    QUEUED = "queued"
-    RUNNING = "running"
-    RETRYING = "retrying"
-    COMPLETED = "completed"
-    FAILED = "failed"
-    CANCELLED = "cancelled"
-    SKIPPED = "skipped"
-
-NextTaskCall: TypeAlias = Callable[[TaskSpec, tuple[Any, ...], dict[str, Any], TaskContext], Awaitable[Any]]
-```
-
-| 类型 | 字段（均为 `@dataclass(frozen=True)`） |
-|------|--------------------------------------|
-| `ArtifactRef` | `uri: str`、`metadata: dict[str, Any] = {}`（浅冻结，发布后请勿原地修改 `metadata`） |
-| `GraphNode` | `id: str`、`name: str`、`kind: Literal["task", "scope", "parallel", "map", "loop", "fallback", "subflow"]`、`tags: frozenset[str] = frozenset()`、`retry: RetryPolicy \| None = None`、`timeout: float \| None = None`、`parent_id: str \| None = None`、`try_mode: bool = False` |
-| `GraphEdge` | `source: str`、`target: str`、`kind: Literal["next", "route", "default", "loop", "fallback", "depends"] = "next"`、`label: str \| None = None` |
-| `FlowGraph` | `name: str \| None`、`entry_id: str`、`output_ids: tuple[str, ...]`、`nodes: tuple[GraphNode, ...]`、`edges: tuple[GraphEdge, ...]`（深度不可变） |
-| `TaskSpec` | `id: str`、`name: str`、`fn: Callable[..., Any]`、`kind: Literal["sync", "async"]`、`signature: inspect.Signature`、`output_type: Any = Any`、`tags: frozenset[str] = frozenset()`、`retry: RetryPolicy \| None = None`、`timeout: float \| None = None`、`is_subflow: bool = False` |
-| `TaskEvent` | `run_id: str`、`task_id: str`、`node_name: str`、`status: TaskStatus`、`tags: frozenset[str] = frozenset()`、`attempt: int = 1`、`duration_ms: float = 0.0`、`error: str \| None = None`、`item_index: int \| None = None`、`iteration: int \| None = None` |
-| `TaskContext` | `run_id: str`、`task_id: str`、`store: ArtifactStore`、`attempt: int = 1`、`cancel_event: threading.Event \| None = None`（严格**每任务独立**，禁止跨并发任务共享）、`metadata: dict[str, Any] = {}`、`item_index: int \| None = None`、`iteration: int \| None = None`、`emit: Callable[[TaskEvent], Awaitable[None]] \| None = None`、`record_attempt: Callable[[int], None] \| None = None` |
-
-### 6.3 协议与内置实现
-
-```signature
-@runtime_checkable
-class ArtifactStore(Protocol):
-    async def put(self, value: Any, *, run_id: str, key: str, type_hint: Any = Any) -> Any: ...
-    async def get(self, ref_or_value: Any, *, type_hint: Any = Any) -> Any: ...
-
-@runtime_checkable
-class Worker(Protocol):
-    @property
-    def tags(self) -> frozenset[str]: ...
-    async def execute(self, task: TaskSpec, args: tuple[Any, ...], kwargs: dict[str, Any], ctx: TaskContext) -> Any: ...
-
-@runtime_checkable
-class TaskMiddleware(Protocol):
-    async def __call__(self, call_next: NextTaskCall, task: TaskSpec, args: tuple[Any, ...], kwargs: dict[str, Any], ctx: TaskContext) -> Any: ...
-
-@runtime_checkable
-class Observer(Protocol):
-    def on_flow_start(self, run_id: str, graph: FlowGraph) -> Any: ...
-    def on_task_event(self, event: TaskEvent) -> Any: ...
-    def on_flow_end(self, run_id: str, graph: FlowGraph, error: BaseException | None = None) -> Any: ...
-
-@runtime_checkable
-class StreamletPlugin(Protocol):
-    def init_engine(self, engine: Engine) -> None: ...
-
-class InMemoryStore: ...
-class LocalWorker:
-    def __init__(self, tags: Iterable[str] | str | None = None) -> None: ...
-class ValidationMiddleware: ...
-class TimeoutMiddleware: ...
-class RetryMiddleware: ...
-class LoggingPlugin:
-    def __init__(self, logger_name: str = "streamlet", level: int = logging.INFO) -> None: ...
-def render_mermaid(graph: FlowGraph) -> str: ...
-```
-
-- **`InMemoryStore`**：默认内存存储，直接传递普通值；`put(ArtifactRef)` 原样返回引用，仅 `get(ArtifactRef)` 抛 `TypeError`。
-- **`LocalWorker`**：异步任务直接 `await`；无超时且无 `cancel_event` 的同步任务使用 `asyncio.to_thread`（不冗余复制上下文），否则使用守护线程 `threading.Thread(daemon=True)` + `contextvars.copy_context().run` + 协同 `cancel_event`。同步节点若返回 awaitable，立即关闭协程并抛出 `retryable = False` 的 `TypeError`。
-- **`TimeoutMiddleware`**：Python 3.11+ 使用 `asyncio.timeout` + `cm.expired()`，Python 3.10 回退路径仅在自身计时器取消任务时抛 `NodeTimeoutError`，外部取消原样传播 `CancelledError`；调用方传入的 `ctx.cancel_event` 仅在自身超时或被外部取消时置位（不会因内层 `NodeTimeoutError` 误置位，正常返回保持未置位），而由 `TimeoutMiddleware` 自建的 `cancel_event`（`owns_cancel_event=True`）会在 `finally:` 中即使正常退出也置位。
-- **`RetryMiddleware`**：基于 Tenacity 9 的 `AsyncRetrying`，通过 `ctx.record_attempt(n)` 与 `await ctx.emit(event)` 上报尝试次数与 `TaskStatus.RETRYING` 事件，并在重试谓词与退避休眠前后检查 `cancel_event`。
-- **`ValidationMiddleware`**：通过 `build_type_adapter` 校验输入（应用默认值后校验）与输出，失败分别抛 `NodeValidationError(phase="input" | "output")`；动态子流与 `ArtifactRef` 返回值跳过急切输出校验。
-- **`LoggingPlugin`**：同时满足 `Observer` 与 `StreamletPlugin`（`init_engine` 调用 `engine.add_observer(self)` 且不保留 `engine` 引用）。
-- **`render_mermaid(graph)`**：将只读 `FlowGraph` 渲染为 Mermaid `flowchart TD` 文本，支持嵌套 `subgraph`、子流双边框节点、标签转义与 `depends` / `loop` / `fallback` 虚线边。
+- `safe(target)` 捕获目标中的 `Exception` 并返回 `Result[T]`（`ok=True/False`、`value`、`error: ErrorRecord | None`、`.unwrap()`）；
+- 节点返回 `Flow` 或 `Expr` 时即触发动态子流求值（默认最大递归深度 `64`，超限抛 `RecursionError`；在 `Checkpointer` 或 `cross_process=True` 下须在 `@node(spawns=...)` 声明允许派生的节点白名单）。
 
 ```python
-from __future__ import annotations
+from streamlet import Flow, Result, loop, node, safe
 
-import logging
-from typing import Any
-from streamlet import Engine, node
-from streamlet.plugins import (
-    ArtifactRef,
-    FlowGraph,
-    LoggingPlugin,
-    NextTaskCall,
-    Observer,
-    TaskContext,
-    TaskEvent,
-    TaskSpec,
-    TaskStatus,
-    render_mermaid,
-)
-
-class KeyedRefStore:
-    def __init__(self) -> None:
-        self.blobs: dict[str, Any] = {}
-        self.keys: list[str] = []
-
-    async def put(self, value: Any, *, run_id: str, key: str, type_hint: Any = Any) -> ArtifactRef:
-        del type_hint
-        assert key not in self.keys, f"SSA key collision: {key}"
-        self.keys.append(key)
-        uri = f"mem://{run_id}/{key}"
-        self.blobs[uri] = value
-        return ArtifactRef(uri=uri)
-
-    async def get(self, ref_or_value: Any, *, type_hint: Any = Any) -> Any:
-        del type_hint
-        return self.blobs[ref_or_value.uri] if isinstance(ref_or_value, ArtifactRef) else ref_or_value
-
-class TagWorker:
-    def __init__(self, label: str, tags: set[str]) -> None:
-        self.label = label
-        self._tags = frozenset(tags)
-
-    @property
-    def tags(self) -> frozenset[str]:
-        return self._tags
-
-    async def execute(self, task: TaskSpec, args: tuple[Any, ...], kwargs: dict[str, Any], ctx: TaskContext) -> Any:
-        del ctx
-        return f"[{self.label}] {task.fn(*args, **kwargs)}"
-
-class TracePlugin:
-    def init_engine(self, engine: Engine) -> None:
-        events: list[TaskEvent] = []
-        engine.extensions["trace_events"] = events
-
-        class _Observer(Observer):
-            def on_flow_start(self, run_id: str, graph: FlowGraph) -> None:
-                assert "flowchart TD" in render_mermaid(graph)
-                del run_id
-
-            def on_task_event(self, event: TaskEvent) -> None:
-                events.append(event)
-
-        async def _mw(
-            call_next: NextTaskCall,
-            task: TaskSpec,
-            args: tuple[Any, ...],
-            kwargs: dict[str, Any],
-            ctx: TaskContext,
-        ) -> Any:
-            return await call_next(task, args, kwargs, ctx)
-
-        engine.add_middleware(_mw)
-        engine.add_observer(_Observer())
 
 @node
-def clean(text: str) -> str:
-    return text.strip().upper()
+def increment(x: int) -> int:
+    return x + 1
 
-@node(tags={"gpu", "cuda12"})
-def embed(text: str) -> str:
-    return f"vec({text})"
 
-store = KeyedRefStore()
-engine = Engine(
-    store=store,
-    workers=[TagWorker("cluster", {"gpu", "cuda12", "h100"}), TagWorker("exact", {"gpu", "cuda12"})],
-    plugins=[TracePlugin(), LoggingPlugin(level=logging.WARNING)],
-    strict_tags=True,
-)
-out = engine.run(clean >> embed, "  hi ")
-# 单任务终端输出保留 ArtifactRef 零拷贝透传，可通过 store.get(...) 解引用
-assert isinstance(out, ArtifactRef) and store.blobs[out.uri] == "[exact] vec(HI)"
-assert len(store.keys) == 2 and store.keys[0] != store.keys[1]
-assert any(e.node_name == "embed" and e.status == TaskStatus.COMPLETED for e in engine.extensions["trace_events"])
-
-# use_defaults=False 跳过默认 Pydantic 校验与 retry/timeout 中间件
 @node
-def needs_int(x: int) -> int:
-    return x
+def risky_divide(x: int) -> float:
+    return 10.0 / x
 
-assert Engine(use_defaults=False).run(needs_int, "not-an-int") == "not-an-int"
+
+@node(id="demo.leaf_double")
+def leaf_double(val: int) -> int:
+    return val * 2
+
+
+@node(id="demo.dynamic_router", spawns=(leaf_double,))
+def dynamic_router(n: int) -> Flow[int]:
+    return leaf_double(val=n + 1)
+
+
+assert (increment * 3).run(1) == 4
+assert loop(increment, until=lambda v: v >= 5, max_steps=10).run(2) == 5
+assert loop(increment, until=lambda v: v >= 99, max_steps=3).run(0) == 3
+
+ok_res: Result[float] = safe(risky_divide).run(2)
+err_res: Result[float] = safe(risky_divide).run(0)
+assert ok_res.ok and ok_res.unwrap() == 5.0
+assert not err_res.ok and err_res.error is not None
+assert err_res.error.matches(ZeroDivisionError)
+
+assert dynamic_router.run(4) == 10
 ```
 
-## 7. 异常体系（6 个类）
+---
 
-全部异常均继承自 `StreamletError`（默认 `retryable = False`），并实现 `__reduce__` 以支持 `pickle.dumps`/`loads` 与 `copy.deepcopy` 完整保留字段。
+## 3. 运行时 `Runtime` 与只读上下文 `current_flow()`
 
-| 异常 | 继承关系 | 特有构造参数 / 属性 | 触发时机 |
-|------|---------|-------------------|---------|
-| `StreamletError` | `Exception` | `message: str`, `node_name: str \| None = None`, `*, context: Mapping[str, Any] \| None = None`；类属性 `retryable: bool = False` | 全部框架异常基类 |
-| `WiringError` | `StreamletError` | 同 `StreamletError` | 构建期/路由期装配错误、未知 `step(k=v)` 键、缺失 `strict_tags` Worker、不可哈希/未命中路由键 |
-| `NodeValidationError` | `StreamletError` | `*, phase: Literal["input", "output"] = "input"`, `validation_error: Any = None`（及基类字段） | 节点输入/输出 Pydantic 校验失败或动态子流未返回 `Flow` |
-| `NodeTimeoutError` | `StreamletError`, `TimeoutError` | `timeout_seconds: float \| None = None`（及基类字段） | 节点执行总预算耗尽（可按 `StreamletError` 或内置 `TimeoutError` 捕获；用户自身抛出的 `TimeoutError` 原样透传） |
-| `RetryExhaustedError` | `StreamletError` | `attempts: int \| None = None`, `last_exception: Exception \| None = None`（及基类字段） | 重试次数（`max_attempts > 1`）耗尽 |
-| `MaxStepsError` | `StreamletError` | `steps: int \| None = None`, `max_steps: int \| None = None`（及基类字段） | `loop` 耗尽 `max_steps` 且 `until` 仍为假值，或 `Engine.max_steps` 越界 |
+### 3.1 不可变 `Runtime`
+
+`Runtime` 仅有 **8 个正交构造参数**，初始化期执行一次 `Plugin.configure(builder)` 后全部配置冻结（禁止属性修改，修改配置请用 `rt.with_(...)` 派生，且不重复执行未变更插件）：
+
+```text
+Runtime(
+    backend: ExecutionBackend | None = None,
+    checkpointer: Checkpointer | None = None,
+    middlewares: Sequence[Middleware] = (),
+    sinks: Sequence[EventSink] = (),
+    plugins: Sequence[Plugin] = (),
+    resources: Mapping[str, Any] | None = None,
+    concurrency: int | None = None,
+    validate: bool = True,
+)
+```
+
+| 方法 / 特性 | 签名与契约 |
+|---|---|
+| 派生配置 | `rt.with_(*, backend=UNSET, checkpointer=UNSET, middlewares=UNSET, sinks=UNSET, plugins=UNSET, resources=UNSET, concurrency=UNSET, validate=UNSET) -> Runtime`（传 `None` 显式清空可选字段） |
+| 作用域切换 | `with rt:` 绑定当前上下文运行时，嵌套安全退出恢复；`current_runtime()` 返回当前激活或默认 `Runtime` |
+| 业务直跑 | `rt.run(flow, /, *args, **kwargs)` / `await rt.arun(flow, /, *args, **kwargs)` — 位置限定 `flow`，绝不劫持 `run_id`/`flow`/`metadata`/`timeout` 等业务参数名 |
+| 选项执行 | `rt.execute(flow, args=(), kwargs=None, *, run_id=None, flow_name=None, flow_version=None, metadata=None, flow_timeout=None)` 及 `await rt.aexecute(...)` |
+| 审批恢复 | `rt.resume(flow, run_id, *, signals=None, allow_downstream_changes=False)` 及 `await rt.aresume(...)` |
+| 运行取消 | `rt.cancel(run_id) -> bool` / `await rt.acancel(run_id) -> bool`（取消活跃/暂停运行返回 `True`，终态或不存在幂等返回 `False`） |
+| 并发重入防线 | 禁止在 `@node` 内对同一有界 `Runtime(concurrency=N)` 嵌套调用 `run`/`arun`/`resume`（立即抛 `WiringError`，应返回动态 `Flow`） |
+| `flow_timeout` | 整条流总截止秒数；自动将单步有效超时夹紧至 `min(node.timeout, flow_remaining)`，超时取消并抛 `FlowTimeoutError` |
+
+### 3.2 `current_flow()`（`FlowContext` / `NodeContext`）
+
+在正在执行的同步或异步 `@node` 内调用 `current_flow()`（外部调用抛 `LookupError`）获取只读 `FlowContext`：
+
+- `ctx.run_id: str`、`ctx.name: str`、`ctx.metadata: Mapping[str, Any]`（只读 `MappingProxyType`）；
+- `ctx.resource(key: str) -> Any`（缺失抛 `KeyError`）；
+- `ctx.node.path: str`、`ctx.node.attempt: int`、`ctx.node.remaining_timeout() -> float | None`、`ctx.node.is_cancelled() -> bool`。
+
+```python
+import asyncio
+
+from streamlet import FlowTimeoutError, Runtime, WiringError, current_flow, node
+
+
+@node(timeout=5.0)
+def inspect_ctx(run_id: str, flow: str, timeout: int) -> dict[str, object]:
+    ctx = current_flow()
+    rem = ctx.node.remaining_timeout()
+    return {
+        "biz_kwargs": (run_id, flow, timeout),
+        "runtime_run_id": ctx.run_id,
+        "flow_name": ctx.name,
+        "env": ctx.metadata.get("env"),
+        "prefix": ctx.resource("prefix"),
+        "step_path": ctx.node.path,
+        "attempt": ctx.node.attempt,
+        "has_timeout": rem is not None and rem > 0,
+        "cancelled": ctx.node.is_cancelled(),
+    }
+
+
+rt = Runtime(resources={"prefix": "v3"}, concurrency=2)
+derived = rt.with_(resources={"prefix": "v3-derived"})
+assert rt.resources["prefix"] == "v3"
+assert derived.resources["prefix"] == "v3-derived"
+
+# 零业务参数名劫持：run_id / flow / timeout 原样透传给节点函数
+with derived:
+    out = inspect_ctx.run(run_id="biz-1", flow="orders", timeout=99)
+assert out["biz_kwargs"] == ("biz-1", "orders", 99)
+assert out["prefix"] == "v3-derived"
+
+res = derived.execute(
+    inspect_ctx,
+    kwargs={"run_id": "biz-2", "flow": "orders", "timeout": 10},
+    run_id="exec-42",
+    flow_name="order_flow",
+    metadata={"env": "prod"},
+    flow_timeout=2.0,
+)
+assert res["runtime_run_id"] == "exec-42"
+assert res["flow_name"] == "order_flow"
+assert res["env"] == "prod"
+assert res["step_path"] == "/@inspect_ctx"
+assert res["attempt"] == 1
+assert res["has_timeout"] is True
+assert res["cancelled"] is False
+
+
+# flow_timeout 超时取消并抛 FlowTimeoutError
+@node
+async def slow_step() -> str:
+    await asyncio.sleep(1.0)
+    return "late"
+
+
+try:
+    rt.execute(slow_step, flow_timeout=0.05)
+except FlowTimeoutError:
+    pass
+else:
+    raise AssertionError("Expected FlowTimeoutError")
+
+
+# 有界 Runtime 禁止在节点内重入调用同一实例
+@node
+def child_step(x: int) -> int:
+    return x + 1
+
+
+@node
+def reentrant_step() -> int:
+    return rt.run(child_step, 1)
+
+
+try:
+    rt.run(reentrant_step)
+except WiringError:
+    pass
+else:
+    raise AssertionError("Expected WiringError on bounded runtime re-entry")
+```
+
+---
+
+## 4. 断点续跑与人工审批（HITL）
+
+启用 `Checkpointer` 时，`Evaluator` 独占读写 `RunRecord` 与 `StepRecord`，并按 `JsonCodec` 白名单将输入、步骤产出与最终结果 `$flow_result` 编码为纯 JSON-safe 信封：
+
+- `wait(key, schema=..., timeout=...)` 在信号未提供时非破坏性暂停（`Par`/`Map` 中健康兄弟分支继续完成并落盘），顶层统一抛出 `FlowPausedSignal(run_id, tokens)`；
+- `rt.resume(flow, run_id, signals=...)` 支持按精确 `token.step_path` 或唯一逻辑 `key` 预匹配信号（同 `key` 命中 `>= 2` 挂起点立即抛 `AmbiguousSignalError`）；
+- 已 `COMPLETED` 的运行再次 `resume` 幂等返回已保存的 `$flow_result`；
+- 下游拓扑变更后可通过 `allow_downstream_changes=True` 仅验真已执行前缀安全续跑。
+
+```python
+from pydantic import BaseModel
+
+from streamlet import (
+    FlowPausedSignal,
+    InMemoryCheckpointer,
+    Runtime,
+    node,
+    wait,
+)
+
+
+class Approval(BaseModel):
+    approved: bool
+    reviewer: str
+
+
+@node(id="hitl.prepare")
+def prepare(order_id: str) -> str:
+    return f"order:{order_id}"
+
+
+@node(id="hitl.finalize")
+def finalize(decision: Approval, order: str) -> str:
+    verdict = "approved" if decision.approved else "rejected"
+    return f"{order}:{verdict}:{decision.reviewer}"
+
+
+@node(id="hitl.finalize_v2")
+def finalize_v2(decision: Approval, order: str) -> str:
+    return f"v2:{order}:{decision.reviewer}"
+
+
+flow_v1 = (
+    prepare
+    >> wait("approve", schema=Approval, timeout=60.0)
+    >> finalize(order=prepare.out)
+)
+flow_v2 = (
+    prepare
+    >> wait("approve", schema=Approval, timeout=60.0)
+    >> finalize_v2(order=prepare.out)
+)
+
+cp = InMemoryCheckpointer()
+rt = Runtime(checkpointer=cp)
+
+try:
+    rt.execute(flow_v1, args=("ord-42",), run_id="run-42", flow_version="1.0")
+except FlowPausedSignal as paused:
+    assert paused.run_id == "run-42"
+    assert len(paused.tokens) == 1
+    assert paused.tokens[0].key == "approve"
+else:
+    raise AssertionError("Expected FlowPausedSignal")
+
+# 下游节点升级后使用 allow_downstream_changes=True 恢复
+result = rt.resume(
+    flow_v2,
+    "run-42",
+    signals={"approve": {"approved": True, "reviewer": "alice"}},
+    allow_downstream_changes=True,
+)
+assert result == "v2:order:ord-42:alice"
+
+# 已完成 run_id 再次 resume 幂等返回 $flow_result；cancel 幂等返回 False
+assert rt.resume(flow_v2, "run-42") == "v2:order:ord-42:alice"
+assert rt.cancel("run-42") is False
+
+# 对暂停中的 run_id 调用 cancel 返回 True
+try:
+    rt.execute(flow_v1, args=("ord-43",), run_id="run-43")
+except FlowPausedSignal:
+    pass
+assert rt.cancel("run-43") is True
+assert rt.cancel("run-43") is False
+```
+
+---
+
+## 5. 重试策略、核心数据结构与异常体系
+
+### 5.1 `RetryPolicy` 与重试边界
+
+```text
+RetryPolicy(
+    max_attempts: int = 3,
+    backoff_s: float = 0.1,
+    backoff_factor: float = 2.0,
+    max_backoff_s: float = 30.0,
+    max_duration: float | None = None,
+    retry_on: tuple[type[BaseException], ...] = (Exception,),
+    jitter: float = 0.0,
+)
+```
+
+- `@node(timeout=T)` 控制**单次尝试**超时；`RetryPolicy(max_duration=...)` 控制包含退避在内的重试总时限，若下一次退避将超出剩余预算则提前中止，绝不睡进 `NodeTimeoutError`；
+- `InputValidationError` 与同步节点返回协程/awaitable（`SyncAwaitableError`）**硬性不可重试**；
+- `OutputValidationError` 默认 `retryable=False`，仅当显式写入 `retry_on=(OutputValidationError, ...)` 时允许自愈重试。
+
+### 5.2 12 个框架异常与 `ErrorRecord` / `Result[T]` / `PauseToken`
+
+所有 12 个框架异常均继承 `StreamletError(Exception)`，默认 `retryable=False`，共享统一 `__reduce__` 实现跨进程无损 pickle：
+
+| 异常类 | 基类与关键属性 | 典型触发场景 |
+|---|---|---|
+| `StreamletError` | `Exception`，`retryable: bool = False` | 框架统一基类 |
+| `WiringError` | `StreamletError` | 静态拓扑接线、`.out` 歧义/越界、能力不足、可移植性失败、有界并发重入 |
+| `InputValidationError` | `StreamletError` | 节点入参或信号 Pydantic 校验失败（硬性不可重试） |
+| `OutputValidationError` | `StreamletError` | 节点返回值 Pydantic 校验失败（默认不可重试，支持显式 `retry_on` opt-in） |
+| `NodeTimeoutError` | `StreamletError, TimeoutError` | 单次节点尝试超出 `timeout` |
+| `WaitTimeoutError` | `StreamletError, TimeoutError` | `wait` 超过 `deadline_ns`（可被 `Catch` 捕获） |
+| `FlowTimeoutError` | `StreamletError, TimeoutError` | 整条流超出 `flow_timeout` |
+| `RetryExhaustedError` | `StreamletError` | 重试次数或 `max_duration` 耗尽（`__cause__` 保留末次异常） |
+| `ReplayDeterminismError` | `StreamletError` | 恢复时拓扑摘要或已执行前缀分歧 |
+| `RunAlreadyExistsError` | `StreamletError` | 对已存在的 `run_id` 重复 `execute` |
+| `AmbiguousSignalError` | `StreamletError` | 逻辑信号 `key` 匹配到 `>= 2` 个挂起点 |
+| `FlowPausedSignal` | `StreamletError`，`run_id`、`tokens: tuple[PauseToken, ...]` | 顶层非破坏性暂停信号（绝不穿过内部执行栈） |
 
 ```python
 import pickle
+
 from streamlet import (
-    MaxStepsError,
+    ErrorRecord,
+    FlowPausedSignal,
+    InputValidationError,
     NodeTimeoutError,
-    NodeValidationError,
+    OutputValidationError,
+    PauseToken,
     RetryExhaustedError,
-    StreamletError,
-    WiringError,
+    RetryPolicy,
+    node,
 )
 
-timeout_err = NodeTimeoutError("boom", node_name="n", timeout_seconds=1.5, context={"k": "v"})
-assert isinstance(timeout_err, StreamletError) and isinstance(timeout_err, TimeoutError)
-rt_timeout = pickle.loads(pickle.dumps(timeout_err))
-assert rt_timeout.timeout_seconds == 1.5 and rt_timeout.node_name == "n" and rt_timeout.context == {"k": "v"}
+# OutputValidationError 仅在显式列入 retry_on 时重试
+attempts = 0
 
-val_err = NodeValidationError("bad", phase="output", node_name="n")
-rt_val = pickle.loads(pickle.dumps(val_err))
-assert rt_val.phase == "output" and rt_val.retryable is False
 
-for err in (
-    WiringError("w", node_name="n"),
-    RetryExhaustedError("r", node_name="n", attempts=3, last_exception=ValueError("x")),
-    MaxStepsError("m", node_name="n", steps=5, max_steps=4),
-):
-    restored = pickle.loads(pickle.dumps(err))
-    assert type(restored) is type(err) and restored.node_name == "n"
+@node(
+    retry=RetryPolicy(
+        max_attempts=3,
+        backoff_s=0.0,
+        retry_on=(OutputValidationError,),
+    )
+)
+def self_healing_output() -> int:
+    global attempts
+    attempts += 1
+    return "not-an-int" if attempts == 1 else 42  # type: ignore[return-value]
+
+
+assert self_healing_output.run() == 42
+assert attempts == 2
+
+
+# InputValidationError 在入参校验阶段即被拦截且硬性不可重试（不进入函数体）
+input_calls = 0
+
+
+@node(retry=RetryPolicy(max_attempts=3, backoff_s=0.0, retry_on=(Exception,)))
+def strict_int(x: int) -> int:
+    global input_calls
+    input_calls += 1
+    return x
+
+
+try:
+    strict_int.run("bad")
+except InputValidationError as exc:
+    assert exc.retryable is False
+    assert input_calls == 0
+else:
+    raise AssertionError("Expected InputValidationError")
+
+
+# ErrorRecord 跨边界匹配与框架异常无损 pickle
+token = PauseToken(step_path="/s0/wait[ok]", key="ok", created_at_ns=100)
+sig = FlowPausedSignal("r-1", (token,))
+restored = pickle.loads(pickle.dumps(sig))
+assert restored.run_id == "r-1" and restored.tokens == (token,)
+
+rec = ErrorRecord.from_exception(NodeTimeoutError("step timed out"))
+assert rec.matches(NodeTimeoutError, TimeoutError)
+assert not rec.matches(RetryExhaustedError)
 ```
+
+---
+
+## 6. 5 条正交 SPI、白名单 `JsonCodec` 与默认实现
+
+外部后端、持久化、可观测与缓存扩展仅需依赖 `streamlet.spi`（零内核改动、零私有导入）：
+
+| SPI / 组件 | 核心方法与契约 |
+|---|---|
+| `ExecutionBackend` | `capabilities: BackendCapabilities`（`supports_retry`/`supports_timeout`/`event_sourced`/`blocking_wait`/`cross_process`）、`run_node(call, host) -> NodeOutcome`、`run_parallel(branches, *, concurrency)`、`resolve(value)`、`wait_signal(req) -> SignalValue \| SignalPaused`、`shield(fn)`、`now_ns()`、`new_run_id()`、`is_replaying()` |
+| `Checkpointer` | 5 个异步方法：`save_run`、`load_run`、`update_run_status`、`save_step`、`load_steps`（仅持久化纯 JSON-safe 信封） |
+| `Codec` / `JsonCodec` | `bind_scope(schemas, nodes)`、`encode`/`decode`、`encode_expr`/`decode_expr`；严格零 `importlib`，支持 `BaseModel`/白名单 `dataclass`/`Enum`/`datetime`/`UUID`/`Decimal`/`Path`/`Result`/`ErrorRecord`/`PauseToken`/非 `str` 字典键及保留键 `$streamlet` 双射转义 |
+| `Middleware` | `replay_safe: bool` + `async __call__(call: NodeCall, call_next: NextFn) -> NodeOutcome`；在 `event_sourced=True` 后端下拒绝 `replay_safe=False` 中间件 |
+| `EventSink` | `__call__(event: Event) -> Awaitable[None] \| None`；接收 8 种冻结事件（`FlowStarted`/`FlowPaused`/`FlowResumed`/`FlowFinished`/`NodeQueued`/`NodeStarted`/`NodeRetrying`/`NodeFinished`）；无 Sink 或重放态零事件分配，Sink 异常经 `RuntimeWarning` 隔离 |
+| `Plugin` | `configure(builder: RuntimeConfigBuilder)`（`add_middleware`/`add_sink`/`add_resource`/`add_worker_hook`/`set_codec`），`Runtime.__init__` 仅执行一次 |
+| `WorkerEnv` & `run_step_fn` | `streamlet.worker.run_step_fn` / `run_step_fn_sync`（严格零 `anyio`）供本机 `LocalBackend` 与远端 Worker 进程共享，统一挂载 `current_flow()`、`WorkerEnv.hooks` 与 Pydantic 校验 |
+| `LocalBackend` | 内置 `anyio` 默认后端，支持 `default_concurrency`/`leaf_concurrency`/`clock_ns`/`id_factory` 与每 Run 隔离的 `.scoped(...)` |
+
+```python
+import json
+from collections.abc import Mapping
+from contextlib import AbstractContextManager, nullcontext
+from dataclasses import dataclass, replace
+from typing import Any
+
+from streamlet import (
+    Event,
+    FlowContext,
+    FlowFinished,
+    FlowStarted,
+    InMemoryCheckpointer,
+    JsonCodec,
+    NextFn,
+    NodeCall,
+    NodeFinished,
+    NodeOutcome,
+    NodeSpec,
+    Runtime,
+    RuntimeConfigBuilder,
+    WiringError,
+    current_flow,
+    node,
+)
+
+
+@dataclass(frozen=True)
+class MetricTag:
+    team: str
+    code: int
+
+
+class TraceHeaderMiddleware:
+    replay_safe = True
+
+    async def __call__(self, call: NodeCall, call_next: NextFn) -> NodeOutcome:
+        headers = {**call.headers, "x-trace": f"trace:{call.run_id}"}
+        return await call_next(replace(call, headers=headers))
+
+
+class TelemetryPlugin:
+    def __init__(self) -> None:
+        self.events: list[Event] = []
+        self.hook_traces: list[str] = []
+
+    def _worker_hook(
+        self,
+        spec: NodeSpec,
+        ctx: FlowContext,
+        headers: Mapping[str, str],
+    ) -> AbstractContextManager[None]:
+        self.hook_traces.append(f"{spec.name}:{headers.get('x-trace', '')}")
+        return nullcontext()
+
+    def configure(self, builder: RuntimeConfigBuilder) -> None:
+        builder.add_middleware(TraceHeaderMiddleware())
+        builder.add_sink(self.events.append)
+        builder.add_resource("env", "staging")
+        builder.add_worker_hook(self._worker_hook)
+        builder.set_codec(JsonCodec(schemas=(MetricTag,)))
+
+
+@node(id="spi_demo.produce")
+def produce(code: int) -> dict[int, object]:
+    env = current_flow().resource("env")
+    return {
+        1: MetricTag(team=env, code=code),
+        2: {"$streamlet": "literal-user-value"},
+    }
+
+
+plugin = TelemetryPlugin()
+cp = InMemoryCheckpointer()
+rt = Runtime(checkpointer=cp, plugins=(plugin,))
+
+out = rt.execute(produce, args=(200,), run_id="spi-run-1")
+assert out == {
+    1: MetricTag(team="staging", code=200),
+    2: {"$streamlet": "literal-user-value"},
+}
+assert plugin.hook_traces == ["produce:trace:spi-run-1"]
+assert any(isinstance(ev, FlowStarted) for ev in plugin.events)
+assert any(isinstance(ev, NodeFinished) for ev in plugin.events)
+assert any(isinstance(ev, FlowFinished) for ev in plugin.events)
+
+# 验证 JsonCodec 白名单安全边界与纯 JSON 往返
+codec = JsonCodec(schemas=(MetricTag,))
+raw_json = json.dumps(codec.encode(out))
+assert codec.decode(json.loads(raw_json)) == out
+
+untrusted = JsonCodec()
+try:
+    untrusted.decode(json.loads(raw_json))
+except WiringError:
+    pass
+else:
+    raise AssertionError("Expected WiringError for unwhitelisted dataclass")
+```
+
+---
+
+## 相关文档
+
+- [核心架构设计文档（SSOT）](核心架构设计文档.md)
+- [项目快速开始（README）](../README.md)
+- [MIT 许可证](../LICENSE)

@@ -1,267 +1,178 @@
-"""Exception hierarchy for Streamlet v2."""
+"""Framework exception hierarchy and pause token for Streamlet v3.
+
+This L0 base module depends exclusively on the Python standard library and has
+zero internal imports. All 12 framework exceptions derive from
+:class:`StreamletError`, default to ``retryable=False``, and share a unified
+``__reduce__`` implementation for lossless pickling across process boundaries.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any, Literal
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any, TypeVar
 
 __all__ = [
-    "MaxStepsError",
+    "AmbiguousSignalError",
+    "FlowPausedSignal",
+    "FlowTimeoutError",
+    "InputValidationError",
     "NodeTimeoutError",
-    "NodeValidationError",
+    "OutputValidationError",
+    "PauseToken",
+    "ReplayDeterminismError",
     "RetryExhaustedError",
+    "RunAlreadyExistsError",
     "StreamletError",
+    "WaitTimeoutError",
     "WiringError",
 ]
 
+_ErrorT = TypeVar("_ErrorT", bound="StreamletError")
 
-def _reconstruct_streamlet_error(
+
+@dataclass(frozen=True, slots=True)
+class PauseToken:
+    """Immutable token identifying a paused wait point in a workflow run.
+
+    Attributes:
+        step_path: Canonical escaped step path of the paused wait node.
+        key: Logical signal key declared by the wait node.
+        schema_name: Optional display or qualified name of the expected schema.
+        created_at_ns: Creation timestamp in nanoseconds from the backend clock.
+        deadline_ns: Optional absolute timeout deadline in nanoseconds.
+    """
+
+    step_path: str
+    key: str
+    schema_name: str | None = None
+    created_at_ns: int = 0
+    deadline_ns: int | None = None
+
+    def __reduce__(
+        self,
+    ) -> tuple[
+        type[PauseToken],
+        tuple[str, str, str | None, int, int | None],
+    ]:
+        return (
+            type(self),
+            (
+                self.step_path,
+                self.key,
+                self.schema_name,
+                self.created_at_ns,
+                self.deadline_ns,
+            ),
+        )
+
+
+def _reconstruct_error(
     cls: type[StreamletError],
-    message: str,
-    node_name: str | None,
-    context: dict[str, Any],
+    args: tuple[Any, ...],
+    state: dict[str, Any],
 ) -> StreamletError:
-    return cls(message, node_name=node_name, context=context)
-
-
-def _reconstruct_validation_error(
-    cls: type[NodeValidationError],
-    message: str,
-    phase: Literal["input", "output"],
-    validation_error: Any,
-    node_name: str | None,
-    context: dict[str, Any],
-) -> NodeValidationError:
-    return cls(
-        message,
-        phase=phase,
-        validation_error=validation_error,
-        node_name=node_name,
-        context=context,
-    )
-
-
-def _reconstruct_timeout_error(
-    cls: type[NodeTimeoutError],
-    message: str,
-    node_name: str | None,
-    timeout_seconds: float | None,
-    context: dict[str, Any],
-) -> NodeTimeoutError:
-    return cls(
-        message,
-        node_name=node_name,
-        timeout_seconds=timeout_seconds,
-        context=context,
-    )
-
-
-def _reconstruct_retry_exhausted_error(
-    cls: type[RetryExhaustedError],
-    message: str,
-    node_name: str | None,
-    attempts: int | None,
-    last_exception: Exception | None,
-    context: dict[str, Any],
-) -> RetryExhaustedError:
-    return cls(
-        message,
-        node_name=node_name,
-        attempts=attempts,
-        last_exception=last_exception,
-        context=context,
-    )
-
-
-def _reconstruct_max_steps_error(
-    cls: type[MaxStepsError],
-    message: str,
-    node_name: str | None,
-    steps: int | None,
-    max_steps: int | None,
-    context: dict[str, Any],
-) -> MaxStepsError:
-    return cls(
-        message,
-        node_name=node_name,
-        steps=steps,
-        max_steps=max_steps,
-        context=context,
-    )
+    """Reconstruct a pickled :class:`StreamletError` preserving custom state."""
+    exc = cls.__new__(cls)
+    BaseException.__init__(exc, *args)
+    exc.__dict__.update(state)
+    return exc
 
 
 class StreamletError(Exception):
-    """Base exception for all Streamlet framework errors.
+    """Base class for all Streamlet framework exceptions.
 
     Attributes:
-        retryable: Whether retries should attempt recovery by default.
-        node_name: Optional logical name of the node associated with the error.
-        context: Shallow copy of structured diagnostic metadata.
+        retryable: Whether retry policies may retry this error by default.
+            Defaults to ``False`` for all framework exceptions.
     """
 
     retryable: bool = False
 
+    def __new__(cls: type[_ErrorT], *args: Any, **kwargs: Any) -> _ErrorT:
+        """Allocate without forwarding custom kwargs to base ``OSError.__new__``."""
+        return super().__new__(cls)
+
     def __init__(
         self,
-        message: str,
-        node_name: str | None = None,
+        message: str = "",
         *,
-        context: Mapping[str, Any] | None = None,
+        retryable: bool | None = None,
     ) -> None:
-        self.node_name = node_name
-        self.context: dict[str, Any] = dict(context) if context else {}
-        super().__init__(message)
+        BaseException.__init__(self, message)
+        self.retryable = type(self).retryable if retryable is None else retryable
 
-    def _message(self) -> str:
-        return str(self.args[0]) if self.args else ""
-
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (
-            _reconstruct_streamlet_error,
-            (type(self), self._message(), self.node_name, self.context),
-        )
+    def __reduce__(
+        self,
+    ) -> tuple[
+        Callable[
+            [type[StreamletError], tuple[Any, ...], dict[str, Any]],
+            StreamletError,
+        ],
+        tuple[type[StreamletError], tuple[Any, ...], dict[str, Any]],
+    ]:
+        return (_reconstruct_error, (type(self), self.args, dict(self.__dict__)))
 
 
 class WiringError(StreamletError):
-    """Build-time or routing-time dataflow wiring error."""
+    """Raised when static topology, binding, portability, or capability checks fail."""
 
 
-class NodeValidationError(StreamletError):
-    """Pydantic input or output validation failure on a node boundary.
+class InputValidationError(StreamletError):
+    """Raised when node input arguments fail schema validation."""
 
-    Attributes:
-        phase: Validation boundary that failed (``"input"`` or ``"output"``).
-        validation_error: Original validation error instance, when available.
-    """
 
-    def __init__(
-        self,
-        message: str,
-        *,
-        phase: Literal["input", "output"] = "input",
-        validation_error: Any = None,
-        node_name: str | None = None,
-        context: Mapping[str, Any] | None = None,
-    ) -> None:
-        if phase not in ("input", "output"):
-            raise ValueError(f"phase must be 'input' or 'output', got {phase!r}")
-        self.phase: Literal["input", "output"] = phase
-        self.validation_error = validation_error
-        super().__init__(message, node_name=node_name, context=context)
-
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (
-            _reconstruct_validation_error,
-            (
-                type(self),
-                self._message(),
-                self.phase,
-                self.validation_error,
-                self.node_name,
-                self.context,
-            ),
-        )
+class OutputValidationError(StreamletError):
+    """Raised when a node return value fails output schema validation."""
 
 
 class NodeTimeoutError(StreamletError, TimeoutError):
-    """Node execution exceeded its configured timeout budget.
+    """Raised when a single node attempt exceeds its configured timeout."""
 
-    Subclasses both :class:`StreamletError` and built-in :class:`TimeoutError`
-    so callers may catch either base type.
 
-    Attributes:
-        timeout_seconds: Configured timeout budget in seconds, if known.
-    """
+class WaitTimeoutError(StreamletError, TimeoutError):
+    """Raised when a ``wait`` point exceeds its configured deadline."""
 
-    def __init__(
-        self,
-        message: str,
-        node_name: str | None = None,
-        timeout_seconds: float | None = None,
-        *,
-        context: Mapping[str, Any] | None = None,
-    ) -> None:
-        self.timeout_seconds = timeout_seconds
-        super().__init__(message, node_name=node_name, context=context)
 
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (
-            _reconstruct_timeout_error,
-            (
-                type(self),
-                self._message(),
-                self.node_name,
-                self.timeout_seconds,
-                self.context,
-            ),
-        )
+class FlowTimeoutError(StreamletError, TimeoutError):
+    """Raised when an entire workflow run exceeds its ``flow_timeout`` deadline."""
 
 
 class RetryExhaustedError(StreamletError):
-    """Node still failed after exhausting all configured retry attempts.
+    """Raised when a node exhausts its retry attempts or retry duration budget."""
+
+
+class ReplayDeterminismError(StreamletError):
+    """Raised when persisted execution history diverges from workflow topology."""
+
+
+class RunAlreadyExistsError(StreamletError):
+    """Raised when starting a new execution with an already-persisted ``run_id``."""
+
+
+class AmbiguousSignalError(StreamletError):
+    """Raised when a logical signal key matches multiple paused wait points."""
+
+
+class FlowPausedSignal(StreamletError):
+    """Raised at the top level when a workflow run pauses at pending wait points.
 
     Attributes:
-        attempts: Total number of attempts performed.
-        last_exception: Final exception raised on the last attempt, if any.
+        run_id: Identifier of the paused workflow run.
+        tokens: Immutable tuple of pending :class:`PauseToken` instances.
     """
 
     def __init__(
         self,
-        message: str,
-        node_name: str | None = None,
-        attempts: int | None = None,
-        last_exception: Exception | None = None,
+        run_id: str,
+        tokens: Sequence[PauseToken],
+        message: str | None = None,
         *,
-        context: Mapping[str, Any] | None = None,
+        retryable: bool | None = None,
     ) -> None:
-        self.attempts = attempts
-        self.last_exception = last_exception
-        super().__init__(message, node_name=node_name, context=context)
-
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (
-            _reconstruct_retry_exhausted_error,
-            (
-                type(self),
-                self._message(),
-                self.node_name,
-                self.attempts,
-                self.last_exception,
-                self.context,
-            ),
-        )
-
-
-class MaxStepsError(StreamletError):
-    """Loop or dynamic subflow execution exceeded its configured step limit.
-
-    Attributes:
-        steps: Step count observed when the limit was exceeded.
-        max_steps: Configured maximum allowed steps.
-    """
-
-    def __init__(
-        self,
-        message: str,
-        node_name: str | None = None,
-        steps: int | None = None,
-        max_steps: int | None = None,
-        *,
-        context: Mapping[str, Any] | None = None,
-    ) -> None:
-        self.steps = steps
-        self.max_steps = max_steps
-        super().__init__(message, node_name=node_name, context=context)
-
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (
-            _reconstruct_max_steps_error,
-            (
-                type(self),
-                self._message(),
-                self.node_name,
-                self.steps,
-                self.max_steps,
-                self.context,
-            ),
-        )
+        self.run_id = run_id
+        self.tokens: tuple[PauseToken, ...] = tuple(tokens)
+        if message is None:
+            keys = ", ".join(token.key for token in self.tokens)
+            message = f"Flow run {run_id!r} paused waiting for: [{keys}]"
+        super().__init__(message, retryable=retryable)

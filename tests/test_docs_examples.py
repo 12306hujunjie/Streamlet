@@ -1,4 +1,4 @@
-"""自动验证 Markdown 文档中的 Python 示例。"""
+"""Executable verification of all Python code blocks and links in v3 docs."""
 
 from __future__ import annotations
 
@@ -6,152 +6,133 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from urllib.parse import unquote
 
 import pytest
 from markdown_it import MarkdownIt
+from markdown_it.token import Token
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DOC_PATHS = ("README.md", "docs/API参考.md")
-DOC_EXAMPLE_TIMEOUT_SECONDS = 5.0
-PythonExecution = Literal["runnable", "compile-only"]
-
-_DOC_EXAMPLE_RUNNER = """\
-import sys
-
-filename = sys.argv[1]
-line_offset = int(sys.argv[2])
-source = "\\n" * line_offset + sys.stdin.read()
-globals()["__file__"] = filename
-exec(compile(source, filename, "exec", dont_inherit=True), globals())
-"""
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DOC_FILES: tuple[Path, ...] = (
+    REPO_ROOT / "README.md",
+    REPO_ROOT / "docs" / "API参考.md",
+)
 
 
-@dataclass(frozen=True)
-class MarkdownBlock:
-    path: str
-    line: int
-    language: str
-    options: tuple[str, ...]
+@dataclass(frozen=True, slots=True)
+class _CodeBlock:
+    """Single extracted fenced Python code block from a Markdown document."""
+
+    doc_rel: str
+    index: int
+    start_line: int
     code: str
 
 
-def _load_markdown_blocks(path: str) -> list[MarkdownBlock]:
-    content = (PROJECT_ROOT / path).read_text(encoding="utf-8")
-    blocks: list[MarkdownBlock] = []
+def _parse_markdown(text: str) -> list[Token]:
+    """Parse Markdown text with GFM table support enabled."""
+    return MarkdownIt("commonmark").enable("table").parse(text)
 
-    for token in MarkdownIt("commonmark").parse(content):
+
+def _extract_python_blocks(doc_path: Path) -> list[_CodeBlock]:
+    """Extract all fenced ``python`` code blocks from ``doc_path``."""
+    if not doc_path.is_file():
+        return []
+    rel = doc_path.relative_to(REPO_ROOT).as_posix()
+    tokens = _parse_markdown(doc_path.read_text(encoding="utf-8"))
+    blocks: list[_CodeBlock] = []
+    for token in tokens:
         if token.type != "fence":
             continue
-        info = token.info.split()
-        language = info[0] if info else ""
+        info_parts = token.info.strip().split()
+        lang = info_parts[0].lower() if info_parts else ""
+        if lang != "python":
+            continue
+        start_line = (token.map[0] + 1) if token.map else 1
         blocks.append(
-            MarkdownBlock(
-                path=path,
-                line=token.map[0] + 1 if token.map else 1,
-                language=language,
-                options=tuple(info[1:]),
+            _CodeBlock(
+                doc_rel=rel,
+                index=len(blocks) + 1,
+                start_line=start_line,
                 code=token.content,
             )
         )
-
     return blocks
 
 
-def _load_blocks_by_language(language: str) -> list[MarkdownBlock]:
-    return [
-        block
-        for path in DOC_PATHS
-        for block in _load_markdown_blocks(path)
-        if block.language == language
-    ]
+def _iter_link_hrefs(tokens: list[Token]) -> list[str]:
+    """Return every ``href`` from ``link_open`` tokens (including nested inline)."""
+    hrefs: list[str] = []
+    stack: list[Token] = list(reversed(tokens))
+    while stack:
+        token = stack.pop()
+        if token.type == "link_open":
+            href = token.attrGet("href")
+            if isinstance(href, str):
+                hrefs.append(href)
+        if token.children:
+            stack.extend(reversed(token.children))
+    return hrefs
 
 
-def _block_id(block: MarkdownBlock) -> str:
-    return f"{block.path}:{block.line}"
+def _collect_all_blocks() -> list[_CodeBlock]:
+    blocks: list[_CodeBlock] = []
+    for doc_path in DOC_FILES:
+        blocks.extend(_extract_python_blocks(doc_path))
+    return blocks
 
 
-def _python_execution(block: MarkdownBlock) -> PythonExecution:
-    if not block.options:
-        return "runnable"
-    if block.options == ("compile-only",):
-        return "compile-only"
-    raise AssertionError(
-        f"Unsupported Python fence options at {_block_id(block)}: {block.options!r}"
+_ALL_BLOCKS: list[_CodeBlock] = _collect_all_blocks()
+
+
+@pytest.mark.parametrize(
+    "doc_path",
+    DOC_FILES,
+    ids=lambda p: p.relative_to(REPO_ROOT).as_posix(),
+)
+def test_doc_exists_and_has_runnable_python_blocks(doc_path: Path) -> None:
+    assert doc_path.is_file(), f"Missing documentation file: {doc_path}"
+    blocks = _extract_python_blocks(doc_path)
+    assert blocks, f"Expected at least one ```python block in {doc_path}"
+
+
+@pytest.mark.parametrize(
+    "block",
+    _ALL_BLOCKS,
+    ids=lambda b: f"{b.doc_rel}#block{b.index}@L{b.start_line}",
+)
+def test_doc_python_example_runs_cleanly(block: _CodeBlock) -> None:
+    proc = subprocess.run(
+        [sys.executable, "-W", "error", "-c", block.code],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, (
+        f"Doc example failed: {block.doc_rel} block #{block.index} "
+        f"(line {block.start_line})\n"
+        f"--- STDOUT ---\n{proc.stdout}\n"
+        f"--- STDERR ---\n{proc.stderr}"
     )
 
 
-def _compile_example(block: MarkdownBlock) -> None:
-    compile(
-        block.code,
-        f"{block.path}:{block.line}",
-        "exec",
-        dont_inherit=True,
-    )
-
-
-def _output_text(output: str | bytes | None) -> str:
-    if isinstance(output, bytes):
-        return output.decode(errors="replace")
-    return output or ""
-
-
-def _example_failure(
-    block: MarkdownBlock,
-    summary: str,
-    *,
-    stdout: str | bytes | None,
-    stderr: str | bytes | None,
-) -> AssertionError:
-    return AssertionError(
-        f"Markdown example at {_block_id(block)} {summary}\n"
-        f"stdout:\n{_output_text(stdout)}\n"
-        f"stderr:\n{_output_text(stderr)}"
-    )
-
-
-def _execute_example(block: MarkdownBlock) -> None:
-    try:
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-X",
-                "utf8",
-                "-c",
-                _DOC_EXAMPLE_RUNNER,
-                block.path,
-                str(block.line),
-            ],
-            input=block.code,
-            encoding="utf-8",
-            capture_output=True,
-            cwd=PROJECT_ROOT,
-            timeout=DOC_EXAMPLE_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise _example_failure(
-            block,
-            f"timed out after {DOC_EXAMPLE_TIMEOUT_SECONDS:g} seconds",
-            stdout=exc.stdout,
-            stderr=exc.stderr,
-        ) from exc
-
-    if result.returncode != 0:
-        raise _example_failure(
-            block,
-            f"failed with exit code {result.returncode}",
-            stdout=result.stdout,
-            stderr=result.stderr,
-        )
-
-
-PYTHON_BLOCKS = _load_blocks_by_language("python")
-
-
-@pytest.mark.parametrize("block", PYTHON_BLOCKS, ids=_block_id)
-def test_documented_python_block(block: MarkdownBlock) -> None:
-    if _python_execution(block) == "compile-only":
-        _compile_example(block)
-    else:
-        _execute_example(block)
+@pytest.mark.parametrize(
+    "doc_path",
+    DOC_FILES,
+    ids=lambda p: p.relative_to(REPO_ROOT).as_posix(),
+)
+def test_doc_internal_relative_links_resolve(doc_path: Path) -> None:
+    assert doc_path.is_file(), f"Missing documentation file: {doc_path}"
+    tokens = _parse_markdown(doc_path.read_text(encoding="utf-8"))
+    broken: list[str] = []
+    for href in _iter_link_hrefs(tokens):
+        if not href or href.startswith(("#", "http://", "https://", "mailto:")):
+            continue
+        target_part = unquote(href.split("#", 1)[0])
+        if not target_part:
+            continue
+        resolved = (doc_path.parent / target_part).resolve()
+        if not resolved.exists():
+            broken.append(f"{href!r} -> {resolved}")
+    assert not broken, f"Broken relative links in {doc_path}: {broken}"

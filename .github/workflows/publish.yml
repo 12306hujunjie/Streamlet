@@ -39,22 +39,24 @@ jobs:
         with:
           python-version: "3.10"
 
-      - name: Install PDM
-        run: pip install pdm
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
 
       - name: Install dependencies
-        run: pdm install -G dev
+        run: uv sync --locked --dev
 
       - name: Build package
-        run: pdm build
+        run: uv build
 
       - name: Publish to TestPyPI
         if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
-        run: pdm publish --repository testpypi --username __token__ --password ${{ secrets.TEST_PYPI_API_TOKEN }}
+        run: uv publish --publish-url https://test.pypi.org/legacy/ --token "${{ secrets.TEST_PYPI_API_TOKEN }}"
 
       - name: Publish
         if: github.event_name == 'workflow_dispatch' && inputs.target == 'pypi'
-        run: pdm publish --username __token__ --password ${{ secrets.PYPI_API_TOKEN }}
+        run: uv publish --token "${{ secrets.PYPI_API_TOKEN }}"
 
       - name: Upload artifacts to Release
         if: github.event_name == 'release'

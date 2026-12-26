@@ -1,11 +1,16 @@
 [project]
 name = "streamlet-py"
 version = "3.0.0a1"
-description = "A minimal, zero-dependency declarative workflow IR and pluggable microkernel for Python"
+description = "A lightweight declarative algebraic workflow IR and pluggable microkernel for Python"
 authors = [
     {name = "12306hujunjie", email = "545512690@qq.com"},
 ]
-dependencies = []
+dependencies = [
+    "anyio>=4.4.0",
+    "cloudpickle>=3.0.0",
+    "immutables>=0.21",
+    "pydantic>=2.11.7,<3",
+]
 requires-python = ">=3.10"
 readme = "README.md"
 license = {file = "LICENSE"}
@@ -23,9 +28,6 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: System :: Distributed Computing",
 ]
-
-[project.optional-dependencies]
-pydantic = ["pydantic>=2.11.7,<3"]
 
 [project.urls]
 Homepage = "https://github.com/12306hujunjie/Streamlet"
@@ -52,7 +54,6 @@ dev = [
     "pytest-asyncio>=1.1.0",
     "markdown-it-py>=4.2.0",
     "typing-extensions>=4.12.0",
-    "pydantic>=2.11.7,<3",
 ]
 
 # Ruff configuration
@@ -101,6 +102,10 @@ strict = true
 warn_unreachable = true
 warn_unused_configs = true
 show_error_codes = true
+
+[[tool.mypy.overrides]]
+module = ["cloudpickle"]
+ignore_missing_imports = true
 
 # Pytest configuration
 [tool.pytest.ini_options]

@@ -1,6 +1,318 @@
-"""Streamlet v3 declarative algebraic DAG workflow microkernel."""
+"""Streamlet v3 declarative algebraic DAG workflow microkernel.
+
+All public symbols are lazily exported via PEP 562 ``__getattr__`` so importing
+``streamlet`` or its declarative DSL / ``Runtime`` loads strictly Python
+standard-library modules with zero eager ``pydantic`` or ``anyio`` imports.
+"""
 
 from __future__ import annotations
 
+import importlib
+from typing import TYPE_CHECKING, Any, Final
+
 __version__ = "3.0.0a1"
-__all__: list[str] = ["__version__"]
+
+if TYPE_CHECKING:
+    from streamlet.ast import (
+        Bind,
+        Catch,
+        Error,
+        Expr,
+        ExprDescriptor,
+        Loop,
+        Map,
+        Named,
+        NodeExpr,
+        NodeSpec,
+        OutputRef,
+        Par,
+        RetryPolicy,
+        Route,
+        Safe,
+        Seq,
+        StepPath,
+        Wait,
+        topology_digest,
+        walk_expr,
+    )
+    from streamlet.checkpointer import InMemoryCheckpointer
+    from streamlet.codec import JsonCodec
+    from streamlet.context import FlowContext, NodeContext, current_flow
+    from streamlet.dsl import Flow, Node, loop, named, node, par, safe, wait
+    from streamlet.exceptions import (
+        AmbiguousSignalError,
+        FlowPausedSignal,
+        FlowTimeoutError,
+        InputValidationError,
+        NodeTimeoutError,
+        OutputValidationError,
+        PauseToken,
+        ReplayDeterminismError,
+        RetryExhaustedError,
+        RunAlreadyExistsError,
+        StreamletError,
+        WaitTimeoutError,
+        WiringError,
+    )
+    from streamlet.local_backend import LocalBackend
+    from streamlet.mermaid import render_mermaid
+    from streamlet.runtime import Runtime, current_runtime
+    from streamlet.spi import (
+        UNSET,
+        BackendCapabilities,
+        Checkpointer,
+        Codec,
+        ErrorRecord,
+        Event,
+        EventSink,
+        ExecutionBackend,
+        ExecutionHost,
+        FlowFinished,
+        FlowPaused,
+        FlowResumed,
+        FlowStarted,
+        FlowStatus,
+        Middleware,
+        NextFn,
+        NodeCall,
+        NodeFinished,
+        NodeOutcome,
+        NodeQueued,
+        NodeRetrying,
+        NodeStarted,
+        NodeStatus,
+        Plugin,
+        Result,
+        RunRecord,
+        RuntimeConfigBuilder,
+        SignalPaused,
+        SignalRequest,
+        SignalResult,
+        SignalValue,
+        StepRecord,
+        WorkerEnv,
+        WorkerEnvBuilder,
+        WorkerHook,
+    )
+    from streamlet.validator import (
+        CompiledFlow,
+        PipeMode,
+        ResolvedRef,
+        check_backend_capabilities,
+        compile_flow,
+        validate_portable,
+    )
+
+_LAZY_EXPORTS: Final[dict[str, tuple[str, str]]] = {
+    # L0 exceptions
+    "AmbiguousSignalError": ("exceptions", "AmbiguousSignalError"),
+    "FlowPausedSignal": ("exceptions", "FlowPausedSignal"),
+    "FlowTimeoutError": ("exceptions", "FlowTimeoutError"),
+    "InputValidationError": ("exceptions", "InputValidationError"),
+    "NodeTimeoutError": ("exceptions", "NodeTimeoutError"),
+    "OutputValidationError": ("exceptions", "OutputValidationError"),
+    "PauseToken": ("exceptions", "PauseToken"),
+    "ReplayDeterminismError": ("exceptions", "ReplayDeterminismError"),
+    "RetryExhaustedError": ("exceptions", "RetryExhaustedError"),
+    "RunAlreadyExistsError": ("exceptions", "RunAlreadyExistsError"),
+    "StreamletError": ("exceptions", "StreamletError"),
+    "WaitTimeoutError": ("exceptions", "WaitTimeoutError"),
+    "WiringError": ("exceptions", "WiringError"),
+    # L1 context
+    "FlowContext": ("context", "FlowContext"),
+    "NodeContext": ("context", "NodeContext"),
+    "current_flow": ("context", "current_flow"),
+    # L1 ast
+    "Bind": ("ast", "Bind"),
+    "Catch": ("ast", "Catch"),
+    "Error": ("ast", "Error"),
+    "Expr": ("ast", "Expr"),
+    "ExprDescriptor": ("ast", "ExprDescriptor"),
+    "Loop": ("ast", "Loop"),
+    "Map": ("ast", "Map"),
+    "Named": ("ast", "Named"),
+    "NodeExpr": ("ast", "NodeExpr"),
+    "NodeSpec": ("ast", "NodeSpec"),
+    "OutputRef": ("ast", "OutputRef"),
+    "Par": ("ast", "Par"),
+    "RetryPolicy": ("ast", "RetryPolicy"),
+    "Route": ("ast", "Route"),
+    "Safe": ("ast", "Safe"),
+    "Seq": ("ast", "Seq"),
+    "StepPath": ("ast", "StepPath"),
+    "Wait": ("ast", "Wait"),
+    "topology_digest": ("ast", "topology_digest"),
+    "walk_expr": ("ast", "walk_expr"),
+    # L1 mermaid
+    "render_mermaid": ("mermaid", "render_mermaid"),
+    # L1 spi
+    "UNSET": ("spi", "UNSET"),
+    "BackendCapabilities": ("spi", "BackendCapabilities"),
+    "Checkpointer": ("spi", "Checkpointer"),
+    "Codec": ("spi", "Codec"),
+    "ErrorRecord": ("spi", "ErrorRecord"),
+    "Event": ("spi", "Event"),
+    "EventSink": ("spi", "EventSink"),
+    "ExecutionBackend": ("spi", "ExecutionBackend"),
+    "ExecutionHost": ("spi", "ExecutionHost"),
+    "FlowFinished": ("spi", "FlowFinished"),
+    "FlowPaused": ("spi", "FlowPaused"),
+    "FlowResumed": ("spi", "FlowResumed"),
+    "FlowStarted": ("spi", "FlowStarted"),
+    "FlowStatus": ("spi", "FlowStatus"),
+    "Middleware": ("spi", "Middleware"),
+    "NextFn": ("spi", "NextFn"),
+    "NodeCall": ("spi", "NodeCall"),
+    "NodeFinished": ("spi", "NodeFinished"),
+    "NodeOutcome": ("spi", "NodeOutcome"),
+    "NodeQueued": ("spi", "NodeQueued"),
+    "NodeRetrying": ("spi", "NodeRetrying"),
+    "NodeStarted": ("spi", "NodeStarted"),
+    "NodeStatus": ("spi", "NodeStatus"),
+    "Plugin": ("spi", "Plugin"),
+    "Result": ("spi", "Result"),
+    "RunRecord": ("spi", "RunRecord"),
+    "RuntimeConfigBuilder": ("spi", "RuntimeConfigBuilder"),
+    "SignalPaused": ("spi", "SignalPaused"),
+    "SignalRequest": ("spi", "SignalRequest"),
+    "SignalResult": ("spi", "SignalResult"),
+    "SignalValue": ("spi", "SignalValue"),
+    "StepRecord": ("spi", "StepRecord"),
+    "WorkerEnv": ("spi", "WorkerEnv"),
+    "WorkerEnvBuilder": ("spi", "WorkerEnvBuilder"),
+    "WorkerHook": ("spi", "WorkerHook"),
+    # L1 validator
+    "CompiledFlow": ("validator", "CompiledFlow"),
+    "PipeMode": ("validator", "PipeMode"),
+    "ResolvedRef": ("validator", "ResolvedRef"),
+    "check_backend_capabilities": ("validator", "check_backend_capabilities"),
+    "compile_flow": ("validator", "compile_flow"),
+    "validate_portable": ("validator", "validate_portable"),
+    # L2 defaults (loaded strictly on attribute access)
+    "InMemoryCheckpointer": ("checkpointer", "InMemoryCheckpointer"),
+    "JsonCodec": ("codec", "JsonCodec"),
+    "LocalBackend": ("local_backend", "LocalBackend"),
+    # L3 runtime & dsl
+    "Runtime": ("runtime", "Runtime"),
+    "current_runtime": ("runtime", "current_runtime"),
+    "Flow": ("dsl", "Flow"),
+    "Node": ("dsl", "Node"),
+    "loop": ("dsl", "loop"),
+    "named": ("dsl", "named"),
+    "node": ("dsl", "node"),
+    "par": ("dsl", "par"),
+    "safe": ("dsl", "safe"),
+    "wait": ("dsl", "wait"),
+}
+
+__all__: list[str] = [
+    "UNSET",
+    "AmbiguousSignalError",
+    "BackendCapabilities",
+    "Bind",
+    "Catch",
+    "Checkpointer",
+    "Codec",
+    "CompiledFlow",
+    "Error",
+    "ErrorRecord",
+    "Event",
+    "EventSink",
+    "ExecutionBackend",
+    "ExecutionHost",
+    "Expr",
+    "ExprDescriptor",
+    "Flow",
+    "FlowContext",
+    "FlowFinished",
+    "FlowPaused",
+    "FlowPausedSignal",
+    "FlowResumed",
+    "FlowStarted",
+    "FlowStatus",
+    "FlowTimeoutError",
+    "InMemoryCheckpointer",
+    "InputValidationError",
+    "JsonCodec",
+    "LocalBackend",
+    "Loop",
+    "Map",
+    "Middleware",
+    "Named",
+    "NextFn",
+    "Node",
+    "NodeCall",
+    "NodeContext",
+    "NodeExpr",
+    "NodeFinished",
+    "NodeOutcome",
+    "NodeQueued",
+    "NodeRetrying",
+    "NodeSpec",
+    "NodeStarted",
+    "NodeStatus",
+    "NodeTimeoutError",
+    "OutputRef",
+    "OutputValidationError",
+    "Par",
+    "PauseToken",
+    "PipeMode",
+    "Plugin",
+    "ReplayDeterminismError",
+    "ResolvedRef",
+    "Result",
+    "RetryExhaustedError",
+    "RetryPolicy",
+    "Route",
+    "RunAlreadyExistsError",
+    "RunRecord",
+    "Runtime",
+    "RuntimeConfigBuilder",
+    "Safe",
+    "Seq",
+    "SignalPaused",
+    "SignalRequest",
+    "SignalResult",
+    "SignalValue",
+    "StepPath",
+    "StepRecord",
+    "StreamletError",
+    "Wait",
+    "WaitTimeoutError",
+    "WiringError",
+    "WorkerEnv",
+    "WorkerEnvBuilder",
+    "WorkerHook",
+    "__version__",
+    "check_backend_capabilities",
+    "compile_flow",
+    "current_flow",
+    "current_runtime",
+    "loop",
+    "named",
+    "node",
+    "par",
+    "render_mermaid",
+    "safe",
+    "topology_digest",
+    "validate_portable",
+    "wait",
+    "walk_expr",
+]
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily resolve and cache top-level exports via PEP 562."""
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    module = importlib.import_module(f"streamlet.{module_name}")
+    value = getattr(module, attr_name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    """Return sorted list of public and cached module attributes."""
+    return sorted(set(globals()) | set(__all__))

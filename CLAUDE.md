@@ -58,5 +58,5 @@ uv build                                          # 验证打包（提交前清�
 
 ## 文档 SSOT 规则
 
-- 核心设计契约文档：[docs/核心架构设计文档.md](docs/核心架构设计文档.md)；公开接口参考：[docs/API参考.md](docs/API参考.md)。
-- `tests/test_docs_examples.py` 自动执行 `README.md`、`docs/API参考.md` 与 `docs/核心架构设计文档.md` 中所有 ```` ```python ```` 代码块（纯签名说明块统一使用 ```` ```signature ````）。修改文档后务必运行 `uv run --frozen pytest tests/test_docs_examples.py`。
+- 核心设计契约文档：[docs/核心架构设计文档.md](docs/核心架构设计文档.md)；公开接口参考：[docs/API参考.md](docs/API参考.md)；扩展插件实战：[docs/插件开发指南.md](docs/插件开发指南.md)。
+- `tests/test_docs_examples.py` 自动执行 `README.md`、`docs/API参考.md`、`docs/插件开发指南.md` 与 `docs/核心架构设计文档.md` 中所有 ```` ```python ```` 代码块（纯签名说明块统一使用 ```` ```signature ````）。修改文档后务必运行 `uv run --frozen pytest tests/test_docs_examples.py`。

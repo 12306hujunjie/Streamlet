@@ -12,7 +12,12 @@ import pytest
 from markdown_it import MarkdownIt
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DOC_PATHS = ("README.md", "docs/API参考.md", "docs/核心架构设计文档.md")
+DOC_PATHS = (
+    "README.md",
+    "docs/API参考.md",
+    "docs/插件开发指南.md",
+    "docs/核心架构设计文档.md",
+)
 DOC_EXAMPLE_TIMEOUT_SECONDS = 10.0
 PythonExecution = Literal["runnable", "compile-only"]
 

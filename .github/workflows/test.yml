@@ -34,41 +34,64 @@ jobs:
       with:
         python-version: ${{ matrix.python-version }}
 
-    - name: Install PDM
-      run: |
-        python -m pip install --upgrade pip
-        pip install pdm
-
-    - name: Cache PDM dependencies
-      uses: actions/cache@v4
+    - name: Set up uv
+      uses: astral-sh/setup-uv@v5
       with:
-        path: |
-          ~/.cache/pdm
-          .venv
-        key: ${{ runner.os }}-pdm-${{ matrix.python-version }}-${{ hashFiles('pdm.lock') }}
-        restore-keys: |
-          ${{ runner.os }}-pdm-${{ matrix.python-version }}-
+        enable-cache: true
+        cache-dependency-glob: "uv.lock"
 
     - name: Check lockfile
-      run: pdm lock --check
+      run: uv lock --check
 
-    - name: Install dependencies
+    - name: Sync dependencies
+      run: uv sync --frozen --group dev --extra pydantic
+
+    - name: Verify zero third-party core dependencies
       run: |
-        pdm sync -G dev --clean
+        uv run --frozen --no-dev --isolated python -W error -c '
+        import sys
+        try:
+            import pydantic  # noqa: F401
+        except ImportError:
+            pass
+        else:
+            raise AssertionError("pydantic must not be installed in core isolated env")
+        stdlib = set(sys.stdlib_module_names) | set(sys.builtin_module_names)
+        for mod in (
+            "streamlet", "streamlet.exceptions", "streamlet.ir", "streamlet.context",
+            "streamlet.compiler", "streamlet.spi", "streamlet.mermaid",
+            "streamlet.runner", "streamlet.plugins", "streamlet.runtime", "streamlet.dsl",
+        ):
+            __import__(mod)
+        third_party = [
+            name for name, m in sys.modules.items()
+            if name.split(".")[0] not in stdlib
+            and name.split(".")[0] != "streamlet"
+            and not name.startswith("_")
+            and any(k in (getattr(m, "__file__", "") or "") for k in ("site-packages", "dist-packages"))
+        ]
+        assert not third_party, f"Non-stdlib modules loaded: {third_party}"
+        from streamlet import node
+        @node
+        def inc(x: int) -> int:
+            return x + 1
+        assert (inc >> inc).run(1) == 3
+        '
 
     - name: Run quality gates
       run: |
-        pdm run ruff check src/ tests/
-        pdm run ruff format --check src/ tests/
-        pdm run mypy src/streamlet/ tests/typecheck/
-        pdm run bandit -r src/
+        uv run --frozen ruff check src/ tests/
+        uv run --frozen ruff format --check src/ tests/
+        uv run --frozen mypy src/streamlet/ tests/typecheck/
+        uv run --frozen bandit -r src/
 
     - name: Run tests with pytest
       run: |
         mkdir -p reports
-        pdm run pytest tests/ \
+        uv run --frozen pytest tests/ \
           --verbose \
-          --cov=src/streamlet \
+          --cov=streamlet \
+          --cov-branch \
           --cov-report=xml \
           --cov-report=html \
           --cov-report=term-missing \
@@ -89,7 +112,9 @@ jobs:
 
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@v5
-      if: matrix.python-version == '3.10'
+      if: >-
+        matrix.python-version == '3.10'
+        && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
       with:
         files: ./coverage.xml
         flags: unittests
@@ -101,7 +126,9 @@ jobs:
 
     - name: Publish test results
       uses: EnricoMi/publish-unit-test-result-action@v2
-      if: always()
+      if: >-
+        always()
+        && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
       with:
         files: reports/junit.xml
         check_name: "Unit Test Results (Python ${{ matrix.python-version }})"

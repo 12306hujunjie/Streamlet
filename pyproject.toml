@@ -1,20 +1,17 @@
 [project]
 name = "streamlet-py"
-version = "2.0.0b1"
-description = "A powerful Python framework for building declarative, concurrent data processing workflows"
+version = "3.0.0a1"
+description = "A minimal, zero-dependency declarative workflow IR and pluggable microkernel for Python"
 authors = [
     {name = "12306hujunjie", email = "545512690@qq.com"},
 ]
-dependencies = [
-    "pydantic>=2.11.7",
-    "tenacity>=9.0.0",
-]
+dependencies = []
 requires-python = ">=3.10"
 readme = "README.md"
 license = {file = "LICENSE"}
-keywords = ["workflow", "data-processing", "concurrent", "declarative", "pipeline"]
+keywords = ["workflow", "dag", "async", "declarative", "pipeline", "microkernel"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
@@ -27,16 +24,21 @@ classifiers = [
     "Topic :: System :: Distributed Computing",
 ]
 
+[project.optional-dependencies]
+pydantic = ["pydantic>=2.11.7,<3"]
+
 [project.urls]
 Homepage = "https://github.com/12306hujunjie/Streamlet"
 Repository = "https://github.com/12306hujunjie/Streamlet"
-Documentation = "https://github.com/12306hujunjie/Streamlet/blob/main/docs/API参考.md"
+Documentation = "https://github.com/12306hujunjie/Streamlet/blob/main/docs/%E6%A0%B8%E5%BF%83%E6%9E%B6%E6%9E%84%E8%AE%BE%E8%AE%A1%E6%96%87%E6%A1%A3.md"
 "Bug Tracker" = "https://github.com/12306hujunjie/Streamlet/issues"
 
 [build-system]
-requires = ["pdm-backend"]
-build-backend = "pdm.backend"
+requires = ["hatchling"]
+build-backend = "hatchling.build"
 
+[tool.hatch.build.targets.wheel]
+packages = ["src/streamlet"]
 
 [dependency-groups]
 dev = [
@@ -50,6 +52,7 @@ dev = [
     "pytest-asyncio>=1.1.0",
     "markdown-it-py>=4.2.0",
     "typing-extensions>=4.12.0",
+    "pydantic>=2.11.7,<3",
 ]
 
 # Ruff configuration
@@ -108,7 +111,7 @@ testpaths = ["tests"]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
-addopts = "-v --tb=short"
+addopts = "-v --tb=short -W error"
 
 # Coverage configuration
 [tool.coverage.run]
@@ -122,6 +125,3 @@ precision = 2
 [tool.bandit]
 skips = ["B101"]  # Skip assert_used test
 exclude_dirs = ["tests"]
-
-[tool.pdm]
-distribution = true

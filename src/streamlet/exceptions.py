@@ -1,13 +1,12 @@
-"""Exception and control-flow signal hierarchy for Streamlet v3 (L0, pure stdlib)."""
+"""Exception and control-flow signal hierarchy for Streamlet v3."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import Any
 
 __all__ = [
     "FlowControlSignal",
-    "FlowControlSignalGroup",
     "FlowTimeoutError",
     "InputValidationError",
     "NodeTimeoutError",
@@ -26,7 +25,7 @@ def _reconstruct_error(
 
 
 class FlowControlSignal(BaseException):
-    """Non-error control-flow signal (e.g. HITL suspend) bypassing Catch/Safe."""
+    """Non-error control-flow signal (e.g. HITL suspend) bypassing Catch/Safe/Retry."""
 
     def __init__(
         self, message: str = "", *, step_path: str | None = None, payload: Any = None
@@ -41,24 +40,6 @@ class FlowControlSignal(BaseException):
     def __reduce__(self) -> tuple[Any, ...]:
         msg = str(self.args[0]) if self.args else ""
         return (_reconstruct_error, (type(self), msg, self._reduce_kwargs()))
-
-
-class FlowControlSignalGroup(FlowControlSignal):
-    """Aggregates multiple concurrent :class:`FlowControlSignal`s from Par/Map."""
-
-    def __init__(
-        self,
-        message: str = "",
-        *,
-        signals: Sequence[FlowControlSignal] = (),
-        step_path: str | None = None,
-        payload: Any = None,
-    ) -> None:
-        self.signals: tuple[FlowControlSignal, ...] = tuple(signals)
-        super().__init__(message, step_path=step_path, payload=payload)
-
-    def _reduce_kwargs(self) -> dict[str, Any]:
-        return {**super()._reduce_kwargs(), "signals": self.signals}
 
 
 class StreamletError(Exception):

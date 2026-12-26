@@ -8,9 +8,9 @@ from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
 from typing import Any, Generic, Literal, ParamSpec, Protocol, TypeVar, cast, overload
 
 from streamlet import ir
-from streamlet.compiler import CompiledFlow, compile_flow, validate_portable
+from streamlet.compiler import CompiledFlow, compile_flow
 from streamlet.exceptions import WiringError
-from streamlet.ir import EMPTY_MAPPING, Expr, NodeSpec, OutputRef, RetryPolicy
+from streamlet.ir import EMPTY_MAP, Expr, NodeSpec, OutputRef, RetryPolicy
 from streamlet.mermaid import render_mermaid
 from streamlet.runtime import current_runtime
 from streamlet.spi import Result
@@ -131,12 +131,9 @@ class Flow(Generic[OutT_co]):
         """Declaratively bind arguments onto this workflow's entry layer."""
         return Flow(ir.Bind(self._expr, args=args, kwargs=kwargs))
 
-    def compile(self, *, portable: bool = False) -> CompiledFlow:
+    def compile(self) -> CompiledFlow:
         """Statically compile and validate this flow into a :class:`CompiledFlow`."""
-        compiled = compile_flow(self._expr)
-        if portable:
-            validate_portable(compiled)
-        return compiled
+        return compile_flow(self._expr)
 
     def to_mermaid(self, *, direction: str = "LR") -> str:
         """Render this workflow as a deterministic Mermaid flowchart."""
@@ -227,21 +224,6 @@ def _validate_callable(fn: Any) -> None:
         raise WiringError(f"@node does not support generator function {fn!r}")
 
 
-def _extract_callable_ref(fn: Any) -> tuple[str, str] | None:
-    if inspect.ismethod(fn):
-        return None
-    module = getattr(fn, "__module__", None)
-    qualname = getattr(fn, "__qualname__", None)
-    if (
-        isinstance(module, str)
-        and isinstance(qualname, str)
-        and "<locals>" not in qualname
-        and "<lambda>" not in qualname
-    ):
-        return (module, qualname)
-    return None
-
-
 @overload
 def node(fn: Callable[P, Coroutine[Any, Any, Flow[R]]], /) -> Node[P, R]: ...
 
@@ -321,8 +303,7 @@ def node(
             retry=retry_policy,
             timeout_s=timeout,
             void=void,
-            meta=ir.freeze_mapping(meta),
-            callable_ref=_extract_callable_ref(target),
+            meta=EMPTY_MAP if meta is None else meta,
         )
         return Node(spec)
 
@@ -394,7 +375,7 @@ def ext(
     child_pipe: Literal["inherit", "single", "empty"] = "inherit",
 ) -> Flow[Any]:
     """Construct a custom extension :class:`Flow` backed by :class:`ExtExpr`."""
-    resolved_config = EMPTY_MAPPING if config is None else config
+    resolved_config = EMPTY_MAP if config is None else config
     child_exprs = tuple(_coerce_expr(child) for child in children)
     return Flow(
         ir.ExtExpr(

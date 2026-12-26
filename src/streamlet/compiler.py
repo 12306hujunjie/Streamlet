@@ -1,9 +1,8 @@
-"""Zero-reflection static Flow IR compiler and portability checker."""
+"""Zero-reflection static Flow IR compiler."""
 
 from __future__ import annotations
 
 import inspect
-import pickle  # nosec B403
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -19,7 +18,6 @@ __all__ = [
     "ResolvedRef",
     "compile_flow",
     "to_static_path",
-    "validate_portable",
 ]
 
 
@@ -43,7 +41,7 @@ class ResolvedRef:
 
 @dataclass(frozen=True, slots=True)
 class CompiledFlow:
-    """Frozen, pickle-safe compilation artifact consumed by runners and compilers."""
+    """Frozen, serializable compilation artifact consumed by runners and compilers."""
 
     expr: Expr
     topology_digest: str
@@ -52,9 +50,12 @@ class CompiledFlow:
     loop_repeat_modes: Mapping[tuple[StepPath, StepPath], PipeMode]
     resolved_refs: Mapping[StepPath, ResolvedRef]
     retained_paths: frozenset[StepPath]
-    entry_paths: frozenset[StepPath]
     ext_kinds: frozenset[str]
-    tags: frozenset[str]
+
+    @property
+    def tags(self) -> frozenset[str]:
+        """Union of all capability tags declared across compiled node specs."""
+        return frozenset(tag for spec in self.node_specs.values() for tag in spec.tags)
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,7 +71,7 @@ _PIPE_SINGLE: Final[_PipeShape] = _PipeShape(kind="single", arity=1)
 @dataclass(frozen=True, slots=True)
 class _PendingBind:
     args: tuple[Any, ...] = ()
-    kwargs: Mapping[str, Any] = ir.EMPTY_MAPPING
+    kwargs: Mapping[str, Any] = ir.EMPTY_MAP
 
     @property
     def is_empty(self) -> bool:
@@ -97,7 +98,6 @@ class _CompileContext:
     pending_bind: _PendingBind
     visible: Mapping[int, _Binding]
     in_catch_fallback: bool
-    repeat_loop_path: StepPath | None = None
     bind_depth: int = 0
 
     def step(self, *segments: str, **updates: Any) -> _CompileContext:
@@ -119,9 +119,7 @@ class _CompileState:
         default_factory=dict
     )
     resolved_refs: dict[StepPath, ResolvedRef] = field(default_factory=dict)
-    entry_paths: set[StepPath] = field(default_factory=set)
     ext_kinds: set[str] = field(default_factory=set)
-    tags: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,8 +294,8 @@ def _merge_bind(outer: _PendingBind, inner: ir.Bind) -> _PendingBind:
     )
 
 
-def _require_no_bind(expr: Expr, ctx: _CompileContext) -> None:
-    if not ctx.pending_bind.is_empty:
+def _require_no_bind(expr: Expr, pending_bind: _PendingBind) -> None:
+    if not pending_bind.is_empty:
         raise WiringError(f"Bind cannot bind onto {type(expr).__name__} entry layer")
 
 
@@ -309,7 +307,6 @@ def _register_spec(spec: NodeSpec, state: _CompileState) -> None:
             node_name=spec.name,
         )
     state.node_specs[spec.id] = spec
-    state.tags.update(spec.tags)
 
 
 def _compile_node(
@@ -326,13 +323,8 @@ def _compile_node(
     else:
         min_pos, max_pos = _remaining_arity(signature, spec, ctx.pending_bind)
         mode = _select_pipe_mode(spec, ctx.pipe, min_pos, max_pos)
-    if ctx.repeat_loop_path is not None:
-        state.loop_repeat_modes[(ctx.repeat_loop_path, leaf_static)] = mode
-    else:
-        _register_spec(spec, state)
-        state.pipe_modes[leaf_static] = mode
-        if ctx.is_entry:
-            state.entry_paths.add(leaf_static)
+    _register_spec(spec, state)
+    state.pipe_modes[leaf_static] = mode
     output_shape = _PIPE_EMPTY if spec.void else _PIPE_SINGLE
     binding = _Binding(
         target_static_path=leaf_static,
@@ -345,12 +337,11 @@ def _compile_node(
 def _compile_bind(
     expr: ir.Bind, ctx: _CompileContext, state: _CompileState
 ) -> _CompileResult:
-    if ctx.repeat_loop_path is None:
-        prefix = (*ctx.static_path, *("$bind",) * ctx.bind_depth)
-        for index, arg in enumerate(expr.args):
-            _check_bound_value(arg, (*prefix, f"$arg[{index}]"), ctx, state)
-        for key, value in expr.kwargs.items():
-            _check_bound_value(value, (*prefix, f"$kw[{key}]"), ctx, state)
+    prefix = (*ctx.static_path, *("$bind",) * ctx.bind_depth)
+    for index, arg in enumerate(expr.args):
+        _check_bound_value(arg, (*prefix, f"$arg[{index}]"), ctx, state)
+    for key, value in expr.kwargs.items():
+        _check_bound_value(value, (*prefix, f"$kw[{key}]"), ctx, state)
     inner_ctx = replace(
         ctx,
         pending_bind=_merge_bind(ctx.pending_bind, expr),
@@ -386,8 +377,6 @@ def _compile_seq(
         visible.update(result.exported)
         exported.update(result.exported)
         pipe = result.output
-        if ctx.repeat_loop_path is not None:
-            break
     return _CompileResult(output=pipe, exported=exported)
 
 
@@ -407,32 +396,29 @@ def _compile_par(
 def _compile_map(
     expr: ir.Map, ctx: _CompileContext, state: _CompileState
 ) -> _CompileResult:
-    _require_no_bind(expr, ctx)
+    _require_no_bind(expr, ctx.pending_bind)
     if not ctx.is_entry and ctx.pipe.kind == "empty":
         raise WiringError("Map requires an iterable input, but upstream cleared pipe")
-    if ctx.repeat_loop_path is None:
-        body_ctx = _CompileContext(
-            static_path=(*ctx.static_path, ir.PATH_MAP_WILDCARD),
-            rel_path=(),
-            scope_depth=ctx.scope_depth + 1,
-            is_entry=False,
-            pipe=_PIPE_SINGLE,
-            pending_bind=_NO_BIND,
-            visible=ctx.visible,
-            in_catch_fallback=ctx.in_catch_fallback,
-        )
-        _compile_expr(expr.body, body_ctx, state)
+    body_ctx = _CompileContext(
+        static_path=(*ctx.static_path, ir.PATH_MAP_WILDCARD),
+        rel_path=(),
+        scope_depth=ctx.scope_depth + 1,
+        is_entry=False,
+        pipe=_PIPE_SINGLE,
+        pending_bind=_NO_BIND,
+        visible=ctx.visible,
+        in_catch_fallback=ctx.in_catch_fallback,
+    )
+    _compile_expr(expr.body, body_ctx, state)
     return _CompileResult(output=_PIPE_SINGLE, exported={})
 
 
 def _compile_route(
     expr: ir.Route, ctx: _CompileContext, state: _CompileState
 ) -> _CompileResult:
-    _require_no_bind(expr, ctx)
+    _require_no_bind(expr, ctx.pending_bind)
     if not ctx.is_entry and ctx.pipe.kind == "empty":
         raise WiringError("Route requires a route key, but upstream cleared pipe")
-    if ctx.repeat_loop_path is not None:
-        return _CompileResult(output=_PIPE_SINGLE, exported={})
     branch_base = replace(
         ctx,
         is_entry=False,
@@ -457,7 +443,7 @@ def _compile_route(
 def _compile_catch(
     expr: ir.Catch, ctx: _CompileContext, state: _CompileState
 ) -> _CompileResult:
-    _require_no_bind(expr, ctx)
+    _require_no_bind(expr, ctx.pending_bind)
     primary_res = _compile_expr(expr.primary, ctx.step(ir.PATH_CATCH_TRY), state)
     outputs = [primary_res.output]
     fallback_ctx = replace(
@@ -486,6 +472,167 @@ def _compile_safe(
     return _CompileResult(output=_PIPE_SINGLE, exported={})
 
 
+def _repeat_entry_node(
+    expr: ir.NodeExpr,
+    static_path: StepPath,
+    pipe: _PipeShape,
+    pending_bind: _PendingBind,
+    loop_path: StepPath,
+    out_modes: dict[tuple[StepPath, StepPath], PipeMode],
+) -> None:
+    spec = expr.spec
+    leaf_static = (*static_path, ir.node_segment(spec.name))
+    min_pos, max_pos = _remaining_arity(
+        ir.inspect_signature(spec.fn), spec, pending_bind
+    )
+    out_modes[(loop_path, leaf_static)] = _select_pipe_mode(
+        spec, pipe, min_pos, max_pos
+    )
+
+
+def _repeat_entry_par(
+    expr: ir.Par,
+    static_path: StepPath,
+    pipe: _PipeShape,
+    pending_bind: _PendingBind,
+    loop_path: StepPath,
+    out_modes: dict[tuple[StepPath, StepPath], PipeMode],
+) -> None:
+    for index, branch in enumerate(expr.branches):
+        _compile_loop_repeat_entry(
+            branch,
+            (*static_path, ir.par_segment(index)),
+            pipe,
+            pending_bind,
+            loop_path,
+            out_modes,
+        )
+
+
+def _repeat_entry_catch(
+    expr: ir.Catch,
+    static_path: StepPath,
+    pipe: _PipeShape,
+    pending_bind: _PendingBind,
+    loop_path: StepPath,
+    out_modes: dict[tuple[StepPath, StepPath], PipeMode],
+) -> None:
+    _require_no_bind(expr, pending_bind)
+    _compile_loop_repeat_entry(
+        expr.primary,
+        (*static_path, ir.PATH_CATCH_TRY),
+        pipe,
+        _NO_BIND,
+        loop_path,
+        out_modes,
+    )
+    for index, (_, handler) in enumerate(expr.handlers):
+        _compile_loop_repeat_entry(
+            handler,
+            (*static_path, ir.catch_handler_segment(index)),
+            pipe,
+            _NO_BIND,
+            loop_path,
+            out_modes,
+        )
+    if expr.default is not None:
+        _compile_loop_repeat_entry(
+            expr.default,
+            (*static_path, ir.PATH_CATCH_DEFAULT),
+            pipe,
+            _NO_BIND,
+            loop_path,
+            out_modes,
+        )
+
+
+def _repeat_entry_require_input(
+    expr: Expr,
+    _static_path: StepPath,
+    pipe: _PipeShape,
+    pending_bind: _PendingBind,
+    _loop_path: StepPath,
+    _out_modes: dict[tuple[StepPath, StepPath], PipeMode],
+) -> None:
+    _require_no_bind(expr, pending_bind)
+    if pipe.kind == "empty":
+        label = "Map" if isinstance(expr, ir.Map) else "Route"
+        needed = "an iterable input" if isinstance(expr, ir.Map) else "a route key"
+        raise WiringError(f"{label} requires {needed}, but upstream cleared pipe")
+
+
+def _repeat_entry_ext(
+    expr: ir.ExtExpr,
+    static_path: StepPath,
+    pipe: _PipeShape,
+    pending_bind: _PendingBind,
+    loop_path: StepPath,
+    out_modes: dict[tuple[StepPath, StepPath], PipeMode],
+) -> None:
+    _require_no_bind(expr, pending_bind)
+    if expr.child_pipe != "inherit":
+        return
+    segment = ir.ext_segment(expr.kind, expr.name)
+    for index, child in enumerate(expr.children):
+        _compile_loop_repeat_entry(
+            child,
+            (*static_path, segment, f"c{index}"),
+            pipe,
+            _NO_BIND,
+            loop_path,
+            out_modes,
+        )
+
+
+_RepeatEntryFn: TypeAlias = Callable[
+    [
+        Any,
+        StepPath,
+        _PipeShape,
+        _PendingBind,
+        StepPath,
+        dict[tuple[StepPath, StepPath], PipeMode],
+    ],
+    None,
+]
+_REPEAT_ENTRY_HANDLERS: Final[dict[type[Any], _RepeatEntryFn]] = {
+    ir.NodeExpr: _repeat_entry_node,
+    ir.Bind: lambda expr, path, pipe, bind, loop_path, out: _compile_loop_repeat_entry(
+        expr.expr, path, pipe, _merge_bind(bind, expr), loop_path, out
+    ),
+    ir.Seq: lambda expr, path, pipe, bind, loop_path, out: _compile_loop_repeat_entry(
+        expr.steps[0], (*path, ir.seq_segment(0)), pipe, bind, loop_path, out
+    ),
+    ir.Par: _repeat_entry_par,
+    ir.Map: _repeat_entry_require_input,
+    ir.Route: _repeat_entry_require_input,
+    ir.Catch: _repeat_entry_catch,
+    ir.Safe: lambda expr, path, pipe, bind, loop_path, out: _compile_loop_repeat_entry(
+        expr.expr, (*path, ir.PATH_SAFE), pipe, bind, loop_path, out
+    ),
+    ir.Loop: lambda expr, path, pipe, bind, loop_path, out: _compile_loop_repeat_entry(
+        expr.body, (*path, ir.PATH_LOOP_WILDCARD), pipe, bind, loop_path, out
+    ),
+    ir.Named: lambda expr, path, pipe, bind, loop_path, out: _compile_loop_repeat_entry(
+        expr.expr, (*path, ir.named_segment(expr.alias)), pipe, bind, loop_path, out
+    ),
+    ir.ExtExpr: _repeat_entry_ext,
+}
+
+
+def _compile_loop_repeat_entry(
+    expr: Expr,
+    static_path: StepPath,
+    pipe: _PipeShape,
+    pending_bind: _PendingBind,
+    loop_path: StepPath,
+    out_modes: dict[tuple[StepPath, StepPath], PipeMode],
+) -> None:
+    _REPEAT_ENTRY_HANDLERS[type(expr)](
+        expr, static_path, pipe, pending_bind, loop_path, out_modes
+    )
+
+
 def _compile_loop(
     expr: ir.Loop, ctx: _CompileContext, state: _CompileState
 ) -> _CompileResult:
@@ -498,15 +645,15 @@ def _compile_loop(
         bind_depth=0,
     )
     iter0_result = _compile_expr(expr.body, iter0_ctx, state)
-    if expr.max_steps > 1 and ctx.repeat_loop_path is None:
-        repeat_ctx = replace(
-            iter0_ctx,
-            is_entry=False,
-            pipe=iter0_result.output,
-            pending_bind=_NO_BIND,
-            repeat_loop_path=ctx.static_path,
+    if expr.max_steps > 1:
+        _compile_loop_repeat_entry(
+            expr.body,
+            loop_body_path,
+            iter0_result.output,
+            _NO_BIND,
+            ctx.static_path,
+            state.loop_repeat_modes,
         )
-        _compile_expr(expr.body, repeat_ctx, state)
     return _CompileResult(output=iter0_result.output, exported={})
 
 
@@ -529,7 +676,7 @@ def _compile_named(
 def _compile_ext(
     expr: ir.ExtExpr, ctx: _CompileContext, state: _CompileState
 ) -> _CompileResult:
-    _require_no_bind(expr, ctx)
+    _require_no_bind(expr, ctx.pending_bind)
     segment = ir.ext_segment(expr.kind, expr.name)
     state.ext_kinds.add(expr.kind)
     child_overrides: dict[str, Any] = {"pending_bind": _NO_BIND}
@@ -599,91 +746,5 @@ def compile_flow(expr: Expr) -> CompiledFlow:
         loop_repeat_modes=ir.freeze_mapping(state.loop_repeat_modes),
         resolved_refs=ir.freeze_mapping(state.resolved_refs),
         retained_paths=retained_paths,
-        entry_paths=frozenset(state.entry_paths),
         ext_kinds=frozenset(state.ext_kinds),
-        tags=frozenset(state.tags),
     )
-
-
-def _callable_origin(fn: Callable[..., Any]) -> tuple[str, str]:
-    module = getattr(fn, "__module__", None)
-    qualname = getattr(fn, "__qualname__", None)
-    if isinstance(module, str) and isinstance(qualname, str):
-        return module, qualname
-    fn_type = type(fn)
-    return fn_type.__module__, fn_type.__qualname__
-
-
-def _check_portable_exceptions(
-    exc_types: tuple[type[BaseException], ...],
-    label: str,
-    node_name: str | None = None,
-) -> None:
-    for exc_type in exc_types:
-        if "<locals>" in exc_type.__qualname__:
-            raise WiringError(
-                f"{label} uses local exception {exc_type.__qualname__!r}",
-                node_name=node_name,
-            )
-
-
-def _check_pickleable(
-    fn: Callable[..., Any],
-    label: str,
-    node_name: str | None = None,
-) -> None:
-    if inspect.ismethod(fn) and not isinstance(fn.__self__, type):
-        raise WiringError(
-            f"{label} uses bound instance method {fn!r}", node_name=node_name
-        )
-    if inspect.isfunction(fn) or inspect.isbuiltin(fn):
-        return
-    try:
-        pickle.dumps(fn)
-    except Exception as exc:
-        raise WiringError(
-            f"{label} is not pickleable: {exc}", node_name=node_name
-        ) from exc
-
-
-def _validate_portable_node(
-    spec: NodeSpec, seen: dict[str, Callable[..., Any]]
-) -> None:
-    if spec.id in seen and seen[spec.id] is not spec.fn:
-        raise WiringError(f"Duplicate node id {spec.id!r}", node_name=spec.name)
-    seen[spec.id] = spec.fn
-    _check_pickleable(spec.fn, f"Node {spec.id!r}", spec.name)
-    module, qualname = _callable_origin(spec.fn)
-    if "<locals>" in qualname or "<lambda>" in qualname:
-        raise WiringError(
-            f"Node {spec.id!r} uses non-portable {qualname!r}",
-            node_name=spec.name,
-        )
-    if module == "__main__" and spec.id.startswith("__main__."):
-        raise WiringError(
-            f"Node {spec.id!r} in '__main__' needs id=",
-            node_name=spec.name,
-        )
-    if spec.retry is not None:
-        _check_portable_exceptions(
-            spec.retry.retry_on, f"Node {spec.id!r} retry_on", spec.name
-        )
-
-
-def validate_portable(target: Expr | CompiledFlow) -> None:
-    """Verify that ``target`` is safe for cross-process / distributed execution."""
-    root = target.expr if isinstance(target, CompiledFlow) else target
-    seen: dict[str, Callable[..., Any]] = {}
-    for node in ir.walk_expr(root):
-        if isinstance(node, ir.NodeExpr):
-            _validate_portable_node(node.spec, seen)
-        elif isinstance(node, ir.Loop) and node.until is not None:
-            _check_pickleable(node.until, "Loop until predicate")
-            module, qualname = _callable_origin(node.until)
-            if "<lambda>" in qualname or "<locals>" in qualname or module == "__main__":
-                raise WiringError(
-                    f"Loop until predicate {module}.{qualname} is not portable"
-                )
-        elif isinstance(node, ir.Catch):
-            for exc_types, _ in node.handlers:
-                _check_portable_exceptions(exc_types, "Catch handler")

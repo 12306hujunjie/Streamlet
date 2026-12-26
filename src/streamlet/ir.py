@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import importlib
 import inspect
 import math
 import secrets
 import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass, fields
-from typing import Any, Final, Literal, TypeAlias, TypeVar, cast
+from dataclasses import dataclass, field
+from typing import Any, Final, Literal, TypeAlias, cast
 from urllib.parse import quote
+
+from immutables import Map as FrozenMap
 
 from streamlet.exceptions import (
     FlowTimeoutError,
@@ -23,7 +24,7 @@ from streamlet.exceptions import (
 )
 
 __all__ = [
-    "EMPTY_MAPPING",
+    "EMPTY_MAP",
     "EXPR_TYPES",
     "PATH_CATCH_DEFAULT",
     "PATH_CATCH_TRY",
@@ -39,7 +40,6 @@ __all__ = [
     "ErrorSentinel",
     "Expr",
     "ExtExpr",
-    "FrozenDict",
     "Loop",
     "Map",
     "Named",
@@ -67,7 +67,6 @@ __all__ = [
     "normalize_tags",
     "par_segment",
     "parse_step_path",
-    "resolve_callable_ref",
     "route_branch_segment",
     "seq_segment",
     "topology_digest",
@@ -77,128 +76,7 @@ __all__ = [
     "walk_expr",
 ]
 
-_K = TypeVar("_K")
-_V = TypeVar("_V")
-
-
-def _freeze_nested_mappings(value: Any) -> Any:
-    if isinstance(value, FrozenDict):
-        return value
-    if isinstance(value, Mapping):
-        return FrozenDict(value)
-    return value
-
-
-def _freeze_ir_value(value: Any) -> Any:
-    """Recursively freeze standard mutable containers inside IR config/meta."""
-    if isinstance(value, FrozenDict):
-        return FrozenDict({key: _freeze_ir_value(val) for key, val in value.items()})
-    if isinstance(value, Mapping):
-        return FrozenDict({key: _freeze_ir_value(val) for key, val in value.items()})
-    if isinstance(value, (list, tuple)):
-        return tuple(_freeze_ir_value(item) for item in value)
-    if isinstance(value, (set, frozenset)):
-        return frozenset(_freeze_ir_value(item) for item in value)
-    if isinstance(value, bytearray):
-        return bytes(value)
-    return value
-
-
-def _freeze_ir_mapping(mapping: Mapping[Any, Any] | None) -> FrozenDict[Any, Any]:
-    """Deeply freeze mappings and nested lists/sets/bytearrays for IR config/meta."""
-    if not mapping:
-        return EMPTY_MAPPING
-    return FrozenDict({key: _freeze_ir_value(val) for key, val in mapping.items()})
-
-
-def _freeze_for_hash(value: Any) -> Any:
-    """Produce a hashable representation preserving Python's ``a == b => hash`` rule."""
-    if isinstance(value, Mapping):
-        return (
-            "__frozendict__",
-            frozenset((key, _freeze_for_hash(val)) for key, val in value.items()),
-        )
-    if isinstance(value, list):
-        return ("__list__", tuple(_freeze_for_hash(item) for item in value))
-    if isinstance(value, tuple):
-        return ("__tuple__", tuple(_freeze_for_hash(item) for item in value))
-    if isinstance(value, (set, frozenset)):
-        return ("__set__", frozenset(_freeze_for_hash(item) for item in value))
-    if isinstance(value, bytearray):
-        return bytes(value)
-    try:
-        hash(value)
-    except TypeError:
-        return ("__unhashable__",)
-    return value
-
-
-def _reconstruct_frozen_dict(data: dict[Any, Any]) -> FrozenDict[Any, Any]:
-    instance: FrozenDict[Any, Any] = FrozenDict.__new__(FrozenDict)
-    object.__setattr__(instance, "_data", data)
-    return instance
-
-
-class FrozenDict(Mapping[_K, _V]):
-    """Immutable, hashable, pickle-safe read-only mapping.
-
-    By default (``recursive=True``), nested ``Mapping`` values are recursively
-    frozen into :class:`FrozenDict` instances at construction time so external
-    dict mutations cannot leak in. Pass ``recursive=False`` when only the outer
-    mapping container should be read-only while preserving exact user value
-    types (such as ``dict`` / ``list`` arguments in ``Bind.kwargs``).
-    """
-
-    __slots__ = ("_data",)
-    _data: dict[_K, _V]
-
-    def __init__(
-        self, data: Mapping[_K, _V] | None = None, *, recursive: bool = True
-    ) -> None:
-        frozen_items: dict[_K, _V] = {}
-        if data:
-            if recursive:
-                for key, val in data.items():
-                    frozen_items[key] = _freeze_nested_mappings(val)
-            else:
-                frozen_items.update(data)
-        object.__setattr__(self, "_data", frozen_items)
-
-    def __getitem__(self, key: _K) -> _V:
-        return self._data[key]
-
-    def __iter__(self) -> Iterator[_K]:
-        return iter(self._data)
-
-    def __len__(self) -> int:
-        return len(self._data)
-
-    def __repr__(self) -> str:
-        return f"FrozenDict({self._data!r})"
-
-    def __eq__(self, other: object) -> bool:
-        if isinstance(other, FrozenDict):
-            return self._data == other._data
-        if isinstance(other, Mapping):
-            return self._data == other
-        return NotImplemented
-
-    def __hash__(self) -> int:
-        return hash(
-            frozenset((key, _freeze_for_hash(val)) for key, val in self._data.items())
-        )
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        raise AttributeError(f"FrozenDict is immutable: {name!r}")
-
-    def __delattr__(self, name: str) -> None:
-        raise AttributeError(f"FrozenDict is immutable: {name!r}")
-
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (_reconstruct_frozen_dict, (dict(self._data),))
-
-
-EMPTY_MAPPING: Final[FrozenDict[Any, Any]] = FrozenDict()
+EMPTY_MAP: Final[FrozenMap[Any, Any]] = FrozenMap()
 StepPath: TypeAlias = tuple[str, ...]
 
 PATH_ROUTE_DECISION: Final[str] = "$route"
@@ -218,20 +96,52 @@ _HARD_NON_RETRYABLE: Final[tuple[type[BaseException], ...]] = (
 )
 
 
+def _freeze_nested_mappings(value: Any) -> Any:
+    if isinstance(value, FrozenMap):
+        if all(
+            not isinstance(nested, Mapping) or isinstance(nested, FrozenMap)
+            for nested in value.values()
+        ):
+            return value
+        return FrozenMap(
+            {key: _freeze_nested_mappings(val) for key, val in value.items()}
+        )
+    if isinstance(value, Mapping):
+        return FrozenMap(
+            {key: _freeze_nested_mappings(val) for key, val in value.items()}
+        )
+    return value
+
+
+def _freeze_ir_value(value: Any) -> Any:
+    """Recursively freeze standard mutable containers inside IR config/meta."""
+    if isinstance(value, Mapping):
+        return FrozenMap({key: _freeze_ir_value(val) for key, val in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_ir_value(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_freeze_ir_value(item) for item in value)
+    if isinstance(value, bytearray):
+        return bytes(value)
+    return value
+
+
+def _freeze_ir_mapping(mapping: Mapping[Any, Any] | None) -> FrozenMap[Any, Any]:
+    """Deeply freeze mappings and nested lists/sets/bytearrays for IR config/meta."""
+    if not mapping:
+        return EMPTY_MAP
+    return FrozenMap({key: _freeze_ir_value(val) for key, val in mapping.items()})
+
+
 def freeze_mapping(
     mapping: Mapping[Any, Any] | None, *, recursive: bool = True
-) -> FrozenDict[Any, Any]:
-    """Return an immutable, pickle-safe :class:`FrozenDict` copy of ``mapping``."""
+) -> FrozenMap[Any, Any]:
+    """Return an immutable ``immutables.Map`` snapshot of ``mapping``."""
     if not mapping:
-        return EMPTY_MAPPING
-    if isinstance(mapping, FrozenDict) and not recursive:
-        return mapping
-    if isinstance(mapping, FrozenDict) and all(
-        not isinstance(val, Mapping) or isinstance(val, FrozenDict)
-        for val in mapping.values()
-    ):
-        return mapping
-    return FrozenDict(mapping, recursive=recursive)
+        return EMPTY_MAP
+    if not recursive:
+        return mapping if isinstance(mapping, FrozenMap) else FrozenMap(mapping)
+    return cast(FrozenMap[Any, Any], _freeze_nested_mappings(mapping))
 
 
 def _require_non_empty(label: str, value: str) -> None:
@@ -317,30 +227,6 @@ def _validate_exc_types(
             )
 
 
-def resolve_callable_ref(module: str, qualname: str) -> Callable[..., Any]:
-    """Import ``(module, qualname)`` and unwrap ``Node.spec.fn`` when shadowed."""
-    obj: Any = importlib.import_module(module)
-    for attr in qualname.split("."):
-        obj = getattr(obj, attr)
-    spec = getattr(obj, "spec", None)
-    if isinstance(spec, NodeSpec):
-        return spec.fn
-    if callable(obj):
-        return cast(Callable[..., Any], obj)
-    raise TypeError(f"Resolved {module}.{qualname} is not callable: {obj!r}")
-
-
-def _callable_ref_matches(
-    callable_ref: tuple[str, str], fn: Callable[..., Any]
-) -> bool:
-    """Return ``True`` only when ``callable_ref`` still resolves to ``fn`` itself."""
-    try:
-        resolved = resolve_callable_ref(*callable_ref)
-    except Exception:
-        return False
-    return resolved is fn
-
-
 @dataclass(frozen=True, slots=True)
 class RetryPolicy:
     """Declarative retry and capped exponential backoff policy."""
@@ -409,16 +295,9 @@ class RetryPolicy:
         return base_delay
 
 
-def _reconstruct_node_spec(state: dict[str, Any]) -> NodeSpec:
-    callable_ref = state.get("callable_ref")
-    if callable_ref is not None and "fn" not in state:
-        state["fn"] = resolve_callable_ref(*callable_ref)
-    return NodeSpec(**state)
-
-
 @dataclass(frozen=True, slots=True)
 class NodeSpec:
-    """Immutable, pickle-safe specification of a leaf workflow node."""
+    """Immutable specification of a leaf workflow node."""
 
     id: str
     name: str
@@ -428,8 +307,7 @@ class NodeSpec:
     retry: RetryPolicy | None = None
     timeout_s: float | None = None
     void: bool = False
-    meta: Mapping[str, Any] = EMPTY_MAPPING
-    callable_ref: tuple[str, str] | None = None
+    meta: Mapping[str, Any] = EMPTY_MAP
 
     def __post_init__(self) -> None:
         _require_non_empty("NodeSpec id", self.id)
@@ -453,21 +331,9 @@ class NodeSpec:
             timeout_s=self.timeout_s,
             void=self.void,
             meta=copy.deepcopy(self.meta, memo),
-            callable_ref=self.callable_ref,
         )
         memo[id(self)] = copied
         return copied
-
-    def __reduce__(self) -> tuple[Any, ...]:
-        state = {
-            spec_field.name: getattr(self, spec_field.name)
-            for spec_field in fields(self)
-        }
-        if self.callable_ref is not None and _callable_ref_matches(
-            self.callable_ref, self.fn
-        ):
-            state.pop("fn")
-        return (_reconstruct_node_spec, (state,))
 
 
 class ErrorSentinel:
@@ -494,11 +360,16 @@ class NodeExpr:
 
 @dataclass(frozen=True, slots=True)
 class Bind:
-    """AST node binding positional/keyword arguments onto an entry layer."""
+    """AST node binding positional/keyword arguments onto an entry layer.
+
+    ``args`` and ``kwargs`` preserve exact caller argument types (including
+    mutable or unhashable objects such as ``list``, ``dict``, or locks) while
+    remaining excluded from ``__hash__`` so ``Bind`` is always safely hashable.
+    """
 
     expr: Expr
-    args: tuple[Any, ...] = ()
-    kwargs: Mapping[str, Any] = EMPTY_MAPPING
+    args: tuple[Any, ...] = field(default=(), hash=False)
+    kwargs: Mapping[str, Any] = field(default=EMPTY_MAP, hash=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "kwargs", freeze_mapping(self.kwargs, recursive=False))
@@ -618,11 +489,11 @@ class Named:
 
 @dataclass(frozen=True, slots=True)
 class ExtExpr:
-    """Open extension AST primitive interpreted by plugins or external compilers."""
+    """Open extension AST primitive interpreted by handlers or external compilers."""
 
     kind: str
     name: str
-    config: Mapping[str, Any] = EMPTY_MAPPING
+    config: Mapping[str, Any] = EMPTY_MAP
     children: tuple[Expr, ...] = ()
     pipe_out: Literal["single", "empty"] = "single"
     child_pipe: Literal["inherit", "single", "empty"] = "inherit"

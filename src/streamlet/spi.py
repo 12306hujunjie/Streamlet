@@ -1,18 +1,18 @@
-"""Two-tier Service Provider Interface (SPI) protocols and pure-stdlib DTOs."""
+"""Service Provider Interface (SPI) protocols, execution context, and DTOs."""
 
 from __future__ import annotations
 
 import inspect
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, fields
-from enum import Enum
 from typing import (
     Any,
     Final,
     Generic,
-    Literal,
     Protocol,
     TypeAlias,
     TypeVar,
@@ -20,67 +20,118 @@ from typing import (
     runtime_checkable,
 )
 
+import cloudpickle
+
 from streamlet.compiler import CompiledFlow
-from streamlet.context import FlowContext, NodeContext, use_flow_context
 from streamlet.exceptions import StreamletError, SyncAwaitableError
-from streamlet.ir import (
-    EMPTY_MAPPING,
-    ExtExpr,
-    NodeSpec,
-    RetryPolicy,
-    freeze_mapping,
-    resolve_callable_ref,
-)
+from streamlet.ir import EMPTY_MAP, ExtExpr, NodeSpec, RetryPolicy, freeze_mapping
 
 __all__ = [
-    "ComposableFlowRunner",
     "ErrorRecord",
-    "EvalChildFn",
-    "Event",
     "Executor",
     "ExtensionContext",
     "ExtensionHandler",
     "FlowCompiler",
     "FlowContext",
-    "FlowFinished",
     "FlowRunner",
-    "FlowStarted",
-    "FlowStatus",
     "Middleware",
-    "MiddlewareStage",
     "NextCall",
     "NodeCall",
     "NodeContext",
-    "NodeFinished",
-    "NodeRetrying",
-    "NodeSkipped",
-    "NodeStarted",
-    "NodeStatus",
-    "Observer",
-    "Plugin",
     "Result",
-    "RuntimeBuilder",
-    "RuntimeComponents",
-    "ValueHandle",
-    "ValueResolver",
-    "is_value_handle",
-    "resolve_callable_ref",
+    "ValueResolverFn",
+    "current_flow",
+    "dumps",
+    "loads",
     "run_node_callable",
     "run_node_callable_sync",
+    "use_flow_context",
 ]
 
 _T_co = TypeVar("_T_co", covariant=True)
 _U = TypeVar("_U")
 TargetT_co = TypeVar("TargetT_co", covariant=True)
-MiddlewareStage: TypeAlias = Literal["outer", "attempt"]
+
 _TRANSIENT_CALL_FIELDS: Final[frozenset[str]] = frozenset(
-    {"cancel_event", "deadline_mono", "flow_deadline_mono", "emit"}
+    {"cancel_event", "deadline_mono", "flow_deadline_mono"}
 )
 
 
-def _freeze_attrs(obj: Any, *attr_names: str) -> None:
-    for attr_name in attr_names:
-        object.__setattr__(obj, attr_name, freeze_mapping(getattr(obj, attr_name)))
+def _never_cancelled() -> bool:
+    return False
+
+
+def _no_timeout() -> float | None:
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class NodeContext:
+    """Read-only per-attempt context for the currently executing node."""
+
+    path: str
+    attempt: int = 1
+    _remaining_timeout: Callable[[], float | None] = field(
+        default=_no_timeout, repr=False, compare=False
+    )
+    _is_cancelled: Callable[[], bool] = field(
+        default=_never_cancelled, repr=False, compare=False
+    )
+
+    def remaining_timeout(self) -> float | None:
+        """Return remaining seconds for this attempt, or ``None`` if unbounded."""
+        return self._remaining_timeout()
+
+    def is_cancelled(self) -> bool:
+        """Return ``True`` when cancellation or timeout has been signaled."""
+        return self._is_cancelled()
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (NodeContext, (self.path, self.attempt))
+
+
+@dataclass(frozen=True, slots=True)
+class FlowContext:
+    """Read-only workflow execution context exposed by :func:`current_flow`."""
+
+    run_id: str
+    name: str
+    node: NodeContext
+    metadata: Mapping[str, Any] = EMPTY_MAP
+    _resources: Mapping[str, Any] = field(default=EMPTY_MAP, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "metadata", freeze_mapping(self.metadata))
+        object.__setattr__(
+            self, "_resources", freeze_mapping(self._resources, recursive=False)
+        )
+
+    def resource(self, key: str) -> Any:
+        """Look up a configured resource by ``key``, raising ``KeyError`` if absent."""
+        return self._resources[key]
+
+
+_CURRENT_FLOW: ContextVar[FlowContext | None] = ContextVar(
+    "streamlet_current_flow", default=None
+)
+
+
+def current_flow() -> FlowContext:
+    """Return the active :class:`FlowContext` inside a running ``@node``."""
+    ctx = _CURRENT_FLOW.get()
+    if ctx is None:
+        raise LookupError("current_flow() may only be called inside a running @node")
+    return ctx
+
+
+@contextmanager
+def use_flow_context(ctx: FlowContext) -> Iterator[FlowContext]:
+    """Mount ``ctx`` as the active :func:`current_flow` for the enclosed block."""
+    token = _CURRENT_FLOW.set(ctx)
+    try:
+        yield ctx
+    finally:
+        _CURRENT_FLOW.reset(token)
 
 
 def _exception_qualname(exc_type: type[BaseException]) -> str:
@@ -94,35 +145,29 @@ def _exception_match_candidates(exc_type: type[BaseException]) -> tuple[str, ...
     return (qualified,)
 
 
-class FlowStatus(str, Enum):
-    """Lifecycle status of a workflow execution."""
-
-    RUNNING = "running"
-    COMPLETED = "completed"
-    SUSPENDED = "suspended"
-    FAILED = "failed"
-    CANCELLED = "cancelled"
-
-
-class NodeStatus(str, Enum):
-    """Lifecycle status of an individual workflow node."""
-
-    RUNNING = "running"
-    RETRYING = "retrying"
-    COMPLETED = "completed"
-    SUSPENDED = "suspended"
-    FAILED = "failed"
-    CANCELLED = "cancelled"
-    SKIPPED = "skipped"
-
-
 def _extract_cause(exc: BaseException) -> BaseException | None:
     cause = exc.__cause__
     if cause is None:
         cause = getattr(exc, "last_exception", None)
     if cause is None and not exc.__suppress_context__:
         cause = exc.__context__
+    if cause is None:
+        sub_exceptions = getattr(exc, "exceptions", None)
+        if isinstance(sub_exceptions, tuple) and sub_exceptions:
+            cause = sub_exceptions[0]
     return cause if isinstance(cause, BaseException) else None
+
+
+def _format_exception_message(exc: BaseException) -> str:
+    base_msg = str(exc)
+    sub_exceptions = getattr(exc, "exceptions", None)
+    if not isinstance(sub_exceptions, tuple) or not sub_exceptions:
+        return base_msg
+    summary = "; ".join(
+        f"{type(sub).__name__}: {sub}" if str(sub) else type(sub).__name__
+        for sub in sub_exceptions
+    )
+    return f"{base_msg} [{summary}]" if base_msg else f"[{summary}]"
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,7 +225,7 @@ class ErrorRecord:
         return cls(
             type_name=_exception_qualname(exc_type),
             type_mro=mro,
-            message=str(exc),
+            message=_format_exception_message(exc),
             retryable=resolved_retryable,
             cause=cause_record,
         )
@@ -221,109 +266,36 @@ class Result(Generic[_T_co]):
         return Result(ok=False, value=None, error=error)
 
 
-@dataclass(frozen=True, slots=True)
-class _EventBase:
-    run_id: str
-    timestamp_ns: int
-
-
-@dataclass(frozen=True, slots=True)
-class FlowStarted(_EventBase):
-    """Emitted once when a workflow run begins."""
-
-    flow_name: str
-    topology_digest: str
-
-
-@dataclass(frozen=True, slots=True)
-class FlowFinished(_EventBase):
-    """Emitted once when a workflow run completes, suspends, fails, or is cancelled."""
-
-    status: FlowStatus
-    duration_ns: int = 0
-    error: ErrorRecord | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class _NodeEventBase(_EventBase):
-    step_path: str
-    node_id: str
-    node_name: str
-
-
-@dataclass(frozen=True, slots=True)
-class NodeStarted(_NodeEventBase):
-    """Emitted when a leaf node invocation begins."""
-
-    attempt: int = 1
-    tags: frozenset[str] = frozenset()
-
-
-@dataclass(frozen=True, slots=True)
-class NodeRetrying(_NodeEventBase):
-    """Emitted before sleeping for a retry attempt."""
-
-    attempt: int
-    error: ErrorRecord
-    delay_s: float
-
-
-@dataclass(frozen=True, slots=True)
-class NodeFinished(_NodeEventBase):
-    """Emitted when a leaf node finishes, suspends, fails, or is cancelled."""
-
-    status: NodeStatus
-    attempt: int = 1
-    duration_ns: int = 0
-    error: ErrorRecord | None = None
-    tags: frozenset[str] = frozenset()
-
-
-@dataclass(frozen=True, slots=True)
-class NodeSkipped(_NodeEventBase):
-    """Emitted for leaf nodes on unselected ``Route`` or unentered ``Catch`` paths."""
-
-    tags: frozenset[str] = frozenset()
-
-
-Event: TypeAlias = (
-    FlowStarted | FlowFinished | NodeStarted | NodeRetrying | NodeFinished | NodeSkipped
-)
-
-
 def _reconstruct_node_call(state: dict[str, Any]) -> NodeCall:
     return NodeCall(**state)
 
 
 @dataclass(frozen=True, slots=True)
 class NodeCall:
-    """Immutable, pickle-safe leaf node invocation envelope."""
+    """Immutable, serializable leaf node invocation envelope."""
 
     run_id: str
     flow_name: str
     step_path: str
     spec: NodeSpec
     args: tuple[Any, ...] = ()
-    kwargs: Mapping[str, Any] = EMPTY_MAPPING
+    kwargs: Mapping[str, Any] = EMPTY_MAP
     attempt: int = 1
     timeout_s: float | None = None
     retry: RetryPolicy | None = None
-    metadata: Mapping[str, Any] = EMPTY_MAPPING
-    resources: Mapping[str, Any] = EMPTY_MAPPING
+    metadata: Mapping[str, Any] = EMPTY_MAP
+    resources: Mapping[str, Any] = EMPTY_MAP
     topology_digest: str = ""
     cancel_event: threading.Event | None = None
     deadline_mono: float | None = None
     flow_deadline_mono: float | None = None
-    emit: Callable[[Event], Awaitable[None]] | None = field(
-        default=None, repr=False, compare=False
-    )
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "kwargs", freeze_mapping(self.kwargs, recursive=False))
+        object.__setattr__(self, "metadata", freeze_mapping(self.metadata))
         object.__setattr__(
             self, "resources", freeze_mapping(self.resources, recursive=False)
         )
-        _freeze_attrs(self, "metadata")
 
     def __reduce__(self) -> tuple[Any, ...]:
         state = {
@@ -335,13 +307,11 @@ class NodeCall:
 
 
 NextCall: TypeAlias = Callable[[NodeCall], Awaitable[Any]]
+ValueResolverFn: TypeAlias = Callable[[Any], Awaitable[Any]]
 
 
-class EvalChildFn(Protocol):
-    """Async callback evaluating a child expression of an :class:`ExtExpr`."""
-
-    async def __call__(self, index: int, pipe_override: Any = ...) -> Any:
-        """Evaluate child ``index`` with optional ``pipe_override``."""
+class _EvalChildFn(Protocol):
+    async def __call__(self, index: int, pipe_override: Any = ...) -> Any: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -358,21 +328,18 @@ class ExtensionContext:
     entry_kwargs: Mapping[str, Any]
     metadata: Mapping[str, Any]
     resources: Mapping[str, Any]
-    eval_child: EvalChildFn = field(repr=False, compare=False)
+    eval_child: _EvalChildFn = field(repr=False, compare=False)
     topology_digest: str = ""
     flow_deadline_mono: float | None = None
-    emit: Callable[[Event], Awaitable[None]] | None = field(
-        default=None, repr=False, compare=False
-    )
 
     def __post_init__(self) -> None:
         object.__setattr__(
             self, "entry_kwargs", freeze_mapping(self.entry_kwargs, recursive=False)
         )
+        object.__setattr__(self, "metadata", freeze_mapping(self.metadata))
         object.__setattr__(
             self, "resources", freeze_mapping(self.resources, recursive=False)
         )
-        _freeze_attrs(self, "metadata")
 
 
 @runtime_checkable
@@ -383,11 +350,11 @@ class FlowRunner(Protocol):
         self,
         compiled: CompiledFlow,
         args: tuple[Any, ...] = (),
-        kwargs: Mapping[str, Any] = EMPTY_MAPPING,
+        kwargs: Mapping[str, Any] = EMPTY_MAP,
         *,
         run_id: str | None = None,
         flow_name: str | None = None,
-        metadata: Mapping[str, Any] = EMPTY_MAPPING,
+        metadata: Mapping[str, Any] = EMPTY_MAP,
         flow_timeout: float | None = None,
     ) -> Any:
         """Execute ``compiled`` asynchronously and return its final value."""
@@ -414,39 +381,11 @@ class Executor(Protocol):
 
 
 @runtime_checkable
-class ValueHandle(Protocol):
-    """Marker protocol for unmaterialized remote/stored value handles."""
-
-    __streamlet_handle__: bool
-
-
-def is_value_handle(value: Any) -> bool:
-    """Return ``True`` when ``value`` is an unmaterialized :class:`ValueHandle`."""
-    return getattr(value, "__streamlet_handle__", False) is True
-
-
-@runtime_checkable
-class ValueResolver(Protocol):
-    """Tier-2 SPI: Materialize opaque remote handles at control boundaries."""
-
-    async def resolve(self, value: Any) -> Any:
-        """Materialize ``value`` into a local Python value when required."""
-
-
-@runtime_checkable
 class Middleware(Protocol):
-    """Tier-2 SPI: Onion-style interceptor wrapping leaf node execution."""
+    """Tier-2 SPI: Explicit onion interceptor wrapping leaf node execution."""
 
     async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
         """Intercept ``call`` and delegate downstream via ``call_next``."""
-
-
-@runtime_checkable
-class Observer(Protocol):
-    """Tier-2 SPI: Lifecycle event observer (sync or async, exception-isolated)."""
-
-    def __call__(self, event: Event) -> Awaitable[None] | None:
-        """Consume a lifecycle :data:`Event`."""
 
 
 @runtime_checkable
@@ -457,74 +396,14 @@ class ExtensionHandler(Protocol):
         """Evaluate the extension expression described by ``ctx``."""
 
 
-@dataclass(frozen=True, slots=True)
-class RuntimeComponents:
-    """Frozen Tier-2 runtime components exposed to composable Tier-1 runners."""
-
-    default_executor: Executor
-    executors: tuple[tuple[Executor, frozenset[str]], ...] = ()
-    middlewares: tuple[Middleware, ...] = ()
-    observers: tuple[Observer, ...] = ()
-    resources: Mapping[str, Any] = EMPTY_MAPPING
-    extensions: Mapping[str, ExtensionHandler] = EMPTY_MAPPING
-    resolver: ValueResolver | None = None
-    concurrency: int | None = None
-    strict_tags: bool = False
-
-    def __post_init__(self) -> None:
-        object.__setattr__(
-            self, "resources", freeze_mapping(self.resources, recursive=False)
-        )
-        _freeze_attrs(self, "extensions")
+def dumps(obj: Any) -> bytes:
+    """Serialize ``obj`` (including closures, lambdas, and ``@node`` specs)."""
+    return cast(bytes, cloudpickle.dumps(obj))
 
 
-@runtime_checkable
-class ComposableFlowRunner(FlowRunner, Protocol):
-    """Optional Tier-1 SPI for runners that compose with Tier-2 RuntimeComponents."""
-
-    def with_components(self, components: RuntimeComponents) -> FlowRunner:
-        """Return a runner bound to the assembled Tier-2 ``components``."""
-
-
-@runtime_checkable
-class RuntimeBuilder(Protocol):
-    """Mutable configuration builder passed once to :meth:`Plugin.configure`."""
-
-    def set_runner(self, runner: FlowRunner) -> None:
-        """Configure a Tier-1 whole-flow :class:`FlowRunner`."""
-
-    def set_default_executor(self, executor: Executor) -> None:
-        """Replace the fallback :class:`Executor`."""
-
-    def add_executor(
-        self, executor: Executor, tags: Iterable[str] | str | None = None
-    ) -> None:
-        """Register a tag-routed :class:`Executor`."""
-
-    def set_resolver(self, resolver: ValueResolver) -> None:
-        """Configure a :class:`ValueResolver`."""
-
-    def add_middleware(
-        self, middleware: Middleware, *, stage: MiddlewareStage = "outer"
-    ) -> None:
-        """Append a :class:`Middleware` to the ``outer`` or ``attempt`` stage."""
-
-    def add_observer(self, observer: Observer) -> None:
-        """Append a lifecycle :class:`Observer`."""
-
-    def add_resource(self, key: str, value: Any) -> None:
-        """Register a read-only resource for ``current_flow().resource()``."""
-
-    def add_extension(self, kind: str, handler: ExtensionHandler) -> None:
-        """Register an :class:`ExtensionHandler` for ``ExtExpr(kind=...)``."""
-
-
-@runtime_checkable
-class Plugin(Protocol):
-    """Immutable configuration plugin executed once during ``Runtime`` init."""
-
-    def configure(self, builder: RuntimeBuilder) -> None:
-        """Register executors, middlewares, observers, resources, or a runner."""
+def loads(data: bytes) -> Any:
+    """Deserialize bytes produced by :func:`dumps`."""
+    return cloudpickle.loads(data)
 
 
 def _build_flow_context(call: NodeCall) -> FlowContext:

@@ -1,4 +1,4 @@
-"""Optional Pydantic v2 validation plugin for Streamlet v3."""
+"""Built-in Pydantic v2 runtime input/output validation middleware."""
 
 from __future__ import annotations
 
@@ -19,20 +19,13 @@ from typing import (
     is_typeddict,
 )
 
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+
 from streamlet.exceptions import InputValidationError, OutputValidationError
 from streamlet.ir import extract_subflow_expr, inspect_signature
-from streamlet.spi import NextCall, NodeCall, RuntimeBuilder, is_value_handle
-
-try:
-    from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
-except ImportError as exc:  # pragma: no cover - exercised only without pydantic
-    raise ImportError(
-        "streamlet.ext.pydantic requires optional dependency 'pydantic>=2.11.7'; "
-        "install with 'pip install streamlet-py[pydantic]'"
-    ) from exc
+from streamlet.spi import NextCall, NodeCall
 
 __all__ = [
-    "PydanticPlugin",
     "PydanticValidationMiddleware",
     "clear_adapter_cache",
     "get_type_adapter",
@@ -173,12 +166,8 @@ def validate_value(
         raise error_cls(message) from exc
 
 
-def _is_skipped_handle(
-    value: Any, handle_predicate: Callable[[Any], bool] | None
-) -> bool:
-    return is_value_handle(value) or (
-        handle_predicate is not None and handle_predicate(value)
-    )
+def _should_skip(value: Any, skip_value: Callable[[Any], bool] | None) -> bool:
+    return skip_value is not None and skip_value(value)
 
 
 def _validate_param(
@@ -186,10 +175,10 @@ def _validate_param(
     raw_value: Any,
     annotation: Any,
     fn_name: str,
-    handle_predicate: Callable[[Any], bool] | None,
+    skip_value: Callable[[Any], bool] | None,
 ) -> Any:
     def _validate_one(value: Any, context: str) -> Any:
-        if _is_skipped_handle(value, handle_predicate):
+        if _should_skip(value, skip_value):
             return value
         return validate_value(value, annotation, context=context)
 
@@ -210,7 +199,7 @@ def _validate_inputs(
     fn: Callable[..., Any],
     args: tuple[Any, ...],
     kwargs: Mapping[str, Any],
-    handle_predicate: Callable[[Any], bool] | None,
+    skip_value: Callable[[Any], bool] | None,
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
     signature = inspect_signature(fn)
     fn_name = getattr(fn, "__qualname__", repr(fn))
@@ -223,7 +212,7 @@ def _validate_inputs(
         if name in hints:
             param = signature.parameters[name]
             bound.arguments[name] = _validate_param(
-                param, raw_value, hints[name], fn_name, handle_predicate
+                param, raw_value, hints[name], fn_name, skip_value
             )
     return bound.args, dict(bound.kwargs)
 
@@ -231,9 +220,9 @@ def _validate_inputs(
 def _validate_output(
     fn: Callable[..., Any],
     value: Any,
-    handle_predicate: Callable[[Any], bool] | None,
+    skip_value: Callable[[Any], bool] | None,
 ) -> Any:
-    if _is_skipped_handle(value, handle_predicate):
+    if _should_skip(value, skip_value):
         return value
     signature = inspect_signature(fn)
     if signature.return_annotation is inspect.Parameter.empty:
@@ -251,45 +240,27 @@ def _validate_output(
 
 
 class PydanticValidationMiddleware:
-    """Optional :class:`~streamlet.spi.Middleware` validating node inputs/outputs."""
+    """Built-in :class:`~streamlet.spi.Middleware` validating node inputs/outputs."""
 
     def __init__(
         self,
         *,
         validate_outputs: bool = True,
-        is_handle: Callable[[Any], bool] | None = None,
+        skip_value: Callable[[Any], bool] | None = None,
     ) -> None:
         self._validate_outputs = validate_outputs
-        self._is_handle = is_handle
+        self._skip_value = skip_value
 
     async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
         """Validate inputs before ``call_next`` and outputs afterward."""
         if call.spec.meta.get("validate") is False:
             return await call_next(call)
         validated_args, validated_kwargs = _validate_inputs(
-            call.spec.fn, call.args, call.kwargs, self._is_handle
+            call.spec.fn, call.args, call.kwargs, self._skip_value
         )
         result = await call_next(
             replace(call, args=validated_args, kwargs=validated_kwargs)
         )
         if not self._validate_outputs or extract_subflow_expr(result) is not None:
             return result
-        return _validate_output(call.spec.fn, result, self._is_handle)
-
-
-class PydanticPlugin:
-    """Convenience :class:`~streamlet.spi.Plugin` mounting per-attempt validation."""
-
-    def __init__(
-        self,
-        *,
-        validate_outputs: bool = True,
-        is_handle: Callable[[Any], bool] | None = None,
-    ) -> None:
-        self._middleware = PydanticValidationMiddleware(
-            validate_outputs=validate_outputs, is_handle=is_handle
-        )
-
-    def configure(self, builder: RuntimeBuilder) -> None:
-        """Attach :class:`PydanticValidationMiddleware` inside the retry loop."""
-        builder.add_middleware(self._middleware, stage="attempt")
+        return _validate_output(call.spec.fn, result, self._skip_value)

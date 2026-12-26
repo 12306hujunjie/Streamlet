@@ -1,98 +1,61 @@
 # CLAUDE.md
 
-Streamlet v2 微内核架构与开发指南。公共接口与契约以 [docs/API参考.md](docs/API参考.md) 为唯一事实源（SSOT）。
+Streamlet v3 极简微内核架构与开发指南。核心架构不变量以 [docs/核心架构设计文档.md](docs/核心架构设计文档.md) 为唯一事实源（SSOT），公开签名以 [docs/API参考.md](docs/API参考.md) 为准。
 
-## 验证命令与质量门禁
+## 验证命令与质量门禁（`uv + hatchling`）
 
 ```bash
-pdm lock --check && pdm install -G dev
-pdm run ruff check src/ tests/
-pdm run ruff format --check src/ tests/
-pdm run mypy src/streamlet/ tests/typecheck/
-pdm run mypy --python-version 3.14 src/streamlet/ tests/typecheck/
-pdm run bandit -r src/
-pdm run pytest tests/ --cov=src/streamlet --cov-report=term-missing
-pdm run pytest tests/test_docs_examples.py
-pdm build                                         # 验证打包（提交前清理 dist/）
+uv lock --check && uv sync --group dev --extra pydantic
+uv run --frozen ruff check src/ tests/
+uv run --frozen ruff format --check src/ tests/
+uv run --frozen mypy src/streamlet/ tests/typecheck/
+uv run --frozen bandit -r src/
+uv run --frozen pytest --cov=streamlet --cov-branch --cov-report=term-missing
+uv run --frozen pytest tests/test_docs_examples.py
+uv run --frozen --no-dev --isolated python -W error -c "import streamlet; print(len(streamlet.__all__))"
+uv build                                          # 验证打包（提交前清理 dist/）
 ```
 
 - 覆盖率门禁以 `pyproject.toml` 为 SSOT（`[tool.coverage.run] branch = true`、`[tool.coverage.report] fail_under = 95`、`precision = 2`）。
-- `mypy` 为 `strict = true`、`warn_unreachable = true`；`ruff` 采用 Google docstring 规范（行宽 88、双引号），`tests/` 下豁免 `D`/`F403`/`F405`/`B011`。
-- `.pre-commit-config.yaml` 中 `ruff-format` 仅匹配 `types_or: [python, pyi, jupyter]`（不对 Markdown 运行格式化）。
-- CI 工作流 `.github/workflows/test.yml` 使用 `pdm sync -G dev --clean`，覆盖 Python `3.10`–`3.14`。
+- `mypy` 为 `strict = true`、`warn_unreachable = true`；`ruff` 采用 Google docstring 规范（行宽 88、双引号、`C901 <= 10`），`tests/` 下豁免 `D`/`F403`/`F405`/`B011`/`C901`。
+- `.pre-commit-config.yaml` 中所有质量门禁（`uv-lock-check`、`ruff-check`、`ruff-format`、`mypy`、`bandit`、`pytest`）均经由 `repo: local` + `uv run --frozen ...` 执行，确保本地与 CI 严格锁定同一 `uv.lock` 工具版本。
+- CI 工作流 `.github/workflows/test.yml` 使用 `astral-sh/setup-uv@v5`、`uv sync --frozen --group dev --extra pydantic` 与独立零三方依赖隔离步，覆盖 Python `3.10`–`3.14`。
 
-## 模块分层 DAG
+## 核心架构红线
 
-严格无环依赖顺序：`exceptions -> retry -> ir -> plugins -> wiring -> engine -> flow -> __init__`。
+1. **顶层导出锁定**：`streamlet.__all__` 严格保持 **15** 个公开符号（`Error`、`ErrorRecord`、`Flow`、`Node`、`Result`、`RetryPolicy`、`Runtime`、`StreamletError`、`WiringError`、`current_flow`、`loop`、`named`、`node`、`par`、`safe`）。
+2. **Core 绝对零三方依赖**：`pyproject.toml` 中 `dependencies = []`；所有非 `ext/` 模块导入期 `sys.modules` 零非 stdlib 三方包。Pydantic 下沉为可选扩展 `streamlet-py[pydantic]`（`streamlet.ext.pydantic`）。
+3. **严格无环模块 DAG（连 `TYPE_CHECKING` 亦零回边）**：
+   `exceptions -> ir -> (context, compiler) -> spi -> (mermaid, runner, ext.pydantic) -> plugins -> runtime -> dsl -> __init__`。
+   特别注意：`ext/pydantic.py` 严禁依赖 `runner.py`（`extract_subflow_expr` 位于 `ir.py`）。
+4. **第一性原理、清晰可读与低复杂度**：遵循深模块、正交职责与 Google Python 可读性风格（显式清晰命名、多字段 dataclass 优先关键字构造、拒绝隐晦缩写或 `locals()`/`# noqa: E731` 技巧），保持全函数 `C901 <= 10`，优先用 `dict[type, Callable]` 分发表与扁平卫语句替代长分支链。
+
+## 模块分层表
 
 | 模块 | 职责 |
-|------|------|
-| `exceptions.py` | 6 个框架异常层次（`StreamletError` 基类、`retryable=False`、`__reduce__` pickle 安全） |
-| `retry.py` | `RetryPolicy`、数值校验与 `tenacity>=9.0.0` 等待/重试构建器 |
-| `ir.py` | `Depends(eq=False)`、`Result[T]`、不可变 `FlowGraph`/`GraphNode`/`GraphEdge`、内部纯 DAG IR、`lru_cache(1024)` `TypeAdapter` 构建、Py 3.10–3.14 注解解析、`inspect.Signature.bind` 合并、`normalize_tags` |
-| `plugins.py` | 精确 **21** 个扩展 SPI 导出（Protocols、DTOs、`InMemoryStore`、`LocalWorker`、`ValidationMiddleware`、`TimeoutMiddleware`、`RetryMiddleware`、`LoggingPlugin`、`render_mermaid`） |
-| `wiring.py` | 纯结构化三规则 DAG 装配编译器（`step(k=v)`、`Depends` 二阶段解析、`>>` 元数装配与容器聚合、`FallbackVertex` 边界装配） |
-| `engine.py` | Flask 式微内核 `Engine`、4 标准槽位、洋葱链、SSA 单次写入键、解耦 `frame_inputs`/`node_artifacts`/`_PipeValue`/`fallback_error` |
-| `flow.py` | 薄声明式 DSL 入口：`@node`、`Node[P, R]`、`Flow[OutT]`、`safe`、`loop`、1 帧 `<locals>` 捕获 |
-| `__init__.py` | 纯重导出层，维护精确 **15** 个 `__all__` 顶层公开符号 |
-| `py.typed` | PEP 561 类型声明标记 |
+|---|---|
+| `exceptions.py` | 8 个框架异常（`StreamletError` 体系）+ 2 个非故障控制流信号（`FlowControlSignal`、`FlowControlSignalGroup`），全员 pickle 安全 |
+| `ir.py` | `FrozenDict`、11 冻结 AST（含 `ExtExpr`）、`NodeSpec`（含 `callable_ref` / `resolve_callable_ref`）、`RetryPolicy`、`OutputRef`、`Error`、`extract_subflow_expr`、`iter_children_with_segments`、单次转义双射 `StepPath`、`topology_digest`、`walk_expr` |
+| `context.py` | `FlowContext`、`NodeContext`（pickle 安全）、`current_flow()`、`use_flow_context()` |
+| `compiler.py` | 进程无关 `CompiledFlow`（纯 `StepPath` 索引 `resolved_refs`/`retained_paths`/`entry_paths`/`loop_repeat_modes`）、`PipeMode`、`ResolvedRef`、`compile_flow()`、`to_static_path()`、`validate_portable()` |
+| `spi.py` | Tier 1 协议（`FlowRunner`、`ComposableFlowRunner`、`FlowCompiler`）、Tier 2 协议（`Executor`、`ValueHandle`、`ValueResolver`、`Middleware`、`Observer`、`ExtensionHandler`、`Plugin`）、`RuntimeComponents`、`RuntimeBuilder`、`NodeCall`、`ExtensionContext`、`Result`、`ErrorRecord`、6 种 `Event`、`run_node_callable[_sync]` |
+| `mermaid.py` | `MermaidCompiler`（`FlowCompiler[str]`）与 `render_mermaid()` |
+| `runner.py` | 默认 `FlowRunner` 实现 `InterpreterRunner`（含 `from_components()`）与共享 `await_with_timeout()` |
+| `plugins.py` | 内置纯 stdlib 插件：`InterpreterRunner`、`LocalExecutor`、`LoggingObserver`、`LoggingPlugin`、`MermaidCompiler`、`RetryMiddleware`、`TimeoutMiddleware`、`render_mermaid` |
+| `ext/pydantic.py` | 可选 Pydantic v2 插件：`PydanticPlugin`（注册于 `attempt` 槽位）、`PydanticValidationMiddleware`、`validate_value` |
+| `runtime.py` | 不可变 `Runtime`（含 `with_()`、`components`、`with rt:`）与 `current_runtime()` |
+| `dsl.py` | 声明式 DSL：`@node`、`Node[P, R]`、`Flow[OutT]`、`par`、`named`、`safe`、`loop`、`ext` |
+| `__init__.py` | 纯重导出层，维护精确 15 个顶层公开符号 |
 
-```mermaid
-flowchart TD
-    init["__init__.py"] --> flow["flow.py"]
-    init --> engine["engine.py"]
-    init --> ir["ir.py"]
-    init --> retry["retry.py"]
-    init --> exceptions["exceptions.py"]
-    flow --> engine
-    flow --> wiring["wiring.py"]
-    flow --> plugins["plugins.py"]
-    flow --> ir
-    flow --> retry
-    flow --> exceptions
-    engine --> wiring
-    engine --> plugins
-    engine --> ir
-    engine --> retry
-    engine --> exceptions
-    wiring --> ir
-    wiring --> exceptions
-    plugins --> ir
-    plugins --> retry
-    plugins --> exceptions
-    ir --> retry
-    ir --> exceptions
-```
+## 关键运行时不变式
 
-- 仅允许两处 `TYPE_CHECKING` 反向引用：`plugins.py -> engine.Engine`、`engine.py -> flow.{Flow, Node}`。
-
-## 7 项编码原则与工程约束
-
-1. **不必做的不做**：删除死代码与推测性防御，不做范围外脚手架。
-2. **成熟库优先**：复用 `pydantic>=2.11.7`、`tenacity>=9.0.0` 与 Python 标准库（如 `inspect.Signature.bind`、`functools.lru_cache`、`graphlib.TopologicalSorter`）。
-3. **对外接口简单稳定**：严格保持顶层 `15` + `streamlet.plugins` `21` 导出。
-4. **严格职责边界**：只承诺并实现本库职责内的接口与语义。
-5. **SOLID 与 Clean Code（务实少分支）**：优先使用 `dict[type, Callable]` 分发表、组合与扁平早返回卫语句替代长 `if/elif/else` 阶梯（目标 `C901 <= 10`）；禁止为了少写 `if` 引入晦涩黑魔法（保留 `mypy --warn-unreachable` 必需的 `sys.version_info` 分支）。
-6. **遵循 Google Python 最佳实践**。
-7. **尊重依赖库最佳实践**：先验证库真实契约（如 Tenacity 9.2.1 退避行为、Pydantic `TypeAdapter` 缓存与 `type-adapter-config-unused`），不重复造轮子。
-
-## 三方类型职责边界
-
-- **静态检查** -> `mypy` / `pyright`（`Node[P, R]`、`Flow[OutT]`）。
-- **运行期校验与类型转换** -> `ValidationMiddleware`（Pydantic `TypeAdapter`，`lru_cache(1024)` 负缓存；`use_defaults=False` 时跳过）。
-- **核心 `wiring.py`** -> 纯结构化 DAG、参数元数与 `Depends` 装配（禁止重新引入手写 PEP-484 子类型推导器）。
-
-## 关键运行时与安全不变式
-
-- **唯一声明式绑定入口**：`step(k=v)`；全链路拒绝 `functools.partial`（`TypeError`）。仅当 `"<locals>" in getattr(fn, "__qualname__", "")` 且存在未解析注解时捕获至多 1 层直接调用帧。
-- **SSA 存储键与零隐式 `deepcopy`**：`ArtifactStore` 写入键为 `f"{next(runtime.artifact_seq)}:{vertex_id}:{name}"`；节点不得原地修改共享输入。
-- **中间件洋葱与 `use_defaults`**：默认顺序 `FIFO custom -> ValidationMiddleware -> TimeoutMiddleware -> RetryMiddleware -> Worker.execute`，`store.put` 严格在洋葱外；`use_defaults=True` 拒绝重复内置 `RetryMiddleware`；`use_defaults=False` 跳过默认三件套。
-- **Worker 路由**：无标签任务总是路由至 `default_worker`；`add_worker(worker, tags=None)` 在 `tags is None` 时读取 `worker.tags`（显式传入空可迭代对象如 `tags=[]` 抛 `ValueError`）；`normalize_tags` 不自动 `.strip()`。
-- **Tenacity 重试与超时**：`max_delay == 0.0` 或（`initial_delay == 0.0` 且 `jitter == 0.0`）时短路返回 `wait_none()`；`jitter == 0.0` 时直接返回 `wait_fixed(min(...))` 或 `wait_exponential(..., max=max_delay)`；仅当 `jitter > 0.0` 且 `max_delay > 0.0` 时以 `_CappedWait` 严格封顶；`retryable=False`、`BaseException` 与已置位 `cancel_event` 绝不重试；同步超时走守护线程 + `copy_context` + 每任务独立 `cancel_event`；Py 3.11+ 用 `asyncio.timeout`，Py 3.10 回退不得吞掉外部 `CancelledError`；同步返回 awaitable 关闭协程后抛非重试 `TypeError`。
-- **Observer 与异常**：`Observer` 异常隔离，`on_flow_end` 在双取消下保证全部观察者收尾；6 个异常类全部实现 `__reduce__`；`Result.error` JSON 往返仅用 `streamlet.exceptions` + `builtins` 白名单。
-- **容器封装与 `max_steps`**：`ScopeVertex` / 非管道 `LoopVertex` 清空 `fallback_primary_entry`（保持子流默认独立性）但保留外层 `fallback_error`；`Engine.max_steps` 仅计数 `loop` 迭代与动态子流展开。
+- **零反射与跨进程序列化**：核心编译/运行绝不调用 `get_type_hints()` 或捕获栈帧；所有 IR/SPI/Context/Compiler 映射使用 `FrozenDict`（嵌套 `Mapping` 递归冻结、安全哈希，`NodeSpec.meta`/`ExtExpr.config` 深度冻结容器）；`NodeSpec.__reduce__` 仅在动态校验 `resolve_callable_ref(*callable_ref) is fn` 身份一致时走导入坐标，`__deepcopy__` 直接保留 `fn` 身份；`NodeCall.__reduce__` 剥离进程本地句柄并由远端 Worker 按 `timeout_s` 派生本地 `deadline_mono`。
+- **中间件双槽位洋葱**：`builder.add_middleware(mw, *, stage="outer" | "attempt")`；`use_defaults=True` 顺序为 `outer -> RetryMiddleware -> attempt -> TimeoutMiddleware -> Executor.execute`（禁止重复挂载 `RetryMiddleware`/`TimeoutMiddleware`）；`PydanticPlugin` 挂载于 `attempt` 槽位支持 `OutputValidationError` 自愈重试。
+- **故障与控制流边界**：`Catch`/`RetryPolicy` 拒绝非 `Exception` 的 `BaseException`；`FlowControlSignal` 绕过 `Catch`/`Safe`/`RetryMiddleware`，节点级与流级分别标记 `NodeStatus.SUSPENDED` / `FlowStatus.SUSPENDED`，`Par`/`Map` 按分支索引确定性聚合信号且信号优先于兄弟普通异常透传；`@node(void=True)` 与 `ExtExpr(pipe_out="empty")` 内部返回无管道哨兵避免覆写下游默认值。
+- **Tier 1/2 组合**：实现 `ComposableFlowRunner.with_components(components)` 的外部运行器可复用 `Runtime` 装配的 Tier 2 组件；普通 `FlowRunner` 混用任何 Tier 2 选项（含 `resources`）立即抛 `WiringError`。
 
 ## 文档 SSOT 规则
 
-- **API 唯一事实源**：新增或变更公开签名、字段、默认值与行为时，同步更新 `docs/API参考.md`；`README.md` 与 `CLAUDE.md` 仅保留概览与索引，避免重复抄录字段表。
-- **可执行文档示例**：`tests/test_docs_examples.py` 自动执行 `README.md` 与 `docs/API参考.md` 中所有 ```` ```python ```` 代码块（非可执行签名块统一使用 ```` ```signature ````）。修改文档后务必运行 `pdm run pytest tests/test_docs_examples.py`。
+- 核心设计契约文档：[docs/核心架构设计文档.md](docs/核心架构设计文档.md)（架构不变量、无环 DAG、两层 SPI 与控制流语义 SSOT）；公开接口参考：[docs/API参考.md](docs/API参考.md)。
+- 变更公开签名、行为或架构契约时，同步更新 `docs/核心架构设计文档.md` 与 `docs/API参考.md`。
+- `tests/test_docs_examples.py` 自动执行 `README.md` 与 `docs/API参考.md` 中所有 ```` ```python ```` 代码块（纯签名说明块统一使用 ```` ```signature ````）。修改文档后务必运行 `uv run --frozen pytest tests/test_docs_examples.py`。

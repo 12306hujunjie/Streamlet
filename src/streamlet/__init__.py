@@ -1,32 +1,6 @@
-"""Streamlet -- Type-driven declarative workflow DAG framework."""
+"""Streamlet v3 declarative algebraic DAG workflow microkernel."""
 
-from .engine import Engine
-from .exceptions import (
-    MaxStepsError,
-    NodeTimeoutError,
-    NodeValidationError,
-    RetryExhaustedError,
-    StreamletError,
-    WiringError,
-)
-from .flow import Flow, Node, loop, node, safe
-from .ir import Depends, Result
-from .retry import RetryPolicy
+from __future__ import annotations
 
-__all__ = [
-    "Depends",
-    "Engine",
-    "Flow",
-    "MaxStepsError",
-    "Node",
-    "NodeTimeoutError",
-    "NodeValidationError",
-    "Result",
-    "RetryExhaustedError",
-    "RetryPolicy",
-    "StreamletError",
-    "WiringError",
-    "loop",
-    "node",
-    "safe",
-]
+__version__ = "3.0.0a1"
+__all__: list[str] = ["__version__"]

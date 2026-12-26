@@ -44,27 +44,27 @@ repos:
   # Project quality gates
   - repo: local
     hooks:
-      - id: pdm-lock-check
-        name: Check PDM lockfile
-        entry: pdm lock --check
+      - id: uv-lock-check
+        name: Check uv lockfile
+        entry: uv lock --check
         language: system
-        files: ^(pyproject\.toml|pdm\.lock)$
+        files: ^(pyproject\.toml|uv\.lock)$
         pass_filenames: false
       - id: mypy
         name: MyPy Type Checker
-        entry: pdm run mypy src/streamlet/ tests/typecheck/
+        entry: uv run mypy src/streamlet/ tests/typecheck/
         language: system
         types: [python]
         pass_filenames: false
       - id: bandit
         name: Bandit Security Linter
-        entry: pdm run bandit -r src/
+        entry: uv run bandit -r src/
         language: system
         types: [python]
         pass_filenames: false
       - id: pytest
         name: Run tests
-        entry: pdm run pytest
+        entry: uv run pytest
         language: system
         types: [python]
         pass_filenames: false

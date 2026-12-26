@@ -1,360 +1,198 @@
-"""Static mypy --strict contracts for Streamlet's 15 + 21 public exports."""
+"""Strict mypy type-inference verification for Streamlet v3 public API & SPI."""
 
 from __future__ import annotations
 
-import inspect
-from collections.abc import Callable
-from typing import Annotated, Any
+from collections.abc import Mapping
+from typing import Any
 
 from typing_extensions import assert_type
 
-import streamlet
-import streamlet.plugins
 from streamlet import (
-    Depends,
-    Engine,
+    Error,
+    ErrorRecord,
     Flow,
-    MaxStepsError,
     Node,
-    NodeTimeoutError,
-    NodeValidationError,
     Result,
-    RetryExhaustedError,
     RetryPolicy,
+    Runtime,
     StreamletError,
     WiringError,
+    current_flow,
     loop,
+    named,
     node,
+    par,
     safe,
 )
+from streamlet.compiler import CompiledFlow
+from streamlet.dsl import ext
+from streamlet.ext.pydantic import PydanticPlugin
 from streamlet.plugins import (
-    ArtifactRef,
-    ArtifactStore,
-    FlowGraph,
-    GraphEdge,
-    GraphNode,
-    InMemoryStore,
-    LocalWorker,
+    InterpreterRunner,
+    LocalExecutor,
     LoggingPlugin,
-    NextTaskCall,
+    MermaidCompiler,
+)
+from streamlet.spi import (
+    ComposableFlowRunner,
+    Event,
+    Executor,
+    ExtensionContext,
+    ExtensionHandler,
+    FlowCompiler,
+    FlowRunner,
+    Middleware,
+    NextCall,
+    NodeCall,
     Observer,
-    RetryMiddleware,
-    StreamletPlugin,
-    TaskContext,
-    TaskEvent,
-    TaskMiddleware,
-    TaskSpec,
-    TaskStatus,
-    TimeoutMiddleware,
-    ValidationMiddleware,
-    Worker,
-    render_mermaid,
+    Plugin,
+    RuntimeBuilder,
+    RuntimeComponents,
+    ValueHandle,
+    ValueResolver,
 )
 
-# Verify modules are referenced and exports exist
-assert_type(streamlet.__all__, list[str])
-assert_type(streamlet.plugins.__all__, list[str])
-
-
-def raw_sync(value: int, /) -> int:
-    return value + 1
-
-
-# All 4 @node overloads: async subflow, async, sync subflow, sync
-@node
-def identity_str(s: str) -> str:
-    return s
-
 
 @node
-def identity_float(f: float) -> float:
-    return f
-
-
-@node
-async def async_subflow_node(x: int, /) -> Flow[str]:
-    return make_str(x=x) >> identity_str
-
-
-@node
-async def async_node(x: int, /) -> str:
-    return str(x)
-
-
-@node
-def sync_subflow_node(x: int, /) -> Flow[float]:
-    return make_float(x=x) >> identity_float
-
-
-@node
-def sync_node(x: int, /) -> int:
+def inc(x: int) -> int:
     return x + 1
 
 
 @node
-def named_node(x: int) -> int:
-    return x + 1
+async def to_str(x: int) -> str:
+    return str(x)
 
 
-@node
-def make_str(x: int) -> str:
+@node(void=True)
+def log_void(x: int) -> str:
     return str(x)
 
 
 @node
-def make_float(x: int) -> float:
-    return float(x)
+def make_sub(x: int) -> Flow[str]:
+    return to_str(x)
 
 
-@node
-def consume_pair(a: int, b: str) -> tuple[int, str]:
-    return (a, b)
+async def check_dsl_inference() -> None:
+    assert_type(inc.run(1), int)
+    assert_type(await inc.arun(1), int)
+    assert_type(to_str.run(1), str)
+    assert_type(await to_str.arun(1), str)
+    assert_type(log_void.run(1), None)
+    assert_type(make_sub.run(1), str)
+    n_int: Node[[int], int] = inc
+    n_str: Node[[int], str] = to_str
+    n_void: Node[[int], None] = log_void
+    n_sub: Node[[int], str] = make_sub
+    del n_int, n_str, n_void, n_sub
+
+    f_seq = inc >> to_str
+    assert_type(f_seq, Flow[str])
+    assert_type(f_seq.run(1), str)
+    assert_type(await f_seq.arun(1), str)
+
+    f_named = named("s", inc)
+    assert_type(f_named, Flow[int])
+
+    f_safe = safe(to_str)
+    assert_type(f_safe, Flow[Result[str]])
+    assert_type(f_safe.run(1), Result[str])
+
+    f_loop = loop(inc, max_steps=3)
+    assert_type(f_loop, Flow[int])
+
+    f_par = par(inc, to_str)
+    assert_type(f_par, Flow[tuple[Any, ...]])
+
+    f_fb = inc | to_str
+    assert_type(f_fb, Flow[int | str])
+
+    compiled = f_seq.compile(portable=True)
+    assert_type(compiled, CompiledFlow)
+
+    _ = ext("hitl", "wait", pipe_out="single", child_pipe="inherit")
+    _ = Error
+    _ = ErrorRecord
+    _ = RetryPolicy()
+    _ = StreamletError("x")
+    _ = WiringError("w")
+    _ = current_flow
 
 
-@node()
-def factory_bare(x: int, /) -> int:
-    return x
+class _MyHandle:
+    __streamlet_handle__: bool = True
 
 
-@node(name="cfg", tags=("cpu", "fp16"), retry=2, timeout=1.5)
-def factory_configured(x: int, /) -> int:
-    return x
-
-
-@node(tags="gpu", retry=RetryPolicy(max_attempts=2))
-def factory_policy(x: int, /) -> int:
-    return x
-
-
-assert_type(async_subflow_node, Node[[int], str])
-assert_type(async_node, Node[[int], str])
-assert_type(sync_subflow_node, Node[[int], float])
-assert_type(sync_node, Node[[int], int])
-assert_type(factory_bare, Node[[int], int])
-assert_type(factory_configured, Node[[int], int])
-assert_type(factory_policy, Node[[int], int])
-assert_type(node(raw_sync), Node[[int], int])
-assert_type(node(raw_sync, name="direct", tags=["cpu"]), Node[[int], int])
-
-bare_decorator = node()
-configured_decorator = node(name="dec", tags={"cpu"})
-assert_type(bare_decorator(raw_sync), Node[[int], int])
-assert_type(configured_decorator(raw_sync), Node[[int], int])
-
-# TYPE_CHECKING kwarg-only __call__ binding on Node and Flow
-bound_node = named_node(x=1)
-assert_type(bound_node, Node[Any, int])
-assert_type(bound_node.run(), int)
-
-# Composable DSL & heterogeneous [a, b] >> c (Sequence[object])
-seq_flow = sync_node >> make_str
-assert_type(seq_flow, Flow[str])
-assert_type(seq_flow.graph, FlowGraph)
-assert_type(seq_flow.to_mermaid(), str)
-assert_type(seq_flow(x=3), Flow[str])
-assert_type(seq_flow >> make_float, Flow[float])
-assert_type(seq_flow >> seq_flow, Flow[str])
-
-# Negative checks: positional args rejected by TYPE_CHECKING kwarg-only __call__
-named_node(1)  # type: ignore[call-arg]
-seq_flow(1)  # type: ignore[call-arg]
-
-hetero_parallel = [sync_node, make_str] >> consume_pair
-assert_type(hetero_parallel, Flow[tuple[int, str]])
-
-mapped_flow = sync_node >> [make_str, ...]
-assert_type(mapped_flow, Flow[Any])
-
-routed_flow = sync_node >> {1: make_str, ...: make_float}
-assert_type(routed_flow, Flow[Any])
-
-fallback_flow = sync_node | factory_bare
-assert_type(fallback_flow, Flow[int])
-mixed_fallback_flow = sync_node | make_str
-assert_type(mixed_fallback_flow, Flow[int | str])
-seq_fallback_flow = sync_node | [make_str]
-assert_type(seq_fallback_flow, Flow[Any])
-
-repeated_flow = sync_node * 3
-assert_type(repeated_flow, Flow[int])
-
-r_repeated_flow = 3 * sync_node
-assert_type(r_repeated_flow, Flow[int])
-
-looped_flow = loop(sync_node, until=lambda v: v > 3, max_steps=5)
-assert_type(looped_flow, Flow[int])
-looped_flow_input = loop(seq_flow, max_steps=2)
-assert_type(looped_flow_input, Flow[str])
-looped_seq = loop([sync_node, make_str], max_steps=2)
-assert_type(looped_seq, Flow[Any])
-
-# safe() overloads
-safe_node = safe(sync_node)
-assert_type(safe_node, Flow[Result[int]])
-typed_flow: Flow[str] = seq_flow
-safe_flow = safe(typed_flow)
-assert_type(safe_flow, Flow[Result[str]])
-safe_seq = safe([sync_node, make_str])
-assert_type(safe_seq, Flow[Result[Any]])
-
-# Depends
-dep_marker = Depends(sync_node)
-assert_type(dep_marker, Depends)
-
-
-@node
-def uses_depends(val: Annotated[int, Depends(sync_node)]) -> int:
-    return val
-
-
-# Exceptions
-def check_exceptions() -> None:
-    base = StreamletError("base", node_name="n", context={"k": 1})
-    wiring = WiringError("wire")
-    val_err = NodeValidationError("val", phase="output", node_name="n")
-    timeout_err = NodeTimeoutError("timeout", timeout_seconds=1.0)
-    exhausted = RetryExhaustedError("retry", attempts=3, last_exception=ValueError())
-    max_err = MaxStepsError("steps", steps=5, max_steps=4)
-    assert_type(base, StreamletError)
-    assert_type(wiring, WiringError)
-    assert_type(val_err, NodeValidationError)
-    assert_type(timeout_err, NodeTimeoutError)
-    assert_type(exhausted, RetryExhaustedError)
-    assert_type(max_err, MaxStepsError)
-
-
-# Engine & SPI plugins
-class MyPlugin:
-    def init_engine(self, engine: Engine) -> None:
-        engine.extensions["flag"] = True
-        engine.add_worker(LocalWorker(tags={"gpu"}))
-        engine.set_store(InMemoryStore())
-        engine.add_middleware(ValidationMiddleware())
-        engine.add_middleware(TimeoutMiddleware())
-        engine.add_observer(LoggingPlugin())
-
-
-class CustomWorker:
-    @property
-    def tags(self) -> frozenset[str]:
-        return frozenset({"custom"})
-
-    async def execute(
-        self,
-        task: TaskSpec,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-        ctx: TaskContext,
-    ) -> Any:
-        del ctx
-        return task.fn(*args, **kwargs)
-
-
-class CustomStore:
-    async def put(
-        self,
-        value: Any,
-        *,
-        run_id: str,
-        key: str,
-        type_hint: Any = Any,
-    ) -> Any:
-        del run_id, key, type_hint
+class _MyResolver:
+    async def resolve(self, value: Any) -> Any:
         return value
 
-    async def get(self, ref_or_value: Any, *, type_hint: Any = Any) -> Any:
-        del type_hint
-        return ref_or_value
+
+class _MyMiddleware:
+    async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+        return await call_next(call)
 
 
-class CustomMiddleware:
-    async def __call__(
-        self,
-        call_next: NextTaskCall,
-        task: TaskSpec,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-        ctx: TaskContext,
-    ) -> Any:
-        return await call_next(task, args, kwargs, ctx)
-
-
-class CustomObserver(Observer):
-    def on_task_event(self, event: TaskEvent) -> None:
+class _MyObserver:
+    def __call__(self, event: Event) -> None:
         del event
 
 
-def check_plugins_spi() -> None:
-    plugin: StreamletPlugin = MyPlugin()
-    worker: Worker = CustomWorker()
-    store: ArtifactStore = CustomStore()
-    mw: TaskMiddleware = CustomMiddleware()
-    obs: Observer = CustomObserver()
-    eng = Engine(
-        workers=[worker, LocalWorker(tags={"cpu"})],
-        default_worker=LocalWorker(),
-        store=store,
-        middlewares=[mw, ValidationMiddleware()],
-        observers=[obs, LoggingPlugin()],
-        plugins=[plugin],
-        use_defaults=False,
-        strict_tags=True,
-        max_steps=50,
+class _MyExtHandler:
+    async def __call__(self, ctx: ExtensionContext) -> Any:
+        return await ctx.eval_child(0)
+
+
+class _MyPlugin:
+    def configure(self, builder: RuntimeBuilder) -> None:
+        builder.add_middleware(_MyMiddleware(), stage="attempt")
+        builder.add_observer(_MyObserver())
+        builder.add_extension("custom", _MyExtHandler())
+
+
+class _MyComposableRunner:
+    def with_components(self, components: RuntimeComponents) -> FlowRunner:
+        return InterpreterRunner.from_components(components)
+
+    async def arun(
+        self,
+        compiled: CompiledFlow,
+        args: tuple[Any, ...] = (),
+        kwargs: Mapping[str, Any] = {},
+        *,
+        run_id: str | None = None,
+        flow_name: str | None = None,
+        metadata: Mapping[str, Any] = {},
+        flow_timeout: float | None = None,
+    ) -> Any:
+        del compiled, args, kwargs, run_id, flow_name, metadata, flow_timeout
+        return None
+
+
+def check_spi_conformance() -> None:
+    exec_: Executor = LocalExecutor(tags="cpu")
+    runner: FlowRunner = InterpreterRunner(default_executor=exec_)
+    composable: ComposableFlowRunner = _MyComposableRunner()
+    compiler: FlowCompiler[str] = MermaidCompiler()
+    handle: ValueHandle = _MyHandle()
+    resolver: ValueResolver = _MyResolver()
+    mw: Middleware = _MyMiddleware()
+    obs: Observer = _MyObserver()
+    ext_h: ExtensionHandler = _MyExtHandler()
+    plugin: Plugin = _MyPlugin()
+    pyd_plugin: Plugin = PydanticPlugin()
+    log_plugin: Plugin = LoggingPlugin()
+
+    rt = Runtime(
+        runner=composable,
+        executors=[exec_],
+        middlewares=[mw],
+        observers=[obs],
+        plugins=[plugin, pyd_plugin, log_plugin],
+        resolver=resolver,
+        extensions={"custom": ext_h},
     )
-    eng.add_middleware(RetryMiddleware())
-    assert_type(eng.workers, tuple[Worker, ...])
-    assert_type(eng.default_worker, Worker)
-    assert_type(eng.store, ArtifactStore)
-    assert_type(eng.middlewares, tuple[TaskMiddleware, ...])
-    assert_type(eng.observers, tuple[Observer, ...])
-    assert_type(eng.plugins, tuple[StreamletPlugin, ...])
-    assert_type(eng.extensions, dict[str, Any])
-    assert_type(eng.strict_tags, bool)
-    assert_type(eng.max_steps, int)
-
-    g_node = GraphNode(id="v1", name="a", kind="task")
-    g_edge = GraphEdge(source="v1", target="v2", kind="next")
-    f_graph = FlowGraph(
-        name="demo",
-        entry_id="v1",
-        output_ids=("v1",),
-        nodes=(g_node,),
-        edges=(g_edge,),
-    )
-    assert_type(render_mermaid(f_graph), str)
-
-    ref = ArtifactRef(uri="mem://1", metadata={"k": "v"})
-    assert_type(ref.uri, str)
-    spec = TaskSpec(
-        id="t1",
-        name="fn",
-        fn=raw_sync,
-        kind="sync",
-        signature=inspect.signature(raw_sync),
-    )
-    event = TaskEvent(
-        run_id="r1",
-        task_id="t1",
-        node_name="fn",
-        status=TaskStatus.COMPLETED,
-    )
-    ctx = TaskContext(run_id="r1", task_id="t1", store=InMemoryStore())
-    assert_type(spec, TaskSpec)
-    assert_type(event, TaskEvent)
-    assert_type(ctx, TaskContext)
-
-    nxt: NextTaskCall | None = None
-    assert nxt is None
-
-    fn_check: Callable[[FlowGraph], str] = render_mermaid
-    assert_type(fn_check(f_graph), str)
-
-
-async def check_async_api(flow: Flow[str], target_node: Node[[int], int]) -> str:
-    res = await flow.arun("x")
-    assert_type(res, str)
-    n_res = await target_node.arun(1)
-    assert_type(n_res, int)
-    e_res = await Engine().arun(flow, "x")
-    assert_type(e_res, Any)
-    return res
+    assert_type(rt.runner, FlowRunner)
+    assert_type(rt.components, RuntimeComponents | None)
+    assert_type(rt.resolver, ValueResolver | None)
+    del runner, compiler, handle

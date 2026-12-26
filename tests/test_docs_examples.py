@@ -1,4 +1,4 @@
-"""自动验证 Markdown 文档中的 Python 示例。"""
+"""Automatically extract and execute all Python code blocks in Markdown docs."""
 
 from __future__ import annotations
 
@@ -12,8 +12,8 @@ import pytest
 from markdown_it import MarkdownIt
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DOC_PATHS = ("README.md", "docs/API参考.md")
-DOC_EXAMPLE_TIMEOUT_SECONDS = 5.0
+DOC_PATHS = ("README.md", "docs/API参考.md", "docs/核心架构设计文档.md")
+DOC_EXAMPLE_TIMEOUT_SECONDS = 10.0
 PythonExecution = Literal["runnable", "compile-only"]
 
 _DOC_EXAMPLE_RUNNER = """\
@@ -39,7 +39,6 @@ class MarkdownBlock:
 def _load_markdown_blocks(path: str) -> list[MarkdownBlock]:
     content = (PROJECT_ROOT / path).read_text(encoding="utf-8")
     blocks: list[MarkdownBlock] = []
-
     for token in MarkdownIt("commonmark").parse(content):
         if token.type != "fence":
             continue
@@ -54,7 +53,6 @@ def _load_markdown_blocks(path: str) -> list[MarkdownBlock]:
                 code=token.content,
             )
         )
-
     return blocks
 
 
@@ -81,68 +79,30 @@ def _python_execution(block: MarkdownBlock) -> PythonExecution:
     )
 
 
-def _compile_example(block: MarkdownBlock) -> None:
-    compile(
-        block.code,
-        f"{block.path}:{block.line}",
-        "exec",
-        dont_inherit=True,
-    )
-
-
-def _output_text(output: str | bytes | None) -> str:
-    if isinstance(output, bytes):
-        return output.decode(errors="replace")
-    return output or ""
-
-
-def _example_failure(
-    block: MarkdownBlock,
-    summary: str,
-    *,
-    stdout: str | bytes | None,
-    stderr: str | bytes | None,
-) -> AssertionError:
-    return AssertionError(
-        f"Markdown example at {_block_id(block)} {summary}\n"
-        f"stdout:\n{_output_text(stdout)}\n"
-        f"stderr:\n{_output_text(stderr)}"
-    )
-
-
 def _execute_example(block: MarkdownBlock) -> None:
-    try:
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-X",
-                "utf8",
-                "-c",
-                _DOC_EXAMPLE_RUNNER,
-                block.path,
-                str(block.line),
-            ],
-            input=block.code,
-            encoding="utf-8",
-            capture_output=True,
-            cwd=PROJECT_ROOT,
-            timeout=DOC_EXAMPLE_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise _example_failure(
-            block,
-            f"timed out after {DOC_EXAMPLE_TIMEOUT_SECONDS:g} seconds",
-            stdout=exc.stdout,
-            stderr=exc.stderr,
-        ) from exc
-
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-X",
+            "utf8",
+            "-W",
+            "error",
+            "-c",
+            _DOC_EXAMPLE_RUNNER,
+            block.path,
+            str(block.line),
+        ],
+        input=block.code,
+        encoding="utf-8",
+        capture_output=True,
+        cwd=PROJECT_ROOT,
+        timeout=DOC_EXAMPLE_TIMEOUT_SECONDS,
+        check=False,
+    )
     if result.returncode != 0:
-        raise _example_failure(
-            block,
-            f"failed with exit code {result.returncode}",
-            stdout=result.stdout,
-            stderr=result.stderr,
+        raise AssertionError(
+            f"Markdown example at {_block_id(block)} failed (rc={result.returncode})\n"
+            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
         )
 
 
@@ -152,6 +112,6 @@ PYTHON_BLOCKS = _load_blocks_by_language("python")
 @pytest.mark.parametrize("block", PYTHON_BLOCKS, ids=_block_id)
 def test_documented_python_block(block: MarkdownBlock) -> None:
     if _python_execution(block) == "compile-only":
-        _compile_example(block)
+        compile(block.code, _block_id(block), "exec", dont_inherit=True)
     else:
         _execute_example(block)

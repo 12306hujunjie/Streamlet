@@ -73,9 +73,7 @@ from streamlet.validation import (
 )
 from streamlet.validator import compile_flow
 
-CODEC_SOURCE_PATH = (
-    Path(__file__).resolve().parents[1] / "src" / "streamlet" / "codec.py"
-)
+CODEC_PACKAGE_DIR = Path(__file__).resolve().parents[1] / "src" / "streamlet" / "codec"
 
 
 # ---------------------------------------------------------------------------
@@ -410,22 +408,29 @@ def test_validate_call_args_and_validate_return_value() -> None:
 
 
 def test_codec_source_has_zero_importlib_and_no_anyio() -> None:
-    tree = ast.parse(
-        CODEC_SOURCE_PATH.read_text(encoding="utf-8"),
-        filename=str(CODEC_SOURCE_PATH),
-    )
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                root = alias.name.split(".", 1)[0]
-                assert root not in {"importlib", "anyio"}, f"Forbidden import: {root}"
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            root = node.module.split(".", 1)[0]
-            assert root not in {"importlib", "anyio"}, f"Forbidden import: {root}"
-        elif isinstance(node, ast.Attribute):
-            assert node.attr != "import_module"
-        elif isinstance(node, ast.Name):
-            assert node.id != "__import__"
+    codec_files = sorted(CODEC_PACKAGE_DIR.rglob("*.py"))
+    assert codec_files, f"Expected codec submodules under {CODEC_PACKAGE_DIR}"
+    for py_file in codec_files:
+        tree = ast.parse(
+            py_file.read_text(encoding="utf-8"),
+            filename=str(py_file),
+        )
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".", 1)[0]
+                    assert root not in {"importlib", "anyio"}, (
+                        f"{py_file.name}: Forbidden import: {root}"
+                    )
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                root = node.module.split(".", 1)[0]
+                assert root not in {"importlib", "anyio"}, (
+                    f"{py_file.name}: Forbidden import: {root}"
+                )
+            elif isinstance(node, ast.Attribute):
+                assert node.attr != "import_module", f"{py_file.name}: import_module"
+            elif isinstance(node, ast.Name):
+                assert node.id != "__import__", f"{py_file.name}: __import__"
 
     code = (
         "import sys, streamlet.codec, streamlet.validation; "

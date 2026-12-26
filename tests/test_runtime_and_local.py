@@ -1,0 +1,407 @@
+"""Tests for Runtime, LocalRunner, explicit middlewares, timeouts, retries, Mermaid."""
+
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import logging
+import threading
+import time
+from collections.abc import Mapping
+from dataclasses import replace
+from typing import Any
+
+import pytest
+
+from streamlet import (
+    RetryPolicy,
+    Runtime,
+    WiringError,
+    current_flow,
+    loop,
+    named,
+    node,
+    par,
+    safe,
+)
+from streamlet.compiler import CompiledFlow
+from streamlet.dsl import ext
+from streamlet.exceptions import (
+    FlowControlSignal,
+    FlowTimeoutError,
+    NodeTimeoutError,
+    RetryExhaustedError,
+)
+from streamlet.ir import EMPTY_MAP
+from streamlet.local import (
+    LocalExecutor,
+    LocalRunner,
+    LoggingMiddleware,
+    RetryMiddleware,
+    TimeoutMiddleware,
+    default_middlewares,
+)
+from streamlet.mermaid import MermaidCompiler, render_mermaid
+from streamlet.runtime import current_runtime
+from streamlet.spi import (
+    NextCall,
+    NodeCall,
+    run_node_callable,
+    run_node_callable_sync,
+)
+from streamlet.validation import PydanticValidationMiddleware
+from tests.conftest import TaggedFuncExecutor
+
+
+def test_runtime_immutability_with_context_and_reentry_guard() -> None:
+    @node
+    def read_res(x: int) -> int:
+        return x + current_flow().resource("k")
+
+    rt1 = Runtime(resources={"k": 1}, concurrency=2)
+    rt2 = rt1.with_(resources={"k": 10}, strict_tags=True)
+    assert rt1.resources["k"] == 1 and rt2.resources["k"] == 10
+    assert rt1.concurrency == 2 and rt2.strict_tags is True
+    assert rt1.default_executor is not None
+    assert rt1.extensions == EMPTY_MAP and rt1.executors == ()
+    assert rt1.resolve_value is None
+    assert rt1.with_() is rt1
+    assert rt1.with_(concurrency=None).concurrency is None
+    assert rt1.with_(resources=None).resources == EMPTY_MAP
+    assert rt1.with_(extensions=None).extensions == EMPTY_MAP
+
+    with pytest.raises(AttributeError):
+        rt1.foo = 1  # type: ignore[attr-defined]
+    with pytest.raises(AttributeError):
+        del rt1._runner  # type: ignore[attr-defined]
+
+    with rt2:
+        assert current_runtime() is rt2
+        assert read_res.run(5) == 15
+
+    # Bounded runtime re-entry guard
+    @node
+    def reenter(x: int) -> int:
+        return rt1.run(read_res, x)
+
+    with pytest.raises(WiringError, match="Cannot re-enter bounded Runtime"):
+        rt1.run(reenter, 1)
+
+    # Validation errors on Runtime & LocalRunner
+    with pytest.raises(TypeError):
+        Runtime(runner="not-a-runner")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match=">= 1 tag"):
+        Runtime(executors=[LocalExecutor()])
+    with pytest.raises(TypeError, match="resolve_value"):
+        LocalRunner(resolve_value=123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Extension kind"):
+        LocalRunner(extensions={" ": lambda ctx: None})  # type: ignore[dict-item]
+    with pytest.raises(WiringError, match="Expected Flow"):
+        rt1.run(123)  # type: ignore[arg-type]
+    with pytest.raises(WiringError, match="Cannot specify both middlewares"):
+        rt1.with_(middlewares=(), validate=False)
+    with pytest.raises(WiringError, match="Cannot combine runner"):
+        rt1.with_(runner=LocalRunner(), strict_tags=True)
+    with pytest.raises(LookupError):
+        current_flow()
+
+
+async def test_runtime_sync_inside_running_loop_raises_wiring_error() -> None:
+    @node
+    def ok() -> int:
+        return 1
+
+    with pytest.raises(WiringError, match="running event loop"):
+        Runtime().run(ok)
+
+
+def test_executor_tag_routing_and_strict_tags() -> None:
+    wide = TaggedFuncExecutor({"gpu", "cuda12", "h100"}, label="wide")
+    exact = TaggedFuncExecutor({"gpu", "cuda12"}, label="exact")
+
+    @node(tags={"gpu", "cuda12"})
+    def gpu_step(x: int) -> int:
+        return x + 1
+
+    @node(tags={"tpu"})
+    def tpu_step(x: int) -> int:
+        return x + 2
+
+    @node
+    def plain_step(x: int) -> int:
+        return x + 3
+
+    rt = Runtime(executors=[wide, exact], strict_tags=True)
+    assert rt.run(plain_step >> gpu_step, 1) == 5
+    assert len(exact.calls) == 1 and len(wide.calls) == 0
+
+    with pytest.raises(WiringError, match="No executor matches"):
+        rt.run(tpu_step, 1)
+
+    # Non-strict falls back to default_executor
+    assert rt.with_(strict_tags=False).run(tpu_step, 1) == 3
+
+
+def test_default_middlewares_order_and_explicit_takeover() -> None:
+    defaults = default_middlewares()
+    assert [type(m) for m in defaults] == [
+        RetryMiddleware,
+        PydanticValidationMiddleware,
+        TimeoutMiddleware,
+    ]
+    no_val = default_middlewares(validate=False)
+    assert [type(m) for m in no_val] == [RetryMiddleware, TimeoutMiddleware]
+
+    trace: list[str] = []
+
+    class TraceMW:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            trace.append(f"in:{self.label}:{call.attempt}")
+            res = await call_next(call)
+            trace.append(f"out:{self.label}:{call.attempt}")
+            return res
+
+    calls = 0
+
+    @node(retry=RetryPolicy(max_attempts=2, backoff_s=0.0))
+    def flaky() -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("once")
+        return "ok"
+
+    rt = Runtime(
+        middlewares=default_middlewares(
+            outer=[TraceMW("outer")],
+            attempt=[TraceMW("attempt")],
+        )
+    )
+    assert rt.run(flaky) == "ok"
+    assert trace == [
+        "in:outer:1",
+        "in:attempt:1",
+        "in:attempt:2",
+        "out:attempt:2",
+        "out:outer:1",
+    ]
+
+    # Empty middlewares disables retry, validation, and timeout
+    calls = 0
+    with pytest.raises(RuntimeError, match="once"):
+        Runtime(middlewares=()).run(flaky)
+
+
+async def test_retry_reclamp_preserves_outer_timeout_and_business_timeout_error() -> (
+    None
+):
+    seen_timeouts: list[float | None] = []
+    attempts = 0
+
+    class CapTimeoutMW:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            return await call_next(replace(call, timeout_s=0.2))
+
+    class InspectMW:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            seen_timeouts.append(call.timeout_s)
+            return await call_next(call)
+
+    @node(timeout=10.0, retry=RetryPolicy(max_attempts=3, backoff_s=0.0))
+    def fail_twice() -> int:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise RuntimeError("retry")
+        return 77
+
+    rt = Runtime(
+        middlewares=default_middlewares(
+            outer=[CapTimeoutMW()],
+            attempt=[InspectMW()],
+        )
+    )
+    assert await rt.aexecute(fail_twice, flow_timeout=5.0) == 77
+    assert len(seen_timeouts) == 3
+    assert all(t is not None and t <= 0.2 for t in seen_timeouts)
+
+    # Business TimeoutError inside node is NOT misclassified as Node/FlowTimeoutError
+    @node(timeout=2.0)
+    async def biz_timeout() -> int:
+        raise TimeoutError("upstream socket")
+
+    with pytest.raises(TimeoutError, match="upstream socket") as exc_info:
+        await Runtime().aexecute(biz_timeout, flow_timeout=5.0)
+    assert not isinstance(exc_info.value, (NodeTimeoutError, FlowTimeoutError))
+
+
+async def test_timeout_and_retry_budgets_exhaustion() -> None:
+    @node(timeout=0.03, retry=RetryPolicy(max_attempts=2, backoff_s=0.0))
+    async def slow_async() -> int:
+        await asyncio.sleep(1.0)
+        return 1
+
+    with pytest.raises(RetryExhaustedError) as exc_info:
+        await Runtime().arun(slow_async)
+    assert isinstance(exc_info.value.__cause__, NodeTimeoutError)
+
+    @node(retry=RetryPolicy(max_attempts=5, backoff_s=0.05, max_duration=0.02))
+    def slow_backoff() -> int:
+        raise RuntimeError("boom")
+
+    with pytest.raises(RetryExhaustedError, match="max_duration"):
+        await Runtime().arun(slow_backoff)
+
+    @node(retry=RetryPolicy(max_attempts=5, backoff_s=1.0))
+    def long_backoff() -> int:
+        raise RuntimeError("boom")
+
+    with pytest.raises(FlowTimeoutError):
+        await Runtime().aexecute(long_backoff, flow_timeout=0.05)
+
+
+async def test_flow_timeout_sets_cancel_event_without_middlewares() -> None:
+    cancelled_seen = threading.Event()
+
+    @node
+    def blocking_sync() -> int:
+        ctx = current_flow()
+        for _ in range(100):
+            if ctx.node.is_cancelled():
+                cancelled_seen.set()
+                return -1
+            time.sleep(0.01)
+        return 0
+
+    with pytest.raises(FlowTimeoutError):
+        await Runtime(middlewares=()).aexecute(blocking_sync, flow_timeout=0.05)
+    assert cancelled_seen.wait(timeout=1.0)
+
+
+async def test_logging_middleware_otel_context_and_flow_runner_wrapper(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    span_var: contextvars.ContextVar[str] = contextvars.ContextVar("span", default="")
+    seen_spans: list[str] = []
+    flow_events: list[str] = []
+
+    class SpanMiddleware:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            token = span_var.set(f"span:{call.step_path}")
+            try:
+                return await call_next(call)
+            finally:
+                span_var.reset(token)
+
+    class TracingFlowRunner:
+        def __init__(self, inner: LocalRunner) -> None:
+            self._inner = inner
+
+        async def arun(
+            self,
+            compiled: CompiledFlow,
+            args: tuple[Any, ...] = (),
+            kwargs: Mapping[str, Any] = EMPTY_MAP,
+            **opts: Any,
+        ) -> Any:
+            flow_events.append(f"start:{compiled.topology_digest[:8]}")
+            try:
+                result = await self._inner.arun(compiled, args, kwargs, **opts)
+            except BaseException as exc:
+                flow_events.append(f"end:{type(exc).__name__}")
+                raise
+            flow_events.append("end:ok")
+            return result
+
+    @node
+    def ok_step(x: int) -> int:
+        seen_spans.append(span_var.get())
+        return x + 1
+
+    @node
+    def fail_step(x: int) -> int:
+        raise RuntimeError("node-err")
+
+    @node
+    def suspend_step(x: int) -> int:
+        raise FlowControlSignal("pause")
+
+    log_mw = LoggingMiddleware(logger_name="streamlet.test", level=logging.INFO)
+    inner = LocalRunner(
+        middlewares=default_middlewares(outer=[log_mw, SpanMiddleware()])
+    )
+    rt = Runtime(runner=TracingFlowRunner(inner))
+
+    with caplog.at_level(logging.INFO, logger="streamlet.test"):
+        assert await rt.arun(ok_step, 5) == 6
+        with pytest.raises(RuntimeError, match="node-err"):
+            await rt.arun(fail_step, 1)
+        with pytest.raises(FlowControlSignal, match="pause"):
+            await rt.arun(suspend_step, 1)
+
+    assert seen_spans == ["span:/@ok_step"]
+    assert flow_events[0].startswith("start:") and flow_events[1] == "end:ok"
+    assert "end:RuntimeError" in flow_events and "end:FlowControlSignal" in flow_events
+    assert "Node started:" in caplog.text
+    assert "Node finished:" in caplog.text
+    assert "Node failed:" in caplog.text
+    assert "Node suspended:" in caplog.text
+
+    # run_node_callable / run_node_callable_sync direct contracts
+    @node
+    async def async_step(x: int) -> int:
+        rem = current_flow().node.remaining_timeout()
+        assert rem is not None and rem > 0.0
+        return x + 1
+
+    call_async = NodeCall("r", "f", "/@a", async_step.spec, args=(2,), timeout_s=5.0)
+    assert await run_node_callable(call_async) == 3
+    with pytest.raises(TypeError, match="cannot run via sync helper"):
+        run_node_callable_sync(call_async)
+
+
+def test_mermaid_compiler_all_11_ast_nodes_and_direction_validation() -> None:
+    @node(tags="gpu", void=True)
+    def leaf_a() -> None:
+        return None
+
+    @node
+    def leaf_b(x: int = 1) -> int:
+        return x
+
+    @node
+    def route_k(x: int) -> int:
+        return x
+
+    flow = (
+        named("grp", route_k(1))
+        >> par(leaf_b, safe(leaf_b))
+        >> {
+            1: loop(leaf_b, max_steps=2),
+            ...: (leaf_b | {(ValueError, KeyError): leaf_a, ...: leaf_b}),
+        }
+    )
+    mmd = MermaidCompiler(direction="TD").compile(flow.compile())
+    assert mmd.startswith("flowchart TD")
+    assert "@gpu void" in mmd
+    assert "ValueError, KeyError" in mmd
+    assert "loop (max=2)" in mmd
+
+    e_leaf = ext("hitl", "approve")
+    e_wrap = ext("hitl", "group", children=[leaf_b])
+    e_multi = ext("hitl", "multi", children=[leaf_a, leaf_b])
+    assert 'ext1[["hitl: approve"]]' in render_mermaid(e_leaf.expr)
+    assert 'subgraph ext1["hitl: group"]' in render_mermaid(e_wrap.expr)
+    multi_mmd = render_mermaid((route_k >> e_multi).expr)
+    assert 'ext_in3(("hitl: multi"))' in multi_mmd
+    assert '|"c0"|' in multi_mmd and '|"c1"|' in multi_mmd
+
+    with pytest.raises(WiringError, match="Unsupported Mermaid direction"):
+        render_mermaid(leaf_b.expr, direction="INVALID")
+    with pytest.raises(WiringError, match="Unsupported Mermaid direction"):
+        MermaidCompiler(direction="BAD")
+    with pytest.raises(ValueError, match="concurrency"):
+        LocalRunner(concurrency=0)

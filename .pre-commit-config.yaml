@@ -1,17 +1,6 @@
 # See https://pre-commit.com for more information
 # See https://pre-commit.com/hooks.html for more hooks
 repos:
-  # Ruff - Python linter and formatter (replaces flake8, black, isort)
-  - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.7
-    hooks:
-      - id: ruff-check
-        name: Ruff Linter
-        args: [--fix]
-      - id: ruff-format
-        name: Ruff Formatter
-        types_or: [python, pyi, jupyter]
-
   # Pre-commit hooks for general file checks
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v6.0.0
@@ -41,30 +30,42 @@ repos:
         name: Check docstring is first
         types: [python]
 
-  # Project quality gates
+  # Project quality gates (locked to uv.lock versions across local and CI)
   - repo: local
     hooks:
-      - id: pdm-lock-check
-        name: Check PDM lockfile
-        entry: pdm lock --check
+      - id: uv-lock-check
+        name: Check uv lockfile
+        entry: uv lock --check
         language: system
-        files: ^(pyproject\.toml|pdm\.lock)$
+        files: ^(pyproject\.toml|uv\.lock)$
+        pass_filenames: false
+      - id: ruff-check
+        name: Ruff Linter
+        entry: uv run --frozen ruff check src/ tests/
+        language: system
+        types: [python]
+        pass_filenames: false
+      - id: ruff-format
+        name: Ruff Formatter Check
+        entry: uv run --frozen ruff format --check src/ tests/
+        language: system
+        types_or: [python, pyi, jupyter]
         pass_filenames: false
       - id: mypy
         name: MyPy Type Checker
-        entry: pdm run mypy src/streamlet/ tests/typecheck/
+        entry: uv run --frozen mypy src/streamlet/ tests/typecheck/
         language: system
         types: [python]
         pass_filenames: false
       - id: bandit
         name: Bandit Security Linter
-        entry: pdm run bandit -r src/
+        entry: uv run --frozen bandit -r src/
         language: system
         types: [python]
         pass_filenames: false
       - id: pytest
         name: Run tests
-        entry: pdm run pytest
+        entry: uv run --frozen pytest
         language: system
         types: [python]
         pass_filenames: false

@@ -34,41 +34,76 @@ jobs:
       with:
         python-version: ${{ matrix.python-version }}
 
-    - name: Install PDM
-      run: |
-        python -m pip install --upgrade pip
-        pip install pdm
-
-    - name: Cache PDM dependencies
-      uses: actions/cache@v4
+    - name: Set up uv
+      uses: astral-sh/setup-uv@v5
       with:
-        path: |
-          ~/.cache/pdm
-          .venv
-        key: ${{ runner.os }}-pdm-${{ matrix.python-version }}-${{ hashFiles('pdm.lock') }}
-        restore-keys: |
-          ${{ runner.os }}-pdm-${{ matrix.python-version }}-
+        enable-cache: true
+        cache-dependency-glob: "uv.lock"
 
     - name: Check lockfile
-      run: pdm lock --check
+      run: uv lock --check
 
-    - name: Install dependencies
+    - name: Sync dependencies
+      run: uv sync --frozen --group dev
+
+    - name: Verify core isolated runtime and acyclic DAG
       run: |
-        pdm sync -G dev --clean
+        uv run --frozen --no-dev --isolated python -W error -c '
+        import streamlet
+        from pydantic import BaseModel
+        from immutables import Map as FrozenMap
+        from streamlet import RetryPolicy, Runtime, node, par
+        from streamlet.exceptions import OutputValidationError
+        from streamlet.spi import dumps, loads
+
+        assert len(streamlet.__all__) == 15
+        for mod in (
+            "streamlet", "streamlet.exceptions", "streamlet.ir", "streamlet.compiler",
+            "streamlet.spi", "streamlet.validation", "streamlet.local",
+            "streamlet.runtime", "streamlet.mermaid", "streamlet.dsl",
+        ):
+            __import__(mod)
+
+        class Score(BaseModel):
+            value: int
+
+        attempts = 0
+
+        @node(retry=RetryPolicy(max_attempts=2, backoff_s=0.0, retry_on=(OutputValidationError,)))
+        def score_it(x: int) -> Score:
+            global attempts
+            attempts += 1
+            if attempts == 1:
+                return {"value": "bad"}
+            return {"value": x + 1}
+
+        @node
+        def extract(s: Score) -> int:
+            return s.value
+
+        flow = par(score_it >> extract, node(lambda x: int(x) * 2))
+        compiled = flow.compile()
+        assert isinstance(compiled.node_specs, FrozenMap)
+        restored = loads(dumps(compiled))
+        assert restored.topology_digest == compiled.topology_digest
+        assert Runtime().run(flow, "4") == (5, 8)
+        assert attempts == 2
+        '
 
     - name: Run quality gates
       run: |
-        pdm run ruff check src/ tests/
-        pdm run ruff format --check src/ tests/
-        pdm run mypy src/streamlet/ tests/typecheck/
-        pdm run bandit -r src/
+        uv run --frozen ruff check src/ tests/
+        uv run --frozen ruff format --check src/ tests/
+        uv run --frozen mypy src/streamlet/ tests/typecheck/
+        uv run --frozen bandit -r src/
 
     - name: Run tests with pytest
       run: |
         mkdir -p reports
-        pdm run pytest tests/ \
+        uv run --frozen pytest tests/ \
           --verbose \
-          --cov=src/streamlet \
+          --cov=streamlet \
+          --cov-branch \
           --cov-report=xml \
           --cov-report=html \
           --cov-report=term-missing \
@@ -89,7 +124,9 @@ jobs:
 
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@v5
-      if: matrix.python-version == '3.10'
+      if: >-
+        matrix.python-version == '3.10'
+        && (github.event_name != 'pull_request' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
       with:
         files: ./coverage.xml
         flags: unittests
@@ -101,7 +138,9 @@ jobs:
 
     - name: Publish test results
       uses: EnricoMi/publish-unit-test-result-action@v2
-      if: always()
+      if: >-
+        always()
+        && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
       with:
         files: reports/junit.xml
         check_name: "Unit Test Results (Python ${{ matrix.python-version }})"

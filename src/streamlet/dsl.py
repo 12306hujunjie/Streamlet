@@ -1,0 +1,389 @@
+"""Minimal zero-method-chain declarative DSL (``@node``, ``Flow``, combinators)."""
+
+from __future__ import annotations
+
+import functools
+import inspect
+from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
+from typing import Any, Generic, Literal, ParamSpec, Protocol, TypeVar, cast, overload
+
+from streamlet import ir
+from streamlet.compiler import CompiledFlow, compile_flow
+from streamlet.exceptions import WiringError
+from streamlet.ir import EMPTY_MAP, Expr, NodeSpec, OutputRef, RetryPolicy
+from streamlet.mermaid import render_mermaid
+from streamlet.runtime import current_runtime
+from streamlet.spi import Result
+
+__all__ = ["Flow", "Node", "ext", "loop", "named", "node", "par", "safe"]
+
+P = ParamSpec("P")
+R = TypeVar("R")
+R_co = TypeVar("R_co", covariant=True)
+OutT = TypeVar("OutT")
+OutT_co = TypeVar("OutT_co", covariant=True)
+_NextT = TypeVar("_NextT")
+_AltT = TypeVar("_AltT")
+
+
+def _coerce_list(items: list[Any]) -> Expr:
+    if not items:
+        raise WiringError("Parallel or map list expression cannot be empty")
+    if len(items) == 2 and items[1] is Ellipsis:
+        if items[0] is Ellipsis:
+            raise WiringError("Map target cannot be Ellipsis")
+        return ir.Map(body=_coerce_expr(items[0]))
+    if any(item is Ellipsis for item in items):
+        raise WiringError("Map syntax requires exactly [step, ...]")
+    return ir.Par(branches=tuple(_coerce_expr(item) for item in items))
+
+
+def _coerce_expr(obj: Any, *, allow_route: bool = False) -> Expr:
+    if isinstance(obj, Flow):
+        return obj.expr
+    if isinstance(obj, list):
+        return _coerce_list(obj)
+    if allow_route and isinstance(obj, Mapping):
+        branches = tuple(
+            (key, _coerce_expr(branch))
+            for key, branch in obj.items()
+            if key is not Ellipsis
+        )
+        default = _coerce_expr(obj[...]) if ... in obj else None
+        return ir.Route(branches=branches, default=default)
+    expected = "Flow, list, or route dict" if allow_route else "Flow or list"
+    raise WiringError(f"Expected {expected}, got {type(obj).__name__!r}")
+
+
+def _coerce_catch(primary: Expr, other: Any) -> ir.Catch:
+    if not isinstance(other, Mapping):
+        return ir.Catch(primary=primary, default=_coerce_expr(other))
+    handlers: list[tuple[tuple[type[Exception], ...], Expr]] = []
+    default: Expr | None = None
+    for key, handler_obj in other.items():
+        if key is Ellipsis:
+            default = _coerce_expr(handler_obj)
+        elif isinstance(key, tuple):
+            if not key:
+                raise WiringError("Catch exception tuple cannot be empty")
+            handlers.append((key, _coerce_expr(handler_obj)))
+        else:
+            handlers.append(((key,), _coerce_expr(handler_obj)))
+    return ir.Catch(primary=primary, handlers=tuple(handlers), default=default)
+
+
+def _validate_repeat_count(count: Any) -> int:
+    try:
+        return ir.validate_positive_int("repeat count", count)
+    except (TypeError, ValueError) as exc:
+        raise WiringError(str(exc)) from exc
+
+
+class Flow(Generic[OutT_co]):
+    """Immutable declarative workflow wrapper around a Core Flow IR :data:`Expr`."""
+
+    __slots__ = ("_expr",)
+
+    def __init__(self, expr: Expr) -> None:
+        self._expr = expr
+
+    @property
+    def expr(self) -> Expr:
+        """Return the underlying immutable Flow IR expression."""
+        return self._expr
+
+    @property
+    def out(self) -> OutputRef:
+        """Return a lexical :class:`OutputRef` referencing this step's output."""
+        return OutputRef(self._expr)
+
+    @overload
+    def __rshift__(self, other: Flow[_NextT]) -> Flow[_NextT]: ...
+
+    @overload
+    def __rshift__(self, other: list[Any] | Mapping[Any, Any]) -> Flow[Any]: ...
+
+    def __rshift__(self, other: Any) -> Flow[Any]:
+        return Flow(ir.flatten_seq(self._expr, _coerce_expr(other, allow_route=True)))
+
+    def __rrshift__(self, other: list[Any]) -> Flow[OutT_co]:
+        return Flow(ir.flatten_seq(_coerce_expr(other), self._expr))
+
+    @overload
+    def __or__(self, other: Flow[_AltT]) -> Flow[OutT_co | _AltT]: ...
+
+    @overload
+    def __or__(self, other: list[Any] | Mapping[Any, Any]) -> Flow[Any]: ...
+
+    def __or__(self, other: Any) -> Flow[Any]:
+        return Flow(_coerce_catch(self._expr, other))
+
+    def __ror__(self, other: list[Any]) -> Flow[Any]:
+        return Flow(ir.Catch(primary=_coerce_expr(other), default=self._expr))
+
+    def __mul__(self, count: int) -> Flow[OutT_co]:
+        return Flow(ir.Loop(body=self._expr, max_steps=_validate_repeat_count(count)))
+
+    def __rmul__(self, count: int) -> Flow[OutT_co]:
+        return self.__mul__(count)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Flow[OutT_co]:
+        """Declaratively bind arguments onto this workflow's entry layer."""
+        return Flow(ir.Bind(self._expr, args=args, kwargs=kwargs))
+
+    def compile(self) -> CompiledFlow:
+        """Statically compile and validate this flow into a :class:`CompiledFlow`."""
+        return compile_flow(self._expr)
+
+    def to_mermaid(self, *, direction: str = "LR") -> str:
+        """Render this workflow as a deterministic Mermaid flowchart."""
+        return render_mermaid(self._expr, direction=direction)
+
+    def run(self, /, *args: Any, **kwargs: Any) -> OutT_co:
+        """Execute synchronously via the active :class:`Runtime`."""
+        return cast(OutT_co, current_runtime().run(self, *args, **kwargs))
+
+    async def arun(self, /, *args: Any, **kwargs: Any) -> OutT_co:
+        """Execute asynchronously via the active :class:`Runtime`."""
+        return cast(OutT_co, await current_runtime().arun(self, *args, **kwargs))
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, Flow):
+            return self._expr == other._expr
+        return NotImplemented
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (Flow, (self._expr,))
+
+    def __repr__(self) -> str:
+        return f"Flow({self._expr!r})"
+
+
+class Node(Flow[R_co], Generic[P, R_co]):
+    """Immutable leaf workflow node wrapping a Python callable."""
+
+    __slots__ = ("_spec",)
+
+    def __init__(self, spec: NodeSpec) -> None:
+        super().__init__(ir.NodeExpr(spec))
+        self._spec = spec
+
+    @property
+    def spec(self) -> NodeSpec:
+        """Return the underlying immutable :class:`NodeSpec`."""
+        return self._spec
+
+    @property
+    def fn(self) -> Callable[P, Any]:
+        """Return the original wrapped Python callable."""
+        return cast(Callable[P, Any], self._spec.fn)
+
+    @property
+    def id(self) -> str:
+        """Return the deterministic node identifier."""
+        return self._spec.id
+
+    @property
+    def name(self) -> str:
+        """Return the logical display and step-path node name."""
+        return self._spec.name
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (Node, (self._spec,))
+
+    def __repr__(self) -> str:
+        return f"Node({self._spec.id!r})"
+
+
+class _TypedNodeDec(Protocol):
+    @overload
+    def __call__(
+        self, fn: Callable[P, Coroutine[Any, Any, Flow[R]]], /
+    ) -> Node[P, R]: ...
+
+    @overload
+    def __call__(self, fn: Callable[P, Coroutine[Any, Any, R]], /) -> Node[P, R]: ...
+
+    @overload
+    def __call__(self, fn: Callable[P, Flow[R]], /) -> Node[P, R]: ...
+
+    @overload
+    def __call__(self, fn: Callable[P, R], /) -> Node[P, R]: ...
+
+
+class _VoidNodeDec(Protocol):
+    def __call__(self, fn: Callable[P, Any], /) -> Node[P, None]: ...
+
+
+def _validate_callable(fn: Any) -> None:
+    if isinstance(fn, functools.partial):
+        raise WiringError("functools.partial is not supported; use step(k=v) binding")
+    if not callable(fn):
+        raise WiringError(f"@node expects a callable, got {type(fn).__name__!r}")
+    if inspect.isgeneratorfunction(fn) or inspect.isasyncgenfunction(fn):
+        raise WiringError(f"@node does not support generator function {fn!r}")
+
+
+@overload
+def node(fn: Callable[P, Coroutine[Any, Any, Flow[R]]], /) -> Node[P, R]: ...
+
+
+@overload
+def node(fn: Callable[P, Coroutine[Any, Any, R]], /) -> Node[P, R]: ...
+
+
+@overload
+def node(fn: Callable[P, Flow[R]], /) -> Node[P, R]: ...
+
+
+@overload
+def node(fn: Callable[P, R], /) -> Node[P, R]: ...
+
+
+@overload
+def node(
+    *,
+    id: str | None = None,
+    name: str | None = None,
+    tags: Iterable[str] | str | None = None,
+    retry: int | RetryPolicy | None = None,
+    timeout: float | None = None,
+    void: Literal[True],
+    meta: Mapping[str, Any] | None = None,
+) -> _VoidNodeDec: ...
+
+
+@overload
+def node(
+    *,
+    id: str | None = None,
+    name: str | None = None,
+    tags: Iterable[str] | str | None = None,
+    retry: int | RetryPolicy | None = None,
+    timeout: float | None = None,
+    void: Literal[False] = False,
+    meta: Mapping[str, Any] | None = None,
+) -> _TypedNodeDec: ...
+
+
+def node(
+    fn: Callable[..., Any] | None = None,
+    /,
+    *,
+    id: str | None = None,
+    name: str | None = None,
+    tags: Iterable[str] | str | None = None,
+    retry: int | RetryPolicy | None = None,
+    timeout: float | None = None,
+    void: bool = False,
+    meta: Mapping[str, Any] | None = None,
+) -> Any:
+    """Decorate a sync or async Python function as a composable :class:`Node`."""
+
+    def _wrap(target: Any) -> Node[Any, Any]:
+        _validate_callable(target)
+        module = getattr(target, "__module__", None) or type(target).__module__
+        qualname = getattr(target, "__qualname__", None) or type(target).__qualname__
+        target_name = getattr(target, "__name__", None) or type(target).__name__
+        is_async = inspect.iscoroutinefunction(target) or inspect.iscoroutinefunction(
+            type(target).__call__
+        )
+        if retry is None or isinstance(retry, RetryPolicy):
+            retry_policy = retry
+        else:
+            retry_policy = RetryPolicy(
+                max_attempts=ir.validate_positive_int("retry", retry)
+            )
+        spec = NodeSpec(
+            id=f"{module}.{qualname}" if id is None else id,
+            name=target_name if name is None else name,
+            fn=target,
+            is_async=is_async,
+            tags=ir.normalize_tags(tags),
+            retry=retry_policy,
+            timeout_s=timeout,
+            void=void,
+            meta=EMPTY_MAP if meta is None else meta,
+        )
+        return Node(spec)
+
+    return _wrap(fn) if fn is not None else _wrap
+
+
+def par(*branches: Flow[Any] | list[Any]) -> Flow[tuple[Any, ...]]:
+    """Construct a static parallel fan-out :class:`Flow` supporting entry binding."""
+    if not branches:
+        raise WiringError("par() requires at least one branch")
+    return Flow(ir.Par(branches=tuple(_coerce_expr(branch) for branch in branches)))
+
+
+@overload
+def named(alias: str, target: Flow[OutT]) -> Flow[OutT]: ...
+
+
+@overload
+def named(alias: str, target: list[Any]) -> Flow[Any]: ...
+
+
+def named(alias: str, target: Flow[Any] | list[Any]) -> Flow[Any]:
+    """Attach a lexical ``alias`` to ``target`` for unambiguous ``.out`` references."""
+    return Flow(ir.Named(alias=alias, expr=_coerce_expr(target)))
+
+
+@overload
+def safe(target: Flow[OutT]) -> Flow[Result[OutT]]: ...
+
+
+@overload
+def safe(target: list[Any]) -> Flow[Result[Any]]: ...
+
+
+def safe(target: Flow[Any] | list[Any]) -> Flow[Result[Any]]:
+    """Wrap ``target`` so normal returns or exceptions resolve to :class:`Result`."""
+    return Flow(ir.Safe(expr=_coerce_expr(target)))
+
+
+@overload
+def loop(
+    body: Flow[OutT], *, until: Callable[[Any], Any] | None = None, max_steps: int = 100
+) -> Flow[OutT]: ...
+
+
+@overload
+def loop(
+    body: list[Any], *, until: Callable[[Any], Any] | None = None, max_steps: int = 100
+) -> Flow[Any]: ...
+
+
+def loop(
+    body: Flow[Any] | list[Any],
+    *,
+    until: Callable[[Any], Any] | None = None,
+    max_steps: int = 100,
+) -> Flow[Any]:
+    """Repeat ``body`` up to ``max_steps`` times, stopping when ``until`` holds."""
+    return Flow(ir.Loop(body=_coerce_expr(body), max_steps=max_steps, until=until))
+
+
+def ext(
+    kind: str,
+    name: str,
+    *,
+    config: Mapping[str, Any] | None = None,
+    children: Sequence[Flow[Any] | list[Any]] = (),
+    pipe_out: Literal["single", "empty"] = "single",
+    child_pipe: Literal["inherit", "single", "empty"] = "inherit",
+) -> Flow[Any]:
+    """Construct a custom extension :class:`Flow` backed by :class:`ExtExpr`."""
+    resolved_config = EMPTY_MAP if config is None else config
+    child_exprs = tuple(_coerce_expr(child) for child in children)
+    return Flow(
+        ir.ExtExpr(
+            kind=kind,
+            name=name,
+            config=resolved_config,
+            children=child_exprs,
+            pipe_out=pipe_out,
+            child_pipe=child_pipe,
+        )
+    )

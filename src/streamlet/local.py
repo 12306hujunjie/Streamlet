@@ -1,0 +1,1046 @@
+"""Default ``anyio``-backed local execution suite: runner, executor, middlewares."""
+
+from __future__ import annotations
+
+import functools
+import inspect
+import logging
+import threading
+import time
+import uuid
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from typing import Any, Final, TypeAlias, TypeVar
+
+import anyio
+
+from streamlet import ir, spi
+from streamlet.compiler import CompiledFlow, PipeMode, compile_flow, to_static_path
+from streamlet.exceptions import (
+    FlowControlSignal,
+    FlowTimeoutError,
+    NodeTimeoutError,
+    RetryExhaustedError,
+    WiringError,
+)
+from streamlet.ir import EMPTY_MAP, Expr, NodeSpec, RetryPolicy, StepPath
+from streamlet.validation import PydanticValidationMiddleware
+
+__all__ = [
+    "LocalExecutor",
+    "LocalRunner",
+    "LoggingMiddleware",
+    "RetryMiddleware",
+    "TimeoutMiddleware",
+    "default_middlewares",
+]
+
+_T = TypeVar("_T")
+_Outputs: TypeAlias = dict[StepPath, Any]
+_MAX_SUBFLOW_DEPTH: Final[int] = 64
+_PASSTHROUGH_ERRORS: Final[tuple[type[Exception], ...]] = (
+    WiringError,
+    FlowTimeoutError,
+)
+
+
+class _NoPipeType:
+    __slots__ = ()
+
+
+_NO_PIPE: Final[_NoPipeType] = _NoPipeType()
+
+
+class LocalExecutor:
+    """Default in-process :class:`~streamlet.spi.Executor` backed by ``anyio``."""
+
+    def __init__(self, tags: Iterable[str] | str | None = None) -> None:
+        self._tags = ir.normalize_tags(tags)
+
+    @property
+    def tags(self) -> frozenset[str]:
+        """Capability tags advertised by this executor."""
+        return self._tags
+
+    async def execute(self, call: spi.NodeCall) -> Any:
+        """Execute ``call`` locally with :func:`current_flow` mounted."""
+        if call.spec.is_async:
+            return await spi.run_node_callable(call)
+        cancel_event = call.cancel_event or threading.Event()
+        if cancel_event.is_set():
+            raise anyio.get_cancelled_exc_class()()
+        effective_call = (
+            call
+            if call.cancel_event is not None
+            else replace(call, cancel_event=cancel_event)
+        )
+        try:
+            return await anyio.to_thread.run_sync(
+                spi.run_node_callable_sync,
+                effective_call,
+                abandon_on_cancel=True,
+            )
+        except anyio.get_cancelled_exc_class():
+            cancel_event.set()
+            raise
+
+
+def _build_timeout_error(call: spi.NodeCall, timeout_s: float) -> Exception:
+    flow_deadline = call.flow_deadline_mono
+    node_name = call.spec.name
+    if flow_deadline is not None and time.monotonic() >= flow_deadline:
+        return FlowTimeoutError(
+            f"Flow {call.run_id!r} exceeded flow_timeout at {call.step_path!r}",
+            timeout_seconds=timeout_s,
+            node_name=node_name,
+        )
+    return NodeTimeoutError(
+        f"Node {node_name!r} timed out ({timeout_s}s, attempt {call.attempt})",
+        timeout_seconds=timeout_s,
+        node_name=node_name,
+    )
+
+
+class TimeoutMiddleware:
+    """Built-in :class:`~streamlet.spi.Middleware` enforcing per-attempt timeout."""
+
+    async def __call__(self, call: spi.NodeCall, call_next: spi.NextCall) -> Any:
+        """Apply ``call.timeout_s`` via ``anyio.fail_after`` and ``cancel_event``."""
+        if call.timeout_s is None:
+            return await call_next(call)
+        timeout_s = ir.validate_positive_finite("timeout_s", call.timeout_s)
+        cancel_event = call.cancel_event or threading.Event()
+        owns_cancel_event = call.cancel_event is None
+        attempt_call = replace(
+            call,
+            cancel_event=cancel_event,
+            deadline_mono=time.monotonic() + timeout_s,
+        )
+        try:
+            with anyio.fail_after(timeout_s) as scope:
+                return await call_next(attempt_call)
+        except TimeoutError as exc:
+            if not scope.cancelled_caught:
+                raise
+            cancel_event.set()
+            raise _build_timeout_error(attempt_call, timeout_s) from exc
+        except anyio.get_cancelled_exc_class():
+            cancel_event.set()
+            raise
+        finally:
+            if owns_cancel_event:
+                cancel_event.set()
+
+
+def _check_not_cancelled(call: spi.NodeCall) -> None:
+    if call.cancel_event is not None and call.cancel_event.is_set():
+        raise anyio.get_cancelled_exc_class()(f"Task {call.step_path!r} cancelled")
+
+
+def _reclamp_attempt_timeout(call: spi.NodeCall) -> spi.NodeCall:
+    if call.flow_deadline_mono is None:
+        return call
+    remaining = call.flow_deadline_mono - time.monotonic()
+    if remaining <= 0.0:
+        raise FlowTimeoutError(
+            f"Flow run {call.run_id!r} exceeded flow_timeout before retry",
+            node_name=call.spec.name,
+        )
+    effective_timeout = (
+        remaining if call.timeout_s is None else min(call.timeout_s, remaining)
+    )
+    return replace(call, timeout_s=effective_timeout)
+
+
+def _check_retry_budgets(
+    call: spi.NodeCall,
+    policy: RetryPolicy,
+    attempt: int,
+    start_mono: float,
+    exc: Exception,
+) -> float:
+    node_name = call.spec.name
+    if attempt >= policy.max_attempts:
+        if policy.max_attempts == 1:
+            raise exc
+        raise RetryExhaustedError(
+            f"Node {node_name!r} exhausted {policy.max_attempts} attempts: {exc}",
+            attempts=policy.max_attempts,
+            last_exception=exc,
+            node_name=node_name,
+        ) from exc
+    delay_s = policy.compute_delay(attempt)
+    if (
+        policy.max_duration is not None
+        and (time.monotonic() - start_mono) + delay_s >= policy.max_duration
+    ):
+        raise RetryExhaustedError(
+            f"Node {node_name!r} exceeded max_duration ({policy.max_duration}s)",
+            attempts=attempt,
+            last_exception=exc,
+            node_name=node_name,
+        ) from exc
+    if (
+        call.flow_deadline_mono is not None
+        and time.monotonic() + delay_s >= call.flow_deadline_mono
+    ):
+        raise FlowTimeoutError(
+            f"Flow {call.run_id!r} exceeded flow_timeout during retry backoff",
+            node_name=node_name,
+        ) from exc
+    return delay_s
+
+
+class RetryMiddleware:
+    """Built-in :class:`~streamlet.spi.Middleware` enforcing ``RetryPolicy``."""
+
+    async def __call__(self, call: spi.NodeCall, call_next: spi.NextCall) -> Any:
+        """Retry failing attempts with capped exponential backoff and budget checks."""
+        _check_not_cancelled(call)
+        policy = call.retry
+        if policy is None:
+            return await call_next(call)
+        start_mono = time.monotonic()
+        attempt = 1
+        while True:
+            _check_not_cancelled(call)
+            try:
+                attempt_call = _reclamp_attempt_timeout(replace(call, attempt=attempt))
+                return await call_next(attempt_call)
+            except Exception as exc:
+                if not policy.should_retry(exc):
+                    raise
+                delay_s = _check_retry_budgets(call, policy, attempt, start_mono, exc)
+                if delay_s > 0.0:
+                    await anyio.sleep(delay_s)
+                attempt += 1
+
+
+class LoggingMiddleware:
+    """Built-in :class:`~streamlet.spi.Middleware` logging node lifecycle events."""
+
+    def __init__(
+        self, logger_name: str = "streamlet", level: int = logging.INFO
+    ) -> None:
+        self._logger = logging.getLogger(logger_name)
+        self._level = level
+
+    async def __call__(self, call: spi.NodeCall, call_next: spi.NextCall) -> Any:
+        """Log node start, completion duration, suspension, or failure."""
+        start_ns = time.perf_counter_ns()
+        self._logger.log(
+            self._level,
+            "Node started: run_id=%s path=%s node=%s attempt=%d",
+            call.run_id,
+            call.step_path,
+            call.spec.name,
+            call.attempt,
+        )
+        try:
+            result = await call_next(call)
+        except FlowControlSignal:
+            duration_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
+            self._logger.log(
+                self._level,
+                "Node suspended: run_id=%s path=%s node=%s attempt=%d ms=%.2f",
+                call.run_id,
+                call.step_path,
+                call.spec.name,
+                call.attempt,
+                duration_ms,
+            )
+            raise
+        except Exception as exc:
+            duration_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
+            self._logger.log(
+                self._level,
+                "Node failed: run_id=%s path=%s node=%s attempt=%d ms=%.2f error=%s",
+                call.run_id,
+                call.step_path,
+                call.spec.name,
+                call.attempt,
+                duration_ms,
+                f"{type(exc).__name__}: {exc}",
+            )
+            raise
+        duration_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
+        self._logger.log(
+            self._level,
+            "Node finished: run_id=%s path=%s node=%s attempt=%d ms=%.2f",
+            call.run_id,
+            call.step_path,
+            call.spec.name,
+            call.attempt,
+            duration_ms,
+        )
+        return result
+
+
+def default_middlewares(
+    outer: Sequence[spi.Middleware] = (),
+    attempt: Sequence[spi.Middleware] = (),
+    *,
+    validate: bool = True,
+) -> tuple[spi.Middleware, ...]:
+    """Build the default explicit onion middleware stack in outer-to-inner order.
+
+    Default order:
+    ``(*outer, RetryMiddleware(), [PydanticValidationMiddleware()], *attempt,
+    TimeoutMiddleware())``.
+    """
+    stack: list[spi.Middleware] = [*outer, RetryMiddleware()]
+    if validate:
+        stack.append(PydanticValidationMiddleware())
+    stack.extend(attempt)
+    stack.append(TimeoutMiddleware())
+    return tuple(stack)
+
+
+@dataclass(frozen=True, slots=True)
+class _Frame:
+    step_path: StepPath
+    scope_prefixes: tuple[StepPath, ...]
+    active_error: spi.ErrorRecord | None = None
+    pipe: Any = _NO_PIPE
+    entry_args: tuple[Any, ...] = ()
+    entry_kwargs: Mapping[str, Any] = EMPTY_MAP
+    is_entry: bool = False
+    bound_args: tuple[Any, ...] = ()
+    bound_kwargs: Mapping[str, Any] = EMPTY_MAP
+    repeat_loop_path: StepPath | None = None
+    bind_depth: int = 0
+
+    def step(self, *segments: str, **updates: Any) -> _Frame:
+        return replace(self, step_path=(*self.step_path, *segments), **updates)
+
+    def with_pipe(self, pipe: Any = _NO_PIPE, **updates: Any) -> _Frame:
+        return _Frame(
+            step_path=self.step_path,
+            scope_prefixes=self.scope_prefixes,
+            active_error=self.active_error,
+            pipe=pipe,
+            **updates,
+        )
+
+
+@dataclass(slots=True)
+class _RunState:
+    run_id: str
+    flow_name: str
+    compiled: CompiledFlow
+    metadata: Mapping[str, Any]
+    flow_deadline_mono: float | None
+    chain: spi.NextCall
+    subflow_depth: int = 0
+
+
+def _ensure_protocol(obj: Any, proto: type[Any], label: str) -> Any:
+    if not isinstance(obj, proto):
+        raise TypeError(f"{label} must implement {proto.__name__}")
+    return obj
+
+
+def _normalize_executors(
+    executors: Sequence[spi.Executor],
+) -> tuple[spi.Executor, ...]:
+    normalized: list[spi.Executor] = []
+    for executor in executors:
+        _ensure_protocol(executor, spi.Executor, "executor")
+        if not ir.normalize_tags(executor.tags):
+            raise ValueError("Registered executor needs >= 1 tag; use default_executor")
+        normalized.append(executor)
+    return tuple(normalized)
+
+
+def _normalize_extensions(
+    extensions: Mapping[str, spi.ExtensionHandler] | None,
+) -> Mapping[str, spi.ExtensionHandler]:
+    if not extensions:
+        return EMPTY_MAP
+    validated: dict[str, spi.ExtensionHandler] = {}
+    for kind, handler in extensions.items():
+        if not isinstance(kind, str) or not kind.strip():
+            raise ValueError("Extension kind must be a non-empty string")
+        validated[kind] = _ensure_protocol(handler, spi.ExtensionHandler, "handler")
+    return ir.freeze_mapping(validated, recursive=False)
+
+
+def _default_flow_name(expr: Expr) -> str:
+    if isinstance(expr, ir.Named):
+        return expr.alias
+    if isinstance(expr, ir.NodeExpr):
+        return expr.spec.name
+    return "flow"
+
+
+def _flatten_group(exc: BaseException) -> list[BaseException]:
+    sub_exceptions = getattr(exc, "exceptions", None)
+    if not isinstance(sub_exceptions, tuple):
+        return [exc]
+    flattened: list[BaseException] = []
+    for sub in sub_exceptions:
+        flattened.extend(_flatten_group(sub))
+    return flattened
+
+
+def _unwrap_task_group_error(exc: BaseException) -> BaseException:
+    flattened = _flatten_group(exc)
+    for item in flattened:
+        if isinstance(item, FlowControlSignal):
+            return item
+    if any(not isinstance(item, Exception) for item in flattened):
+        return exc
+    for item in flattened:
+        if isinstance(item, _PASSTHROUGH_ERRORS):
+            return item
+    if len(flattened) == 1:
+        return flattened[0]
+    return exc
+
+
+async def _run_parallel(
+    branches: Sequence[Callable[[], Awaitable[_T]]], *, concurrency: int | None
+) -> list[_T]:
+    total = len(branches)
+    if total == 0:
+        return []
+    if total == 1:
+        return [await branches[0]()]
+
+    results: list[Any] = [None] * total
+    limiter = anyio.CapacityLimiter(concurrency) if concurrency is not None else None
+
+    async def _run_branch(index: int) -> None:
+        if limiter is None:
+            results[index] = await branches[index]()
+        else:
+            async with limiter:
+                results[index] = await branches[index]()
+
+    try:
+        async with anyio.create_task_group() as task_group:
+            for index in range(total):
+                task_group.start_soon(_run_branch, index)
+    except BaseException as exc:
+        unwrapped = _unwrap_task_group_error(exc)
+        if unwrapped is exc:
+            raise
+        raise unwrapped from None
+    return results
+
+
+def _route_key_equals(left: Any, right: Any) -> bool:
+    return (isinstance(left, bool) == isinstance(right, bool)) and bool(left == right)
+
+
+def _match_route(expr: ir.Route, key: Any, decision_path: str) -> tuple[str, Expr]:
+    for index, (branch_key, branch_expr) in enumerate(expr.branches):
+        if _route_key_equals(branch_key, key):
+            return ir.route_branch_segment(index), branch_expr
+    if expr.default is not None:
+        return ir.PATH_ROUTE_DEFAULT, expr.default
+    raise WiringError(f"Route at {decision_path!r} has no branch matching {key!r}")
+
+
+def _leaf_matches_types(
+    leaf: BaseException, exc_types: tuple[type[Exception], ...]
+) -> bool:
+    leaf_record = spi.ErrorRecord.from_exception(leaf)
+    if leaf_record.matches(*exc_types):
+        return True
+    return (
+        isinstance(leaf, RetryExhaustedError)
+        and leaf_record.cause is not None
+        and leaf_record.cause.matches(*exc_types)
+    )
+
+
+def _match_group_catch(expr: ir.Catch, exc: Exception) -> tuple[str, Expr] | None:
+    sub_exceptions = getattr(exc, "exceptions", None)
+    if not isinstance(sub_exceptions, tuple) or not sub_exceptions:
+        return None
+    leaves = _flatten_group(exc)
+    for index, (exc_types, handler) in enumerate(expr.handlers):
+        if all(_leaf_matches_types(leaf, exc_types) for leaf in leaves):
+            return ir.catch_handler_segment(index), handler
+    return None
+
+
+def _match_catch(
+    expr: ir.Catch, exc: Exception, record: spi.ErrorRecord
+) -> tuple[str, Expr] | None:
+    for index, (exc_types, handler) in enumerate(expr.handlers):
+        if record.matches(*exc_types):
+            return ir.catch_handler_segment(index), handler
+    if isinstance(exc, RetryExhaustedError) and record.cause is not None:
+        for index, (exc_types, handler) in enumerate(expr.handlers):
+            if record.cause.matches(*exc_types):
+                return ir.catch_handler_segment(index), handler
+    group_match = _match_group_catch(expr, exc)
+    if group_match is not None:
+        return group_match
+    if expr.default is not None:
+        return ir.PATH_CATCH_DEFAULT, expr.default
+    return None
+
+
+def _resolve_bound_value(
+    value: Any, site: StepPath, frame: _Frame, outputs: _Outputs, state: _RunState
+) -> Any:
+    if value is ir.Error:
+        return frame.active_error
+    if isinstance(value, ir.OutputRef):
+        ref = state.compiled.resolved_refs[site]
+        output_key = (*frame.scope_prefixes[ref.scope_depth], *ref.rel_path)
+        return outputs[output_key]
+    return value
+
+
+def _build_call_args(
+    leaf_static: StepPath, frame: _Frame, state: _RunState
+) -> tuple[tuple[Any, ...], Mapping[str, Any]]:
+    if frame.is_entry:
+        overlap = sorted(set(frame.bound_kwargs) & set(frame.entry_kwargs))
+        if overlap:
+            raise WiringError(f"Duplicate entry keyword(s): {', '.join(overlap)}")
+        merged_args = (*frame.bound_args, *frame.entry_args)
+        merged_kwargs = {**frame.bound_kwargs, **frame.entry_kwargs}
+        return merged_args, merged_kwargs
+    if frame.pipe is _NO_PIPE:
+        return frame.bound_args, frame.bound_kwargs
+    if frame.repeat_loop_path is not None:
+        mode = state.compiled.loop_repeat_modes[(frame.repeat_loop_path, leaf_static)]
+    else:
+        mode = state.compiled.pipe_modes[leaf_static]
+    if mode is PipeMode.SINGLE:
+        return (*frame.bound_args, frame.pipe), frame.bound_kwargs
+    if mode is PipeMode.UNPACK_PAR:
+        return (*frame.bound_args, *frame.pipe), frame.bound_kwargs
+    return frame.bound_args, frame.bound_kwargs
+
+
+def _extract_single_input(frame: _Frame, construct_name: str) -> Any:
+    if not frame.is_entry:
+        if frame.pipe is _NO_PIPE:
+            raise WiringError(f"{construct_name} requires an upstream input value")
+        return frame.pipe
+    if frame.entry_kwargs or len(frame.entry_args) != 1:
+        raise WiringError(
+            f"{construct_name} at entry expects exactly 1 positional argument"
+        )
+    return frame.entry_args[0]
+
+
+def _validate_map_items(value: Any) -> list[Any]:
+    if isinstance(value, (str, bytes, bytearray, Mapping)) or not isinstance(
+        value, Iterable
+    ):
+        raise WiringError(f"Map requires iterable, got {type(value).__name__}")
+    return list(value)
+
+
+def _clamp_timeout(
+    node_timeout_s: float | None,
+    flow_deadline_mono: float | None,
+    run_id: str,
+    step_path: str,
+) -> float | None:
+    if flow_deadline_mono is None:
+        return node_timeout_s
+    remaining = flow_deadline_mono - time.monotonic()
+    if remaining <= 0.0:
+        raise FlowTimeoutError(
+            f"Flow {run_id!r} exceeded flow_timeout before {step_path!r}"
+        )
+    if node_timeout_s is None:
+        return remaining
+    return min(node_timeout_s, remaining)
+
+
+def _unwrap_pipe_sentinel(value: Any) -> Any:
+    return None if value is _NO_PIPE else value
+
+
+def _ext_child_frame(
+    expr: ir.ExtExpr,
+    parent_frame: _Frame,
+    segment: str,
+    index: int,
+    pipe_override: Any,
+) -> _Frame:
+    child_path = (*parent_frame.step_path, segment, f"c{index}")
+    if pipe_override is _NO_PIPE:
+        if expr.child_pipe == "empty":
+            return _Frame(
+                step_path=child_path,
+                scope_prefixes=parent_frame.scope_prefixes,
+                active_error=parent_frame.active_error,
+            )
+        return replace(parent_frame, step_path=child_path)
+    if expr.child_pipe == "empty":
+        raise WiringError(
+            f"ExtExpr {expr.kind}:{expr.name!r} has child_pipe='empty' and cannot "
+            "pass pipe_override to eval_child()"
+        )
+    if parent_frame.is_entry and expr.child_pipe == "inherit":
+        return _Frame(
+            step_path=child_path,
+            scope_prefixes=parent_frame.scope_prefixes,
+            active_error=parent_frame.active_error,
+            pipe=pipe_override,
+            entry_args=(pipe_override,),
+            is_entry=True,
+        )
+    return _Frame(
+        step_path=child_path,
+        scope_prefixes=parent_frame.scope_prefixes,
+        active_error=parent_frame.active_error,
+        pipe=pipe_override,
+    )
+
+
+async def _invoke_middleware(
+    middleware: spi.Middleware, call_next: spi.NextCall, call: spi.NodeCall
+) -> Any:
+    return await middleware(call, call_next)
+
+
+@dataclass(frozen=True, slots=True)
+class LocalRunner:
+    """Default :class:`~streamlet.spi.FlowRunner` interpreting IR via ``anyio``."""
+
+    default_executor: spi.Executor = field(default_factory=LocalExecutor)
+    executors: tuple[spi.Executor, ...] = ()
+    middlewares: tuple[spi.Middleware, ...] = field(default_factory=default_middlewares)
+    resources: Mapping[str, Any] = EMPTY_MAP
+    extensions: Mapping[str, spi.ExtensionHandler] = EMPTY_MAP
+    resolve_value: spi.ValueResolverFn | None = None
+    concurrency: int | None = None
+    strict_tags: bool = False
+
+    def __post_init__(self) -> None:
+        _ensure_protocol(self.default_executor, spi.Executor, "default_executor")
+        normalized_executors = _normalize_executors(self.executors)
+        normalized_middlewares = tuple(
+            _ensure_protocol(mw, spi.Middleware, "middleware")
+            for mw in self.middlewares
+        )
+        normalized_resources = ir.freeze_mapping(self.resources, recursive=False)
+        normalized_extensions = _normalize_extensions(self.extensions)
+        if self.resolve_value is not None and not callable(self.resolve_value):
+            raise TypeError("resolve_value must be an async callable or None")
+        validated_concurrency = (
+            ir.validate_positive_int("concurrency", self.concurrency)
+            if self.concurrency is not None
+            else None
+        )
+        object.__setattr__(self, "executors", normalized_executors)
+        object.__setattr__(self, "middlewares", normalized_middlewares)
+        object.__setattr__(self, "resources", normalized_resources)
+        object.__setattr__(self, "extensions", normalized_extensions)
+        object.__setattr__(self, "concurrency", validated_concurrency)
+        object.__setattr__(self, "strict_tags", bool(self.strict_tags))
+
+    def _select_executor(self, spec: NodeSpec) -> spi.Executor:
+        if not spec.tags:
+            return self.default_executor
+        best_executor: spi.Executor | None = None
+        best_slack = -1
+        for executor in self.executors:
+            exec_tags = executor.tags
+            if spec.tags <= exec_tags:
+                slack = len(exec_tags) - len(spec.tags)
+                if best_executor is None or slack < best_slack:
+                    best_executor = executor
+                    best_slack = slack
+        if best_executor is not None:
+            return best_executor
+        if self.strict_tags:
+            raise WiringError(
+                f"No executor matches {sorted(spec.tags)!r}",
+                node_name=spec.name,
+            )
+        return self.default_executor
+
+    async def _maybe_resolve(self, value: Any) -> Any:
+        if self.resolve_value is None:
+            return value
+        return await self.resolve_value(value)
+
+    def _check_extensions(self, compiled: CompiledFlow) -> None:
+        missing = sorted(
+            kind for kind in compiled.ext_kinds if kind not in self.extensions
+        )
+        if missing:
+            raise WiringError(f"Missing ExtensionHandler for kind(s): {missing!r}")
+
+    def _build_chain(self, limiter: anyio.CapacityLimiter | None) -> spi.NextCall:
+        async def _terminal(call: spi.NodeCall) -> Any:
+            executor = self._select_executor(call.spec)
+            if limiter is None:
+                return await executor.execute(call)
+            async with limiter:
+                return await executor.execute(call)
+
+        if not self.middlewares:
+            return _terminal
+        return functools.reduce(
+            lambda next_call, mw: functools.partial(_invoke_middleware, mw, next_call),
+            reversed(self.middlewares),
+            _terminal,
+        )
+
+    async def arun(
+        self,
+        compiled: CompiledFlow,
+        args: tuple[Any, ...] = (),
+        kwargs: Mapping[str, Any] = EMPTY_MAP,
+        *,
+        run_id: str | None = None,
+        flow_name: str | None = None,
+        metadata: Mapping[str, Any] = EMPTY_MAP,
+        flow_timeout: float | None = None,
+    ) -> Any:
+        """Execute ``compiled`` asynchronously and return its final value."""
+        if flow_timeout is not None:
+            ir.validate_positive_finite("flow_timeout", flow_timeout)
+        self._check_extensions(compiled)
+        limiter = (
+            anyio.CapacityLimiter(self.concurrency)
+            if self.concurrency is not None
+            else None
+        )
+        effective_run_id = run_id if run_id is not None else uuid.uuid4().hex
+        effective_flow_name = (
+            _default_flow_name(compiled.expr) if flow_name is None else flow_name
+        )
+        flow_deadline = (
+            time.monotonic() + flow_timeout if flow_timeout is not None else None
+        )
+        state = _RunState(
+            run_id=effective_run_id,
+            flow_name=effective_flow_name,
+            compiled=compiled,
+            metadata=ir.freeze_mapping(metadata),
+            flow_deadline_mono=flow_deadline,
+            chain=self._build_chain(limiter),
+        )
+        root_frame = _Frame(
+            step_path=(),
+            scope_prefixes=((),),
+            entry_args=tuple(args),
+            entry_kwargs=dict(kwargs),
+            is_entry=True,
+        )
+        if flow_timeout is None:
+            return await self._eval_and_resolve(compiled.expr, root_frame, state)
+        try:
+            with anyio.fail_after(flow_timeout) as scope:
+                return await self._eval_and_resolve(compiled.expr, root_frame, state)
+        except TimeoutError as exc:
+            if not scope.cancelled_caught:
+                raise
+            message = (
+                f"Flow {effective_run_id!r} exceeded flow_timeout ({flow_timeout}s)"
+            )
+            raise FlowTimeoutError(message, timeout_seconds=flow_timeout) from exc
+
+    async def _eval_and_resolve(
+        self, expr: Expr, frame: _Frame, state: _RunState
+    ) -> Any:
+        raw = await self._eval(expr, frame, {}, state)
+        if raw is _NO_PIPE:
+            return None
+        return await self._maybe_resolve(raw)
+
+    async def _eval(
+        self, expr: Expr, frame: _Frame, outputs: _Outputs, state: _RunState
+    ) -> Any:
+        return await _EVAL_HANDLERS[type(expr)](self, expr, frame, outputs, state)
+
+    async def _eval_node(
+        self, expr: ir.NodeExpr, frame: _Frame, outputs: _Outputs, state: _RunState
+    ) -> Any:
+        spec = expr.spec
+        node_path = (*frame.step_path, ir.node_segment(spec.name))
+        rendered_path = ir.format_step_path(node_path)
+        leaf_static = to_static_path(node_path[len(frame.scope_prefixes[0]) :])
+        args, kwargs = _build_call_args(leaf_static, frame, state)
+        effective_timeout = _clamp_timeout(
+            spec.timeout_s, state.flow_deadline_mono, state.run_id, rendered_path
+        )
+        call = spi.NodeCall(
+            run_id=state.run_id,
+            flow_name=state.flow_name,
+            step_path=rendered_path,
+            spec=spec,
+            args=args,
+            kwargs=kwargs,
+            timeout_s=effective_timeout,
+            retry=spec.retry,
+            metadata=state.metadata,
+            resources=self.resources,
+            topology_digest=state.compiled.topology_digest,
+            flow_deadline_mono=state.flow_deadline_mono,
+        )
+        raw = await state.chain(call)
+        subflow_expr = ir.extract_subflow_expr(raw)
+        result = (
+            await self._run_subflow(node_path, subflow_expr, state)
+            if subflow_expr is not None
+            else raw
+        )
+        if leaf_static in state.compiled.retained_paths:
+            outputs[node_path] = None if spec.void else result
+        return _NO_PIPE if spec.void else result
+
+    async def _run_subflow(
+        self, node_path: StepPath, subflow_expr: Expr, state: _RunState
+    ) -> Any:
+        if state.subflow_depth >= _MAX_SUBFLOW_DEPTH:
+            raise RecursionError(
+                f"Dynamic subflow exceeded depth ({_MAX_SUBFLOW_DEPTH})"
+            )
+        compiled_subflow = compile_flow(subflow_expr)
+        self._check_extensions(compiled_subflow)
+        subflow_path = (*node_path, ir.PATH_SUBFLOW)
+        subflow_state = replace(
+            state,
+            compiled=compiled_subflow,
+            subflow_depth=state.subflow_depth + 1,
+        )
+        subflow_frame = _Frame(
+            step_path=subflow_path,
+            scope_prefixes=(subflow_path,),
+            is_entry=True,
+        )
+        raw = await self._eval(compiled_subflow.expr, subflow_frame, {}, subflow_state)
+        return _unwrap_pipe_sentinel(raw)
+
+    async def _eval_bind(
+        self, expr: ir.Bind, frame: _Frame, outputs: _Outputs, state: _RunState
+    ) -> Any:
+        bind_static = to_static_path(frame.step_path[len(frame.scope_prefixes[0]) :])
+        prefix = (*bind_static, *("$bind",) * frame.bind_depth)
+        resolved_args = tuple(
+            _resolve_bound_value(
+                arg, (*prefix, f"$arg[{index}]"), frame, outputs, state
+            )
+            for index, arg in enumerate(expr.args)
+        )
+        resolved_kwargs = {
+            key: _resolve_bound_value(
+                val, (*prefix, f"$kw[{key}]"), frame, outputs, state
+            )
+            for key, val in expr.kwargs.items()
+        }
+        next_bind_depth = frame.bind_depth + 1 if isinstance(expr.expr, ir.Bind) else 0
+        child_frame = replace(
+            frame,
+            bound_args=(*resolved_args, *frame.bound_args),
+            bound_kwargs={**resolved_kwargs, **frame.bound_kwargs},
+            bind_depth=next_bind_depth,
+        )
+        result = await self._eval(expr.expr, child_frame, outputs, state)
+        if bind_static in state.compiled.retained_paths:
+            outputs[frame.step_path] = _unwrap_pipe_sentinel(result)
+        return result
+
+    async def _eval_seq(
+        self, expr: ir.Seq, frame: _Frame, outputs: _Outputs, state: _RunState
+    ) -> Any:
+        current_frame = frame
+        result: Any = _NO_PIPE
+        for index, step in enumerate(expr.steps):
+            result = await self._eval(
+                step, current_frame.step(ir.seq_segment(index)), outputs, state
+            )
+            current_frame = frame.with_pipe(result)
+        return result
+
+    async def _eval_par(
+        self, expr: ir.Par, frame: _Frame, outputs: _Outputs, state: _RunState
+    ) -> Any:
+        branch_outputs = [dict(outputs) for _ in expr.branches]
+        branch_tasks = [
+            functools.partial(
+                self._eval,
+                branch,
+                frame.step(ir.par_segment(index)),
+                branch_outputs[index],
+                state,
+            )
+            for index, branch in enumerate(expr.branches)
+        ]
+        results = await _run_parallel(branch_tasks, concurrency=self.concurrency)
+        for local_outputs in branch_outputs:
+            outputs.update(local_outputs)
+        return tuple(_unwrap_pipe_sentinel(result) for result in results)
+
+    async def _eval_map(
+        self, expr: ir.Map, frame: _Frame, outputs: _Outputs, state: _RunState
+    ) -> Any:
+        raw_input = _extract_single_input(frame, "Map")
+        resolved_input = await self._maybe_resolve(raw_input)
+        items = _validate_map_items(resolved_input)
+        if not items:
+            return []
+        concurrency = self.concurrency if expr.concurrency is None else expr.concurrency
+        item_tasks: list[Callable[[], Awaitable[Any]]] = []
+        for index, item in enumerate(items):
+            item_path = (*frame.step_path, ir.map_segment(index))
+            item_frame = _Frame(
+                step_path=item_path,
+                scope_prefixes=(*frame.scope_prefixes, item_path),
+                active_error=frame.active_error,
+                pipe=item,
+            )
+            item_tasks.append(
+                functools.partial(
+                    self._eval, expr.body, item_frame, dict(outputs), state
+                )
+            )
+        results = await _run_parallel(item_tasks, concurrency=concurrency)
+        return [_unwrap_pipe_sentinel(result) for result in results]
+
+    async def _eval_route(
+        self, expr: ir.Route, frame: _Frame, outputs: _Outputs, state: _RunState
+    ) -> Any:
+        decision_path = ir.format_step_path((*frame.step_path, ir.PATH_ROUTE_DECISION))
+        route_key = await self._maybe_resolve(_extract_single_input(frame, "Route"))
+        selected_segment, selected_expr = _match_route(expr, route_key, decision_path)
+        next_frame = frame.with_pipe().step(selected_segment)
+        return await self._eval(selected_expr, next_frame, dict(outputs), state)
+
+    async def _eval_catch(
+        self, expr: ir.Catch, frame: _Frame, outputs: _Outputs, state: _RunState
+    ) -> Any:
+        try:
+            return await self._eval(
+                expr.primary,
+                frame.step(ir.PATH_CATCH_TRY),
+                dict(outputs),
+                state,
+            )
+        except _PASSTHROUGH_ERRORS:
+            raise
+        except Exception as exc:
+            error_record = spi.ErrorRecord.from_exception(exc)
+            matched = _match_catch(expr, exc, error_record)
+            if matched is None:
+                raise
+            segment, fallback_expr = matched
+            fallback_frame = replace(
+                frame,
+                step_path=(*frame.step_path, segment),
+                active_error=error_record,
+                bound_args=(),
+                bound_kwargs=EMPTY_MAP,
+                bind_depth=0,
+            )
+            return await self._eval(fallback_expr, fallback_frame, dict(outputs), state)
+
+    async def _eval_safe(
+        self, expr: ir.Safe, frame: _Frame, outputs: _Outputs, state: _RunState
+    ) -> Any:
+        try:
+            value = await self._eval(
+                expr.expr, frame.step(ir.PATH_SAFE), dict(outputs), state
+            )
+        except _PASSTHROUGH_ERRORS:
+            raise
+        except Exception as exc:
+            return spi.Result.failure(spi.ErrorRecord.from_exception(exc))
+        return spi.Result.success(_unwrap_pipe_sentinel(value))
+
+    async def _eval_loop(
+        self, expr: ir.Loop, frame: _Frame, outputs: _Outputs, state: _RunState
+    ) -> Any:
+        loop_static = to_static_path(frame.step_path[len(frame.scope_prefixes[0]) :])
+        current_frame = frame
+        last_value: Any = _NO_PIPE
+        for iteration in range(expr.max_steps):
+            iter_path = (*frame.step_path, ir.loop_segment(iteration))
+            iter_frame = replace(
+                current_frame,
+                step_path=iter_path,
+                scope_prefixes=(*frame.scope_prefixes, iter_path),
+            )
+            value = await self._eval(expr.body, iter_frame, dict(outputs), state)
+            if expr.until is not None:
+                resolved = await self._maybe_resolve(_unwrap_pipe_sentinel(value))
+                predicate_result = expr.until(resolved)
+                if inspect.isawaitable(predicate_result):
+                    predicate_result = await predicate_result
+                if predicate_result:
+                    return resolved
+                last_value = _NO_PIPE if value is _NO_PIPE else resolved
+            else:
+                last_value = value
+            current_frame = frame.with_pipe(last_value, repeat_loop_path=loop_static)
+        return last_value
+
+    async def _eval_named(
+        self, expr: ir.Named, frame: _Frame, outputs: _Outputs, state: _RunState
+    ) -> Any:
+        segment = ir.named_segment(expr.alias)
+        named_path = (*frame.step_path, segment)
+        named_static = to_static_path(named_path[len(frame.scope_prefixes[0]) :])
+        result = await self._eval(expr.expr, frame.step(segment), outputs, state)
+        if named_static in state.compiled.retained_paths:
+            outputs[named_path] = _unwrap_pipe_sentinel(result)
+        return result
+
+    async def _eval_ext(
+        self, expr: ir.ExtExpr, frame: _Frame, outputs: _Outputs, state: _RunState
+    ) -> Any:
+        handler = self.extensions.get(expr.kind)
+        if handler is None:
+            raise WiringError(f"No ExtensionHandler registered for kind={expr.kind!r}")
+        segment = ir.ext_segment(expr.kind, expr.name)
+        ext_path = (*frame.step_path, segment)
+        ext_static = to_static_path(ext_path[len(frame.scope_prefixes[0]) :])
+
+        async def _eval_child(index: int, pipe_override: Any = _NO_PIPE) -> Any:
+            child_frame = _ext_child_frame(expr, frame, segment, index, pipe_override)
+            return await self._eval(
+                expr.children[index], child_frame, dict(outputs), state
+            )
+
+        ext_context = spi.ExtensionContext(
+            expr=expr,
+            step_path=ir.format_step_path(ext_path),
+            run_id=state.run_id,
+            flow_name=state.flow_name,
+            pipe=_unwrap_pipe_sentinel(frame.pipe),
+            has_pipe=frame.pipe is not _NO_PIPE,
+            entry_args=frame.entry_args,
+            entry_kwargs=frame.entry_kwargs,
+            metadata=state.metadata,
+            resources=self.resources,
+            eval_child=_eval_child,
+            topology_digest=state.compiled.topology_digest,
+            flow_deadline_mono=state.flow_deadline_mono,
+        )
+        result = await handler(ext_context)
+        if ext_static in state.compiled.retained_paths:
+            outputs[ext_path] = None if expr.pipe_out == "empty" else result
+        return _NO_PIPE if expr.pipe_out == "empty" else result
+
+
+_EvalFn: TypeAlias = Callable[
+    [LocalRunner, Any, _Frame, _Outputs, _RunState], Awaitable[Any]
+]
+_EVAL_HANDLERS: Final[dict[type[Any], _EvalFn]] = {
+    ir.NodeExpr: LocalRunner._eval_node,
+    ir.Bind: LocalRunner._eval_bind,
+    ir.Seq: LocalRunner._eval_seq,
+    ir.Par: LocalRunner._eval_par,
+    ir.Map: LocalRunner._eval_map,
+    ir.Route: LocalRunner._eval_route,
+    ir.Catch: LocalRunner._eval_catch,
+    ir.Safe: LocalRunner._eval_safe,
+    ir.Loop: LocalRunner._eval_loop,
+    ir.Named: LocalRunner._eval_named,
+    ir.ExtExpr: LocalRunner._eval_ext,
+}

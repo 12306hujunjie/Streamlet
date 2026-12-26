@@ -22,11 +22,14 @@ from streamlet import (
     safe,
 )
 from streamlet.dsl import ext
-from streamlet.exceptions import RetryExhaustedError, SyncAwaitableError
+from streamlet.exceptions import (
+    FlowTimeoutError,
+    RetryExhaustedError,
+    SyncAwaitableError,
+)
 from streamlet.ir import Map
+from streamlet.local import _unwrap_task_group_error
 from streamlet.mermaid import render_mermaid
-from streamlet.spi import NodeSkipped
-from tests.conftest import RecordingObserver
 
 
 def test_node_decorator_forms_and_rejections() -> None:
@@ -158,7 +161,7 @@ async def test_par_concurrency_zero_deepcopy_and_fail_fast() -> None:
     assert cancelled is True
 
 
-def test_route_bool_int_none_default_and_skipped(recorder: RecordingObserver) -> None:
+def test_route_bool_int_none_and_default() -> None:
     @node
     def identity(x: Any) -> Any:
         return x
@@ -181,14 +184,12 @@ def test_route_bool_int_none_default_and_skipped(recorder: RecordingObserver) ->
 
     flow_int = identity >> {1: on_one, None: on_none, ...: on_default}
     flow_bool = identity >> {True: on_true, ...: on_default}
-    rt = Runtime(observers=[recorder])
+    rt = Runtime()
     assert rt.run(flow_int, 1) == "one"
     assert rt.run(flow_int, True) == "default"
     assert rt.run(flow_int, None) == "none"
     assert rt.run(flow_bool, True) == "true"
     assert rt.run(flow_bool, 1) == "default"
-    skipped_names = {e.node_name for e in recorder.events if isinstance(e, NodeSkipped)}
-    assert {"on_one", "on_true", "on_none", "on_default"} <= skipped_names
 
     # Unmatched route without default raises WiringError
     with pytest.raises(WiringError, match="no branch matching"):
@@ -238,7 +239,7 @@ async def test_loop_fixed_until_void_and_nested_loop_regression() -> None:
     assert await loop(inc, until=async_until, max_steps=10).arun(1) == 4
     assert await loop(inc, until=lambda v: v > 100, max_steps=3).arun(0) == 3
 
-    # H-1 regression: Nested Loop with outer (Par) vs inner (single) repeat shapes
+    # Nested Loop with outer (Par) vs inner (single) repeat shapes
     @node
     def add_two(a: int, b: int = 1) -> int:
         return a + b
@@ -266,9 +267,7 @@ async def test_loop_fixed_until_void_and_nested_loop_regression() -> None:
     assert runs == 3
 
 
-def test_catch_tuple_no_dup_error_sentinel_retry_cause_and_safe(
-    recorder: RecordingObserver,
-) -> None:
+def test_catch_tuple_no_dup_error_sentinel_retry_cause_and_safe() -> None:
     @node
     def ok_node(x: int) -> int:
         return x
@@ -289,16 +288,10 @@ def test_catch_tuple_no_dup_error_sentinel_retry_cause_and_safe(
     def use_ref(val: int, prev: int, err: ErrorRecord) -> str:
         return f"{val}+{prev}:{err.matches(ValueError, KeyError)}"
 
-    # H-2: tuple key must NOT duplicate AST / .out / NodeSkipped
+    # Tuple key keeps a single handler AST with unambiguous .out
     handler_flow = fb_step >> use_ref(prev=fb_step.out, err=Error)
-    rt = Runtime(observers=[recorder])
+    rt = Runtime()
     assert rt.run(ok_node | {(ValueError, KeyError): handler_flow}, 2) == 2
-    skipped = [e for e in recorder.events if isinstance(e, NodeSkipped)]
-    assert len(skipped) == 2
-    assert {e.step_path for e in skipped} == {
-        "/fb0/s0/@fb_step",
-        "/fb0/s1/@use_ref",
-    }
     assert rt.run(fail_val | {(ValueError, KeyError): handler_flow}, 2) == "20+20:True"
     assert rt.run(fail_key | {(ValueError, KeyError): handler_flow}, 3) == "30+30:True"
     mmd = render_mermaid((ok_node | {(ValueError, KeyError): fb_step}).expr)
@@ -398,3 +391,110 @@ def test_dynamic_subflow_and_recursion_depth_limit() -> None:
 
     with pytest.raises(RecursionError, match="exceeded depth"):
         infinite_subflow.run(0)
+
+
+async def test_parallel_exception_group_passthrough_catch_and_error_record() -> None:
+    @node
+    async def fail_val_a() -> int:
+        raise ValueError("branch-a")
+
+    @node
+    async def fail_val_b() -> int:
+        raise ValueError("branch-b")
+
+    @node
+    async def fail_key() -> int:
+        raise KeyError("branch-k")
+
+    @node
+    async def fail_wiring() -> int:
+        raise WiringError("hard-wire")
+
+    @node
+    async def fail_flow_timeout() -> int:
+        raise FlowTimeoutError("hard-timeout")
+
+    @node
+    def make_pair() -> list[str]:
+        return ["wire", "val"]
+
+    @node
+    def make_timeout_pair() -> list[str]:
+        return ["timeout", "val"]
+
+    @node
+    async def map_dispatch(kind: str) -> int:
+        if kind == "wire":
+            raise WiringError("map-wire")
+        if kind == "timeout":
+            raise FlowTimeoutError("map-timeout")
+        raise ValueError("map-val")
+
+    @node
+    def fallback(err: ErrorRecord) -> str:
+        return f"caught:{err.message}"
+
+    # Verify Par genuinely forms a 2-exception group when both branches fail together
+    with pytest.raises(BaseException) as raw_grp:
+        await par(fail_val_a, fail_val_b).arun()
+    assert len(getattr(raw_grp.value, "exceptions", ())) == 2
+
+    # High-1: WiringError & FlowTimeoutError in Par/Map NEVER swallowed by Catch or Safe
+    for bad_par, expected_cls in (
+        (par(fail_val_a, fail_wiring), WiringError),
+        (par(fail_wiring, fail_val_a), WiringError),
+        (par(fail_val_a, fail_flow_timeout), FlowTimeoutError),
+        (par(fail_flow_timeout, fail_val_a), FlowTimeoutError),
+    ):
+        with pytest.raises(expected_cls):
+            await safe(bad_par).arun()
+        with pytest.raises(expected_cls):
+            await (bad_par | fallback(err=Error)).arun()
+        with pytest.raises(expected_cls):
+            await (bad_par | {Exception: fallback(err=Error)}).arun()
+
+    with pytest.raises(WiringError, match="map-wire"):
+        await safe(make_pair >> [map_dispatch, ...]).arun()
+    with pytest.raises(WiringError, match="map-wire"):
+        await ((make_pair >> [map_dispatch, ...]) | fallback(err=Error)).arun()
+    with pytest.raises(FlowTimeoutError, match="map-timeout"):
+        await safe(make_timeout_pair >> [map_dispatch, ...]).arun()
+    with pytest.raises(FlowTimeoutError, match="map-timeout"):
+        await ((make_timeout_pair >> [map_dispatch, ...]) | fallback(err=Error)).arun()
+
+    # Non-Exception BaseException inside BaseExceptionGroup stays BaseException
+    class _CustomBase(BaseException):
+        pass
+
+    @node
+    async def fail_base() -> int:
+        raise _CustomBase("raw-base")
+
+    with pytest.raises(BaseException) as base_exc:
+        await safe(par(fail_val_a, fail_base)).arun()
+    assert not isinstance(base_exc.value, Exception)
+    assert _unwrap_task_group_error(base_exc.value) is base_exc.value
+
+    # Medium-1: Same-type multi-branch ExceptionGroup matches Catch({ValueError: ...})
+    caught_same = await (
+        par(fail_val_a, fail_val_b) | {ValueError: fallback(err=Error)}
+    ).arun()
+    assert caught_same.startswith("caught:")
+    assert "ValueError: branch-a" in caught_same
+    assert "ValueError: branch-b" in caught_same
+
+    # Mixed ExceptionGroup does not match {ValueError}, matches {(ValueError, KeyError)}
+    with pytest.raises(Exception, match="TaskGroup"):
+        await (par(fail_val_a, fail_key) | {ValueError: fallback(err=Error)}).arun()
+    caught_mixed = await (
+        par(fail_val_a, fail_key) | {(ValueError, KeyError): fallback(err=Error)}
+    ).arun()
+    assert "ValueError: branch-a" in caught_mixed and "KeyError:" in caught_mixed
+
+    # Medium-1: safe(par(...)) ErrorRecord retains sub-exception summary and cause
+    safe_res = await safe(par(fail_val_a, fail_val_b)).arun()
+    assert not safe_res.ok and safe_res.error is not None
+    assert "ValueError: branch-a" in safe_res.error.message
+    assert "ValueError: branch-b" in safe_res.error.message
+    assert safe_res.error.cause is not None
+    assert safe_res.error.cause.matches(ValueError)

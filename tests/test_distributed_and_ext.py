@@ -1,79 +1,87 @@
-"""Tests for spawn pickle, ValueHandle/Resolver, Tier 1/2, HITL, and zero-dep core."""
+"""Tests for spawn cloudpickle, resolve_value, Tier-1 wrapping, HITL, and DAG."""
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import concurrent.futures
 import copy
 import multiprocessing
-import os
-import pickle
-import subprocess
-import sys
 import threading
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from streamlet import ErrorRecord, Runtime, WiringError, current_flow, node, par, safe
-from streamlet.compiler import CompiledFlow
-from streamlet.context import FlowContext, NodeContext
-from streamlet.dsl import ext
-from streamlet.exceptions import (
-    FlowControlSignal,
-    FlowControlSignalGroup,
-    RetryExhaustedError,
+from streamlet import (
+    ErrorRecord,
+    Runtime,
+    WiringError,
+    current_flow,
+    loop,
+    node,
+    par,
+    safe,
 )
-from streamlet.ext.pydantic import PydanticPlugin
-from streamlet.ir import ExtExpr
-from streamlet.plugins import InterpreterRunner
+from streamlet.compiler import CompiledFlow
+from streamlet.dsl import ext
+from streamlet.exceptions import FlowControlSignal, RetryExhaustedError
+from streamlet.ir import EMPTY_MAP, ExtExpr
+from streamlet.local import (
+    LocalRunner,
+    RetryMiddleware,
+    TimeoutMiddleware,
+    default_middlewares,
+)
 from streamlet.spi import (
     ExtensionContext,
-    FlowFinished,
-    FlowStatus,
+    FlowContext,
     NextCall,
     NodeCall,
-    NodeFinished,
-    NodeStatus,
-    RuntimeComponents,
-    is_value_handle,
-    resolve_callable_ref,
+    NodeContext,
+    dumps,
+    loads,
 )
+from streamlet.validation import PydanticValidationMiddleware
 from tests import _worker_fixtures as wf
-from tests.conftest import ItemModel, RecordingObserver
+from tests.conftest import ItemModel
 
 
-def test_real_spawn_process_pool_pickle_roundtrip() -> None:
-    assert (
-        resolve_callable_ref("tests._worker_fixtures", "double_value")
-        is wf.double_value.fn
-    )
-    assert (
-        resolve_callable_ref("tests._worker_fixtures", "add_numbers")
-        is wf.add_numbers.fn
-    )
-    assert wf.add_numbers.spec.id == "custom.alias"
-    assert wf.add_numbers.spec.callable_ref == ("tests._worker_fixtures", "add_numbers")
-
-    compiled = wf.build_portable_ref_flow().compile(portable=True)
-    assert pickle.loads(pickle.dumps(compiled)) == compiled
+def test_real_spawn_process_pool_cloudpickle_roundtrip() -> None:
+    compiled = wf.build_ref_flow().compile()
+    restored = loads(dumps(compiled))
+    assert restored.topology_digest == compiled.topology_digest
+    assert restored.pipe_modes == compiled.pipe_modes
+    assert restored.loop_repeat_modes == compiled.loop_repeat_modes
+    assert restored.resolved_refs == compiled.resolved_refs
+    assert restored.retained_paths == compiled.retained_paths
+    assert restored.ext_kinds == compiled.ext_kinds
+    assert restored.tags == compiled.tags
+    assert set(restored.node_specs) == set(compiled.node_specs)
+    assert Runtime().run(restored, 6) == 24
     assert copy.deepcopy(compiled) == compiled
-    assert pickle.loads(pickle.dumps(wf.double_value)) == wf.double_value
+    assert loads(dumps(wf.double_value)).run(7) == 14
 
     ext_node = ExtExpr("hitl", "approve", config={"step": 1})
-    assert pickle.loads(pickle.dumps(ext_node)) == ext_node
+    assert loads(dumps(ext_node)) == ext_node
     fc = FlowContext(
         "r1", "f1", NodeContext("/@x", 2), metadata={"m": 1}, _resources={"k": 9}
     )
-    fc2 = pickle.loads(pickle.dumps(fc))
+    fc2 = loads(dumps(fc))
     assert fc2.run_id == "r1" and fc2.metadata["m"] == 1 and fc2.resource("k") == 9
 
-    async def _noop_emit(_ev: Any) -> None:
-        return None
+    # Closures and lambdas serialize cleanly across real spawned workers!
+    multiplier = 7
+
+    @node
+    def closure_mul(x: int) -> int:
+        return x * multiplier
+
+    lam_inc = node(lambda x: x + 1)
+    closure_compiled = (closure_mul >> lam_inc).compile()
 
     ctx = multiprocessing.get_context("spawn")
     with concurrent.futures.ProcessPoolExecutor(max_workers=2, mp_context=ctx) as pool:
@@ -85,12 +93,9 @@ def test_real_spawn_process_pool_pickle_roundtrip() -> None:
             args=(21,),
             cancel_event=threading.Event(),
             deadline_mono=time.monotonic() + 10.0,
-            emit=_noop_emit,
         )
         assert (
-            pool.submit(wf.worker_run_pickled_call, pickle.dumps(call1)).result(
-                timeout=20
-            )
+            pool.submit(wf.worker_run_serialized_call, dumps(call1)).result(timeout=20)
             == 42
         )
 
@@ -102,9 +107,7 @@ def test_real_spawn_process_pool_pickle_roundtrip() -> None:
             args=(10, 32),
         )
         assert (
-            pool.submit(wf.worker_run_pickled_call, pickle.dumps(call2)).result(
-                timeout=20
-            )
+            pool.submit(wf.worker_run_serialized_call, dumps(call2)).result(timeout=20)
             == 42
         )
 
@@ -116,18 +119,21 @@ def test_real_spawn_process_pool_pickle_roundtrip() -> None:
             args=(7,),
             timeout_s=5.0,
         )
-        assert pool.submit(wf.worker_run_pickled_call, pickle.dumps(call3)).result(
+        assert pool.submit(wf.worker_run_serialized_call, dumps(call3)).result(
             timeout=20
-        ) == (
-            7,
-            True,
-        )
+        ) == (7, True)
 
         assert (
-            pool.submit(
-                wf.worker_run_pickled_compiled, pickle.dumps(compiled), 6
-            ).result(timeout=20)
+            pool.submit(wf.worker_run_serialized_compiled, dumps(compiled), 6).result(
+                timeout=20
+            )
             == 24
+        )
+        assert (
+            pool.submit(
+                wf.worker_run_serialized_compiled, dumps(closure_compiled), 5
+            ).result(timeout=20)
+            == 36
         )
 
         # RetryExhaustedError preserves cause across real spawned subprocess
@@ -137,22 +143,21 @@ def test_real_spawn_process_pool_pickle_roundtrip() -> None:
             last_exception=ValueError("root-boom"),
             node_name="n",
         )
-        rt_bytes = pool.submit(wf.worker_roundtrip_pickle, pickle.dumps(orig)).result(
+        rt_bytes = pool.submit(wf.worker_roundtrip_bytes, dumps(orig)).result(
             timeout=20
         )
-        unpickled_err = pickle.loads(rt_bytes)
+        unpickled_err = loads(rt_bytes)
         assert isinstance(unpickled_err.__cause__, ValueError)
         assert ErrorRecord.from_exception(unpickled_err).cause is not None
 
 
-def test_zero_copy_value_handle_and_resolver_with_pydantic() -> None:
+def test_resolve_value_hook_and_distributed_handle_bridge_middleware() -> None:
     @dataclass(frozen=True)
-    class RemoteHandle:
+    class RemoteRef:
         payload: Any
-        __streamlet_handle__: bool = True
 
-    assert is_value_handle(RemoteHandle(1)) is True
-    assert is_value_handle(1) is False
+    def is_ref(val: Any) -> bool:
+        return isinstance(val, RemoteRef)
 
     received_on_remote: list[Any] = []
 
@@ -162,13 +167,27 @@ def test_zero_copy_value_handle_and_resolver_with_pydantic() -> None:
         async def execute(self, call: NodeCall) -> Any:
             received_on_remote.append(call.args)
             args = tuple(
-                a.payload if isinstance(a, RemoteHandle) else a for a in call.args
+                a.payload if isinstance(a, RemoteRef) else a for a in call.args
             )
-            return RemoteHandle(call.spec.fn(*args, **call.kwargs))
+            return RemoteRef(call.spec.fn(*args, **call.kwargs))
 
-    class HandleResolver:
-        async def resolve(self, value: Any) -> Any:
-            return value.payload if isinstance(value, RemoteHandle) else value
+    class HandleBridgeMW:
+        """Distributed plugin middleware: materialize RemoteRef for local nodes."""
+
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            if "remote" not in call.spec.tags:
+                args = tuple(
+                    a.payload if isinstance(a, RemoteRef) else a for a in call.args
+                )
+                kwargs = {
+                    k: (v.payload if isinstance(v, RemoteRef) else v)
+                    for k, v in call.kwargs.items()
+                }
+                call = replace(call, args=args, kwargs=kwargs)
+            return await call_next(call)
+
+    async def resolve_ref(val: Any) -> Any:
+        return val.payload if isinstance(val, RemoteRef) else val
 
     @node(tags="remote")
     def produce(x: int) -> ItemModel:
@@ -180,59 +199,66 @@ def test_zero_copy_value_handle_and_resolver_with_pydantic() -> None:
 
     @node
     def local_read(item: ItemModel) -> int:
-        assert not is_value_handle(item)
+        assert not isinstance(item, RemoteRef)
         return item.value * 3
 
-    @node
-    def local_sum(a: ItemModel, b: ItemModel) -> int:
-        return a.value + b.value
+    @node(tags="remote")
+    def pick_key(x: int) -> str:
+        return "hi" if x > 0 else "lo"
 
     @node
-    def make_list(n: int) -> list[int]:
+    def on_hi() -> str:
+        return "HI"
+
+    @node(tags="remote")
+    def make_seq(n: int) -> list[int]:
         return [n, n + 1]
+
+    @node
+    def double_item(x: int) -> int:
+        return x * 2
+
+    @node(tags="remote")
+    def inc_remote(x: int) -> int:
+        return x + 1
 
     rt = Runtime(
         executors=[RemoteExec()],
-        resolver=HandleResolver(),
-        plugins=[PydanticPlugin()],
+        resolve_value=resolve_ref,
+        middlewares=[
+            RetryMiddleware(),
+            HandleBridgeMW(),
+            PydanticValidationMiddleware(skip_value=is_ref),
+            TimeoutMiddleware(),
+        ],
     )
-    # Homogeneous remote >> remote stays strictly zero-copy
+    # 1. Homogeneous remote >> remote stays zero-copy
     assert rt.run(produce >> consume, 9) == 20
-    assert isinstance(received_on_remote[-1][0], RemoteHandle)
-
-    # Heterogeneous remote >> local auto-materializes before LocalExecutor & Pydantic
+    assert isinstance(received_on_remote[-1][0], RemoteRef)
+    # 2. Heterogeneous remote >> local bridged via HandleBridgeMW
     assert rt.run(produce >> local_read, 9) == 30
-    assert rt.run(par(produce, produce) >> local_sum, 4) == 10
-
-    # Final output boundary recursively materializes handles in tuple / list / Result
-    par_out = rt.run(par(produce, produce), 3)
-    assert all(isinstance(item, ItemModel) for item in par_out)
-    assert par_out == (ItemModel(id="i-3", value=4), ItemModel(id="i-3", value=4))
-
-    map_out = rt.run(make_list >> [produce, ...], 5)
-    assert map_out == [ItemModel(id="i-5", value=6), ItemModel(id="i-6", value=7)]
-
-    safe_out = rt.run(safe(produce), 7)
-    assert safe_out.ok and safe_out.unwrap() == ItemModel(id="i-7", value=8)
+    # 3. Boundary resolve_value at Route key, Map sequence, Loop.until, and final return
+    assert rt.run(pick_key >> {"hi": on_hi}, 1) == "HI"
+    assert rt.run(make_seq >> [double_item, ...], 3) == [6, 8]
+    assert rt.run(loop(inc_remote, until=lambda v: v >= 4, max_steps=10), 1) == 4
+    assert rt.run(produce, 5) == ItemModel(id="i-5", value=6)
 
 
-def test_tier1_plain_vs_composable_flow_runner() -> None:
-    class ComposableRunner:
-        def __init__(self, inner: InterpreterRunner | None = None) -> None:
+def test_tier1_flow_runner_composition_and_isolation_guards() -> None:
+    class CheckpointingRunner:
+        """External Tier-1 FlowRunner composing LocalRunner directly."""
+
+        def __init__(self, inner: LocalRunner) -> None:
             self._inner = inner
             self.runs = 0
-
-        def with_components(self, components: RuntimeComponents) -> ComposableRunner:
-            return ComposableRunner(InterpreterRunner.from_components(components))
 
         async def arun(
             self,
             compiled: CompiledFlow,
             args: tuple[Any, ...] = (),
-            kwargs: Mapping[str, Any] = {},
+            kwargs: Mapping[str, Any] = EMPTY_MAP,
             **opts: Any,
         ) -> Any:
-            assert self._inner is not None
             self.runs += 1
             return await self._inner.arun(compiled, args, kwargs, **opts)
 
@@ -240,47 +266,33 @@ def test_tier1_plain_vs_composable_flow_runner() -> None:
     def add_offset(x: int) -> int:
         return x + current_flow().resource("offset")
 
-    rt_comp = Runtime(
-        runner=ComposableRunner(),
-        plugins=[PydanticPlugin()],
-        resources={"offset": 100},
-    )
-    assert rt_comp.components is not None
-    assert rt_comp.run(add_offset, "5") == 105
-    assert isinstance(rt_comp.runner, ComposableRunner) and rt_comp.runner.runs == 1
+    wrapped = CheckpointingRunner(LocalRunner(resources={"offset": 100}))
+    rt = Runtime(runner=wrapped)
+    assert rt.default_executor is None
+    assert rt.middlewares == ()
+    assert rt.resources == EMPTY_MAP
+    assert rt.extensions == EMPTY_MAP
+    assert rt.executors == ()
+    assert rt.resolve_value is None
+    assert rt.concurrency is None
+    assert rt.strict_tags is False
+    assert rt.run(add_offset, "5") == 105
+    assert wrapped.runs == 1
 
-    class PlainRunner:
-        async def arun(
-            self,
-            compiled: CompiledFlow,
-            args: tuple[Any, ...] = (),
-            kwargs: Mapping[str, Any] = {},
-            **opts: Any,
-        ) -> Any:
-            return f"plain:{compiled.topology_digest[:8]}"
-
-    rt_plain = Runtime(runner=PlainRunner())
-    assert rt_plain.components is None
-    assert rt_plain.default_executor is None
-    assert rt_plain.middlewares == () and rt_plain.observers == ()
-    assert rt_plain.run(add_offset, 1).startswith("plain:")
-
-    # M-4: Plain FlowRunner cannot silently drop resources or other Tier-2 options
-    with pytest.raises(WiringError, match="with_components"):
-        Runtime(runner=PlainRunner(), resources={"offset": 1})
+    # Mixing custom FlowRunner with LocalRunner options raises WiringError
+    with pytest.raises(WiringError, match="Cannot combine custom FlowRunner"):
+        Runtime(runner=wrapped, resources={"offset": 1})
+    with pytest.raises(WiringError, match="Cannot override LocalRunner options"):
+        rt.with_(resources={"offset": 2})
 
 
-def test_hitl_control_signals_ext_eval_child_and_digests(
-    recorder: RecordingObserver,
-) -> None:
+def test_hitl_control_signals_ext_eval_child_and_digests() -> None:
     seen_ext: dict[str, Any] = {}
     seen_call_digests: list[str] = []
-    marked: list[str] = []
 
     async def wait_handler(ctx: ExtensionContext) -> Any:
         seen_ext["digest"] = ctx.topology_digest
         seen_ext["deadline"] = ctx.flow_deadline_mono
-        seen_ext["has_emit"] = ctx.emit is not None
         raise FlowControlSignal(f"wait:{ctx.expr.name}", step_path=ctx.step_path)
 
     async def inject_handler(ctx: ExtensionContext) -> Any:
@@ -298,11 +310,6 @@ def test_hitl_control_signals_ext_eval_child_and_digests(
         return x + 1
 
     @node
-    def mark(x: int) -> int:
-        marked.append(f"m:{x}")
-        return x
-
-    @node
     def fb(x: int) -> int:
         return -1
 
@@ -310,53 +317,24 @@ def test_hitl_control_signals_ext_eval_child_and_digests(
     def triple(x: int) -> int:
         return x * 3
 
-    @node
-    def pass_list(items: list[int]) -> list[int]:
-        return items
-
     wait_a = ext("hitl", "a")
-    wait_b = ext("hitl", "b")
 
     rt = Runtime(
         extensions={"hitl": wait_handler, "inj": inject_handler},
-        middlewares=[CaptureDigestMW()],
-        observers=[recorder],
+        middlewares=default_middlewares(outer=[CaptureDigestMW()]),
     )
 
     compiled = (prep >> safe(wait_a)).compile()
     with pytest.raises(FlowControlSignal, match="wait:a"):
         rt.execute(compiled, args=(1,), flow_timeout=5.0)
     assert seen_ext["digest"] == compiled.topology_digest
-    assert seen_ext["deadline"] is not None and seen_ext["has_emit"] is True
+    assert seen_ext["deadline"] is not None
     assert seen_call_digests[-1] == compiled.topology_digest
-    fin = [e for e in recorder.events if isinstance(e, FlowFinished)][-1]
-    assert fin.status is FlowStatus.SUSPENDED
 
     with pytest.raises(FlowControlSignal, match="wait:a"):
         rt.run((prep >> wait_a) | fb, 1)
 
-    # Par non-fail-fast for FlowControlSignal
-    marked.clear()
-    with pytest.raises(FlowControlSignalGroup) as grp_info:
-        rt.run(par(wait_a, mark >> wait_b), 2)
-    assert marked == ["m:2"]
-    assert {s.args[0] for s in grp_info.value.signals} == {"wait:a", "wait:b"}
-
-    # Map non-fail-fast for FlowControlSignal
-    marked.clear()
-
-    async def even_wait(ctx: ExtensionContext) -> Any:
-        if ctx.pipe % 2 == 0:
-            raise FlowControlSignal(f"even:{ctx.pipe}")
-        return ctx.pipe
-
-    rt_map = rt.with_(extensions={"even": even_wait})
-    with pytest.raises(FlowControlSignalGroup) as map_grp:
-        rt_map.run(pass_list >> [mark >> ext("even", "chk"), ...], [1, 2, 3, 4])
-    assert sorted(marked) == ["m:1", "m:2", "m:3", "m:4"]
-    assert {s.args[0] for s in map_grp.value.signals} == {"even:2", "even:4"}
-
-    # H-3: Entry ExtExpr eval_child(0, pipe_override) & child_pipe="single"
+    # Entry ExtExpr eval_child(0, pipe_override) & child_pipe="single"
     assert rt.run(ext("inj", "i1", config={"override": 14}, children=[triple])) == 42
     assert rt.run(ext("inj", "i2", children=[triple]), 7) == 21
     assert (
@@ -372,7 +350,7 @@ def test_hitl_control_signals_ext_eval_child_and_digests(
         == 30
     )
 
-    # M-2: ExtExpr(child_pipe="empty") rejects explicit pipe_override
+    # ExtExpr(child_pipe="empty") rejects explicit pipe_override
     @node
     def optional_arg(x: int = 5) -> int:
         return x
@@ -393,59 +371,18 @@ def test_hitl_control_signals_ext_eval_child_and_digests(
         Runtime().run(ext("missing_kind", "x"))
 
 
-async def test_control_signal_node_status_ordering_metadata_and_sibling_error(
-    recorder: RecordingObserver,
-) -> None:
-    # H-4(a): @node raising FlowControlSignal emits Node/Flow SUSPENDED status
-    @node
+async def test_control_signal_penetrates_par_retry_catch_and_safe() -> None:
+    @node(retry=3)
     def suspend_node(x: int) -> int:
         raise FlowControlSignal(f"node-suspend:{x}")
 
-    rt = Runtime(observers=[recorder])
     with pytest.raises(FlowControlSignal, match="node-suspend:9"):
-        await rt.arun(suspend_node, 9)
-    node_done = [e for e in recorder.events if isinstance(e, NodeFinished)][-1]
-    flow_done = [e for e in recorder.events if isinstance(e, FlowFinished)][-1]
-    assert node_done.status is NodeStatus.SUSPENDED
-    assert flow_done.status is FlowStatus.SUSPENDED
-
-    # H-4(b): Par deterministic branch-index ordering regardless of async timing
-    @node
-    async def wait_1() -> int:
-        await asyncio.sleep(0.03)
-        raise FlowControlSignal("w1")
+        await Runtime().arun(suspend_node, 9)
 
     @node
-    async def wait_2() -> int:
-        await asyncio.sleep(0.01)
-        raise FlowControlSignal("w2")
+    async def wait_sig() -> int:
+        raise FlowControlSignal("w-sig")
 
-    @node
-    async def wait_3() -> int:
-        raise FlowControlSignal("w3")
-
-    with pytest.raises(FlowControlSignalGroup) as ordered_grp:
-        await Runtime().arun(par(par(wait_1, wait_2), wait_3))
-    assert [sig.args[0] for sig in ordered_grp.value.signals] == ["w1", "w2", "w3"]
-
-    # H-4(c): Nested FlowControlSignalGroup with custom payload/step_path keeps metadata
-    @node
-    async def custom_group_node() -> int:
-        raise FlowControlSignalGroup(
-            "custom-grp",
-            signals=[FlowControlSignal("inner")],
-            step_path="/custom",
-            payload={"ticket": 42},
-        )
-
-    with pytest.raises(FlowControlSignalGroup) as meta_grp:
-        await Runtime().arun(par(custom_group_node, wait_3))
-    first_sig = meta_grp.value.signals[0]
-    assert isinstance(first_sig, FlowControlSignalGroup)
-    assert first_sig.step_path == "/custom" and first_sig.payload == {"ticket": 42}
-    assert meta_grp.value.signals[1].args[0] == "w3"
-
-    # H-4(d): Par with signal + sibling Exception prioritizes signal over Catch/Safe
     @node
     async def fail_late() -> int:
         await asyncio.sleep(0.02)
@@ -455,46 +392,59 @@ async def test_control_signal_node_status_ordering_metadata_and_sibling_error(
     def fallback() -> str:
         return "recovered"
 
-    with pytest.raises(FlowControlSignal, match="w3"):
-        await Runtime().arun(safe(par(wait_3, fail_late)))
-    with pytest.raises(FlowControlSignal, match="w3"):
-        await Runtime().arun(par(wait_3, fail_late) | fallback)
+    with pytest.raises(FlowControlSignal, match="w-sig"):
+        await Runtime().arun(safe(par(wait_sig, fail_late)))
+    with pytest.raises(FlowControlSignal, match="w-sig"):
+        await Runtime().arun(par(wait_sig, fail_late) | fallback)
 
 
-def test_cold_start_zero_third_party_core_isolation() -> None:
-    repo_src = str(Path(__file__).resolve().parents[1] / "src")
-    code = """
-import sys
-stdlib = set(sys.stdlib_module_names) | set(sys.builtin_module_names)
-for mod in (
-    "streamlet", "streamlet.exceptions", "streamlet.ir", "streamlet.context",
-    "streamlet.compiler", "streamlet.spi", "streamlet.mermaid",
-    "streamlet.runner", "streamlet.plugins", "streamlet.runtime", "streamlet.dsl",
-):
-    __import__(mod)
-third_party = [
-    name for name, m in sys.modules.items()
-    if name.split(".")[0] not in stdlib
-    and name.split(".")[0] != "streamlet"
-    and not name.startswith("_")
-    and any(
-        k in (getattr(m, "__file__", "") or "")
-        for k in ("site-packages", "dist-packages")
-    )
-]
-assert not third_party, f"Non-stdlib modules loaded: {third_party}"
-from streamlet import node
-@node
-def add1(x: int) -> int:
-    return x + 1
-assert (add1 >> add1).run(3) == 5
-"""
-    env = dict(os.environ, PYTHONPATH=repo_src)
-    res = subprocess.run(
-        [sys.executable, "-S", "-W", "error", "-c", code],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert res.returncode == 0, f"stderr:\n{res.stderr}"
+def test_module_dependency_graph_is_strictly_acyclic() -> None:
+    pkg_dir = Path(__file__).resolve().parents[1] / "src" / "streamlet"
+    py_files = sorted(p for p in pkg_dir.rglob("*.py"))
+    mod_names = {p.stem if p.stem != "__init__" else "streamlet" for p in py_files}
+    expected_modules = {
+        "streamlet",
+        "exceptions",
+        "ir",
+        "compiler",
+        "spi",
+        "validation",
+        "local",
+        "runtime",
+        "mermaid",
+        "dsl",
+    }
+    assert mod_names == expected_modules
+
+    graph: dict[str, set[str]] = {}
+    for py_file in py_files:
+        name = "streamlet" if py_file.stem == "__init__" else py_file.stem
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        deps: set[str] = set()
+        for node_ast in ast.walk(tree):
+            if isinstance(node_ast, ast.ImportFrom) and node_ast.module:
+                if node_ast.module == "streamlet":
+                    for alias in node_ast.names:
+                        if alias.name in expected_modules:
+                            deps.add(alias.name)
+                elif node_ast.module.startswith("streamlet."):
+                    deps.add(node_ast.module.split(".")[1])
+        graph[name] = deps
+
+    # Topological cycle check via DFS
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def dfs(mod: str) -> None:
+        if mod in visiting:
+            raise AssertionError(f"Cycle detected involving {mod!r}")
+        if mod in visited:
+            return
+        visiting.add(mod)
+        for dep in graph.get(mod, ()):
+            dfs(dep)
+        visiting.remove(mod)
+        visited.add(mod)
+
+    for module in graph:
+        dfs(module)

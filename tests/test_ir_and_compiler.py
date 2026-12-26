@@ -1,4 +1,4 @@
-"""Tests for immutable Flow IR, FrozenDict, StepPath, topology_digest, and compiler."""
+"""Tests for immutable Flow IR, immutables.Map, StepPath, digest, and compiler."""
 
 from __future__ import annotations
 
@@ -8,9 +8,9 @@ import pickle
 import sys
 import threading
 import types
-from dataclasses import dataclass
 
 import pytest
+from immutables import Map as FrozenMap
 
 from streamlet import (
     Error,
@@ -21,14 +21,14 @@ from streamlet import (
     node,
     safe,
 )
-from streamlet.compiler import PipeMode, compile_flow, to_static_path, validate_portable
+from streamlet.compiler import PipeMode, compile_flow, to_static_path
 from streamlet.dsl import ext
 from streamlet.exceptions import InputValidationError, OutputValidationError
 from streamlet.ir import (
+    EMPTY_MAP,
     Bind,
     Catch,
     ExtExpr,
-    FrozenDict,
     Loop,
     Map,
     Named,
@@ -47,67 +47,35 @@ from streamlet.ir import (
     node_segment,
     normalize_tags,
     parse_step_path,
-    resolve_callable_ref,
     topology_digest,
     validate_non_negative_finite,
     validate_positive_finite,
     validate_positive_int,
     walk_expr,
 )
+from streamlet.spi import dumps, loads
 from tests import _worker_fixtures as wf
 
 
-def test_frozen_dict_immutability_hashing_and_pickle() -> None:
-    fd = FrozenDict({"a": 1, "b": 2})
-    assert len(fd) == 2 and fd["a"] == 1 and list(fd) == ["a", "b"]
-    assert fd == {"a": 1, "b": 2}
-    assert fd == FrozenDict({"b": 2, "a": 1})
-    assert (fd == 123) is False
-    assert hash(fd) == hash(FrozenDict({"b": 2, "a": 1}))
-    assert "FrozenDict" in repr(fd)
-    assert pickle.loads(pickle.dumps(fd)) == fd
-    assert copy.deepcopy(fd) == fd
-    assert freeze_mapping(fd) is fd
-    assert freeze_mapping(None) == {}
-
-    with pytest.raises(AttributeError):
-        fd.x = 1  # type: ignore[attr-defined]
-    with pytest.raises(AttributeError):
-        del fd._data
-
-    # H-3: nested unhashable values hash safely (a == b => hash(a) == hash(b))
-    @dataclass
-    class MutableBox:
-        value: int
-
-    raw_nested = {"a": 1}
-    raw_items = [1, 2]
-    complex_fd1 = FrozenDict(
-        {
-            "nested": raw_nested,
-            "items": raw_items,
-            "tags": {"x", "y"},
-            "raw": bytearray(b"abc"),
-            "box": MutableBox(7),
-        }
-    )
-    complex_fd2 = FrozenDict(
-        {
-            "nested": {"a": 1},
-            "items": [1, 2],
-            "tags": frozenset({"x", "y"}),
-            "raw": b"abc",
-            "box": MutableBox(7),
-        }
-    )
-    assert isinstance(complex_fd1["nested"], FrozenDict)
-    raw_nested["a"] = 999
-    assert complex_fd1["nested"]["a"] == 1
-    assert complex_fd1 == complex_fd2
-    assert hash(complex_fd1) == hash(complex_fd2)
+def test_immutables_map_freezing_hashing_and_serialization() -> None:
+    fm = freeze_mapping({"a": 1, "b": {"c": 2}})
+    assert isinstance(fm, FrozenMap)
+    assert isinstance(fm["b"], FrozenMap)
+    assert fm == FrozenMap({"b": FrozenMap({"c": 2}), "a": 1})
+    assert hash(fm) == hash(FrozenMap({"b": FrozenMap({"c": 2}), "a": 1}))
+    assert freeze_mapping(fm) is fm
+    assert freeze_mapping(None) is EMPTY_MAP
+    assert freeze_mapping(FrozenMap({"x": {"y": 1}}))["x"] == FrozenMap({"y": 1})
+    assert loads(dumps(fm)) == fm
+    assert copy.deepcopy(fm) == fm
 
     # NodeSpec.meta & ExtExpr.config deeply isolate mutable containers from edits
-    raw_meta: dict[str, object] = {"items": [1, 2], "nested": {"k": [3]}, "s": {4}}
+    raw_meta: dict[str, object] = {
+        "items": [1, 2],
+        "nested": {"k": [3]},
+        "s": {4},
+        "buf": bytearray(b"hi"),
+    }
     spec = NodeSpec(
         id="m.test", name="m", fn=wf.double_value.fn, is_async=False, meta=raw_meta
     )
@@ -118,20 +86,25 @@ def test_frozen_dict_immutability_hashing_and_pickle() -> None:
     assert spec.meta["items"] == (1, 2)
     assert spec.meta["nested"]["k"] == (3,)
     assert spec.meta["s"] == frozenset({4})
+    assert spec.meta["buf"] == b"hi"
     assert ext_expr.config["items"] == (1, 2)
     assert hash(spec) == hash(copy.deepcopy(spec))
     assert hash(ext_expr) == hash(copy.deepcopy(ext_expr))
 
-    # Bind.kwargs keeps list type and supports non-deepcopyable objects + hashing
+    # Bind.kwargs keeps exact caller types and supports unhashable objects + hashing
     lock = threading.Lock()
-    bound = Bind(NodeExpr(spec), kwargs={"items": [1, 2], "lock": lock})
+    bound = Bind(NodeExpr(spec), args=([1, 2],), kwargs={"items": [3, 4], "lock": lock})
+    assert isinstance(bound.kwargs, FrozenMap)
     assert isinstance(bound.kwargs["items"], list)
     assert bound.kwargs["lock"] is lock
     assert isinstance(hash(bound), int)
+    assert bound == Bind(
+        NodeExpr(spec), args=([1, 2],), kwargs={"items": [3, 4], "lock": lock}
+    )
 
 
-def test_node_spec_reduce_and_deepcopy_adversarial_identity() -> None:
-    # 1. functools.wraps closure must never silently swap to wrapped target
+def test_node_spec_cloudpickle_and_deepcopy_adversarial_identity() -> None:
+    # 1. functools.wraps closure keeps wrapper identity under deepcopy & cloudpickle
     def make_wrapped() -> object:
         @functools.wraps(wf.double_value.fn)
         def wrapper(x: int) -> int:
@@ -141,12 +114,10 @@ def test_node_spec_reduce_and_deepcopy_adversarial_identity() -> None:
 
     wrapped_node = make_wrapped()
     assert isinstance(wrapped_node, type(wf.double_value))
-    copied_wrapped = copy.deepcopy(wrapped_node)
-    assert copied_wrapped.run(5) == 105
-    with pytest.raises((pickle.PicklingError, AttributeError)):
-        pickle.dumps(wrapped_node)
+    assert copy.deepcopy(wrapped_node).run(5) == 105
+    assert loads(dumps(wrapped_node)).run(5) == 105
 
-    # 2. Same-module @node redefinition keeps the first function on deepcopy
+    # 2. Same-module @node redefinition keeps first & second distinct
     temp_mod = types.ModuleType("_streamlet_redef_test_mod")
     sys.modules[temp_mod.__name__] = temp_mod
     try:
@@ -166,17 +137,17 @@ def test_node_spec_reduce_and_deepcopy_adversarial_identity() -> None:
         second = temp_mod.second
         assert copy.deepcopy(first).run(5) == 6
         assert copy.deepcopy(second).run(5) == 105
-        # Pickling the shadowed first definition refuses to silently swap to second
-        with pytest.raises((pickle.PicklingError, AttributeError)):
-            pickle.dumps(first)
+        assert loads(dumps(first)).run(5) == 6
+        assert loads(dumps(second)).run(5) == 105
     finally:
         sys.modules.pop(temp_mod.__name__, None)
 
-    # 3. exec(__main__) and deleted module attribute survive deepcopy cleanly
+    # 3. exec(__main__) and deleted module attribute survive deepcopy & cloudpickle
     ns: dict[str, object] = {"__name__": "__main__", "node": node}
     exec("@node\ndef repl_fn(x: int) -> int:\n    return x + 1\n", ns)
     repl_node = ns["repl_fn"]
     assert copy.deepcopy(repl_node).run(4) == 5  # type: ignore[attr-defined]
+    assert loads(dumps(repl_node)).run(4) == 5
 
     def temp_fn(x: int) -> int:
         return x * 3
@@ -186,6 +157,7 @@ def test_node_spec_reduce_and_deepcopy_adversarial_identity() -> None:
     deleted_node = node(temp_fn)
     del temp_fn
     assert copy.deepcopy(deleted_node).run(4) == 12
+    assert loads(dumps(deleted_node)).run(4) == 12
 
 
 def test_numeric_and_tag_validators() -> None:
@@ -304,17 +276,6 @@ def test_ir_construction_errors_and_helpers() -> None:
     with pytest.raises(WiringError):
         OutputRef(Seq((ne, ne)))
 
-    assert (
-        resolve_callable_ref("tests._worker_fixtures", "double_value")
-        is wf.double_value.fn
-    )
-    assert (
-        resolve_callable_ref("tests._worker_fixtures", "stop_at_five")
-        is wf.stop_at_five
-    )
-    with pytest.raises(TypeError):
-        resolve_callable_ref("streamlet", "__version__")
-
 
 def test_step_path_bijection_and_validation() -> None:
     assert format_step_path(()) == "/"
@@ -390,7 +351,7 @@ def test_topology_digest_and_walk_all_ast_nodes() -> None:
     assert topology_digest(full_expr) != topology_digest(alt_expr)
 
 
-def test_compiler_arity_bind_scoping_and_id_collisions() -> None:
+def test_compiler_arity_bind_scoping_loop_repeat_and_tags_property() -> None:
     @node
     def need_kw(x: int, *, flag: bool) -> int:
         return x if flag else -x
@@ -407,7 +368,7 @@ def test_compiler_arity_bind_scoping_and_id_collisions() -> None:
     def void_step(x: int) -> None:
         return None
 
-    @node
+    @node(tags={"cpu", "io"})
     def one_arg(x: int) -> int:
         return x
 
@@ -418,6 +379,12 @@ def test_compiler_arity_bind_scoping_and_id_collisions() -> None:
     @node
     def three_args(a: int, b: int, c: int) -> int:
         return a + b + c
+
+    # Derived CompiledFlow.tags property
+    compiled_tagged = (one_arg >> zero_arg).compile()
+    assert compiled_tagged.tags == frozenset({"cpu", "io"})
+    assert isinstance(compiled_tagged.node_specs, FrozenMap)
+    assert isinstance(compiled_tagged.pipe_modes, FrozenMap)
 
     # Kw-only missing
     with pytest.raises(WiringError, match="kwonly"):
@@ -467,6 +434,26 @@ def test_compiler_arity_bind_scoping_and_id_collisions() -> None:
     with pytest.raises(WiringError, match="outside current lexical scope"):
         (safe(one_arg) >> two_pos(b=one_arg.out)).compile()
 
+    # Loop repeat entry re-check covers Bind, Par, Catch, Safe, Named, Ext, Map, Route
+    assert loop(two_pos(b=1), max_steps=2).compile().loop_repeat_modes
+    assert loop([one_arg, one_arg] >> accept_tuple, max_steps=2).compile()
+    assert loop((one_arg | {ValueError: one_arg, ...: one_arg}), max_steps=2).compile()
+    assert loop(safe(one_arg) >> zero_arg, max_steps=2).compile()
+    assert loop(ext("k", "e", children=[one_arg]), max_steps=2).compile()
+    assert loop(
+        ext("k", "e", children=[zero_arg], child_pipe="empty"), max_steps=2
+    ).compile()
+
+    @node(void=True)
+    def void_zero() -> None:
+        return None
+
+    with pytest.raises(WiringError, match="Map requires"):
+        loop([one_arg, ...] >> void_step, max_steps=2).compile()
+    with pytest.raises(WiringError, match="Route requires"):
+        compile_flow(Loop(Route(branches=((1, void_zero.expr),)), max_steps=2))
+    assert compile_flow(Loop(Named("alias", one_arg.expr), max_steps=2))
+
     # Duplicate distinct NodeSpec colliding on spec.id
     @node(id="same.id", name="a")
     def d1(x: int) -> int:
@@ -483,77 +470,3 @@ def test_compiler_arity_bind_scoping_and_id_collisions() -> None:
     # ExtExpr child_pipe modes
     c_ext = ext("k", "e", children=[zero_arg], child_pipe="empty").compile()
     assert "k" in c_ext.ext_kinds
-
-
-def test_validate_portable_rules() -> None:
-    wf.build_portable_ref_flow().compile(portable=True)
-
-    # Local function
-    @node(id="local.fn")
-    def local_fn(x: int) -> int:
-        return x
-
-    with pytest.raises(WiringError, match="non-portable"):
-        local_fn.compile(portable=True)
-
-    # Lambda
-    lam = node(id="lam")(lambda x: x)
-    with pytest.raises(WiringError, match="non-portable"):
-        lam.compile(portable=True)
-
-    # Local exception in Catch & RetryPolicy
-    class LocalExc(Exception):
-        pass
-
-    with pytest.raises(WiringError, match="local exception"):
-        validate_portable((wf.double_value | {LocalExc: wf.double_value}).expr)
-
-    bad_retry = NodeExpr(
-        NodeSpec(
-            "p.r",
-            "r",
-            wf.double_value.fn,
-            False,
-            retry=RetryPolicy(retry_on=(LocalExc,)),
-        )
-    )
-    with pytest.raises(WiringError, match="local exception"):
-        validate_portable(bad_retry)
-
-    # Bound instance method
-    class Box:
-        def inc(self, x: int) -> int:
-            return x + 1
-
-    with pytest.raises(WiringError, match="bound instance method"):
-        validate_portable(node(id="p.bound")(Box().inc).expr)
-
-    # Unpicklable callable instance
-    class Locked:
-        def __init__(self) -> None:
-            self.lock = threading.Lock()
-
-        def __call__(self, x: int) -> int:
-            return x
-
-    with pytest.raises(WiringError, match="not pickleable"):
-        validate_portable(node(id="p.lock")(Locked()).expr)
-
-    # Portable callable instance passes
-    validate_portable(node(id="p.ok")(wf.PortableCallable(3)).expr)
-
-    # Loop until lambda fails, top-level function passes
-    with pytest.raises(WiringError, match="Loop until"):
-        validate_portable(
-            loop(wf.double_value, until=lambda v: v > 5, max_steps=3).expr
-        )
-    validate_portable(loop(wf.double_value, until=wf.stop_at_five, max_steps=3).expr)
-
-    # Manually simulate __main__ callable origin via a top-level-like dummy
-    def _dummy_main(x: int) -> int:
-        return x
-
-    _dummy_main.__module__ = "__main__"
-    _dummy_main.__qualname__ = "foo"
-    with pytest.raises(WiringError, match="__main__"):
-        validate_portable(NodeExpr(NodeSpec("__main__.foo", "foo", _dummy_main, False)))

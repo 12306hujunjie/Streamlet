@@ -11,7 +11,6 @@ import streamlet
 from streamlet import ErrorRecord, Result, StreamletError, WiringError
 from streamlet.exceptions import (
     FlowControlSignal,
-    FlowControlSignalGroup,
     FlowTimeoutError,
     InputValidationError,
     NodeTimeoutError,
@@ -19,6 +18,7 @@ from streamlet.exceptions import (
     RetryExhaustedError,
     SyncAwaitableError,
 )
+from streamlet.spi import dumps, loads
 
 
 def test_top_level_exports_exact_15() -> None:
@@ -60,7 +60,6 @@ def test_exception_hierarchy_and_retryable_defaults() -> None:
     assert isinstance(SyncAwaitableError("s"), TypeError)
     assert issubclass(FlowControlSignal, BaseException)
     assert not issubclass(FlowControlSignal, Exception)
-    assert issubclass(FlowControlSignalGroup, FlowControlSignal)
 
 
 @pytest.mark.parametrize(
@@ -80,28 +79,24 @@ def test_exception_hierarchy_and_retryable_defaults() -> None:
         ),
         SyncAwaitableError("awaitable", node_name="n5"),
         FlowControlSignal("pause", step_path="/x[hitl:a]", payload={"id": 1}),
-        FlowControlSignalGroup(
-            "multi",
-            signals=(FlowControlSignal("a"), FlowControlSignal("b")),
-            step_path="/",
-        ),
     ],
 )
-def test_exceptions_and_signals_pickle_and_deepcopy(exc: BaseException) -> None:
+def test_exceptions_and_signals_serialize_and_deepcopy(exc: BaseException) -> None:
     unpickled = pickle.loads(pickle.dumps(exc))
+    cloud_unpickled = loads(dumps(exc))
     deepcopied = copy.deepcopy(exc)
-    assert type(unpickled) is type(exc)
-    assert type(deepcopied) is type(exc)
-    assert str(unpickled) == str(exc)
-    assert str(deepcopied) == str(exc)
+    for copy_obj in (unpickled, cloud_unpickled, deepcopied):
+        assert type(copy_obj) is type(exc)
+        assert str(copy_obj) == str(exc)
     if isinstance(exc, RetryExhaustedError):
         assert isinstance(unpickled, RetryExhaustedError)
         assert unpickled.attempts == 3
         assert isinstance(unpickled.last_exception, ValueError)
         assert isinstance(unpickled.__cause__, ValueError)
-    if isinstance(exc, FlowControlSignalGroup):
-        assert isinstance(unpickled, FlowControlSignalGroup)
-        assert len(unpickled.signals) == 2
+    if isinstance(exc, FlowControlSignal):
+        assert isinstance(cloud_unpickled, FlowControlSignal)
+        assert cloud_unpickled.step_path == "/x[hitl:a]"
+        assert cloud_unpickled.payload == {"id": 1}
 
 
 def test_error_record_mro_cause_and_cycle_guard() -> None:

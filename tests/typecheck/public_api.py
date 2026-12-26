@@ -26,16 +26,17 @@ from streamlet import (
 )
 from streamlet.compiler import CompiledFlow
 from streamlet.dsl import ext
-from streamlet.ext.pydantic import PydanticPlugin
-from streamlet.plugins import (
-    InterpreterRunner,
+from streamlet.ir import EMPTY_MAP
+from streamlet.local import (
     LocalExecutor,
-    LoggingPlugin,
-    MermaidCompiler,
+    LocalRunner,
+    LoggingMiddleware,
+    RetryMiddleware,
+    TimeoutMiddleware,
+    default_middlewares,
 )
+from streamlet.mermaid import MermaidCompiler
 from streamlet.spi import (
-    ComposableFlowRunner,
-    Event,
     Executor,
     ExtensionContext,
     ExtensionHandler,
@@ -44,13 +45,9 @@ from streamlet.spi import (
     Middleware,
     NextCall,
     NodeCall,
-    Observer,
-    Plugin,
-    RuntimeBuilder,
-    RuntimeComponents,
-    ValueHandle,
-    ValueResolver,
+    ValueResolverFn,
 )
+from streamlet.validation import PydanticValidationMiddleware
 
 
 @node
@@ -107,7 +104,7 @@ async def check_dsl_inference() -> None:
     f_fb = inc | to_str
     assert_type(f_fb, Flow[int | str])
 
-    compiled = f_seq.compile(portable=True)
+    compiled = f_seq.compile()
     assert_type(compiled, CompiledFlow)
 
     _ = ext("hitl", "wait", pipe_out="single", child_pipe="inherit")
@@ -119,23 +116,9 @@ async def check_dsl_inference() -> None:
     _ = current_flow
 
 
-class _MyHandle:
-    __streamlet_handle__: bool = True
-
-
-class _MyResolver:
-    async def resolve(self, value: Any) -> Any:
-        return value
-
-
 class _MyMiddleware:
     async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
         return await call_next(call)
-
-
-class _MyObserver:
-    def __call__(self, event: Event) -> None:
-        del event
 
 
 class _MyExtHandler:
@@ -143,56 +126,66 @@ class _MyExtHandler:
         return await ctx.eval_child(0)
 
 
-class _MyPlugin:
-    def configure(self, builder: RuntimeBuilder) -> None:
-        builder.add_middleware(_MyMiddleware(), stage="attempt")
-        builder.add_observer(_MyObserver())
-        builder.add_extension("custom", _MyExtHandler())
-
-
-class _MyComposableRunner:
-    def with_components(self, components: RuntimeComponents) -> FlowRunner:
-        return InterpreterRunner.from_components(components)
+class _WrappedRunner:
+    def __init__(self, inner: LocalRunner) -> None:
+        self._inner = inner
 
     async def arun(
         self,
         compiled: CompiledFlow,
         args: tuple[Any, ...] = (),
-        kwargs: Mapping[str, Any] = {},
+        kwargs: Mapping[str, Any] = EMPTY_MAP,
         *,
         run_id: str | None = None,
         flow_name: str | None = None,
-        metadata: Mapping[str, Any] = {},
+        metadata: Mapping[str, Any] = EMPTY_MAP,
         flow_timeout: float | None = None,
     ) -> Any:
-        del compiled, args, kwargs, run_id, flow_name, metadata, flow_timeout
-        return None
+        return await self._inner.arun(
+            compiled,
+            args,
+            kwargs,
+            run_id=run_id,
+            flow_name=flow_name,
+            metadata=metadata,
+            flow_timeout=flow_timeout,
+        )
+
+
+async def _resolve(value: Any) -> Any:
+    return value
 
 
 def check_spi_conformance() -> None:
     exec_: Executor = LocalExecutor(tags="cpu")
-    runner: FlowRunner = InterpreterRunner(default_executor=exec_)
-    composable: ComposableFlowRunner = _MyComposableRunner()
-    compiler: FlowCompiler[str] = MermaidCompiler()
-    handle: ValueHandle = _MyHandle()
-    resolver: ValueResolver = _MyResolver()
     mw: Middleware = _MyMiddleware()
-    obs: Observer = _MyObserver()
+    log_mw: Middleware = LoggingMiddleware()
+    retry_mw: Middleware = RetryMiddleware()
+    val_mw: Middleware = PydanticValidationMiddleware()
+    to_mw: Middleware = TimeoutMiddleware()
     ext_h: ExtensionHandler = _MyExtHandler()
-    plugin: Plugin = _MyPlugin()
-    pyd_plugin: Plugin = PydanticPlugin()
-    log_plugin: Plugin = LoggingPlugin()
+    compiler: FlowCompiler[str] = MermaidCompiler()
+    resolver_fn: ValueResolverFn = _resolve
+
+    local = LocalRunner(
+        default_executor=LocalExecutor(),
+        executors=(exec_,),
+        middlewares=default_middlewares(outer=[log_mw, mw]),
+        extensions={"custom": ext_h},
+        resolve_value=resolver_fn,
+    )
+    runner: FlowRunner = local
+    wrapped: FlowRunner = _WrappedRunner(local)
 
     rt = Runtime(
-        runner=composable,
         executors=[exec_],
-        middlewares=[mw],
-        observers=[obs],
-        plugins=[plugin, pyd_plugin, log_plugin],
-        resolver=resolver,
+        middlewares=[retry_mw, val_mw, to_mw],
         extensions={"custom": ext_h},
+        resolve_value=resolver_fn,
     )
     assert_type(rt.runner, FlowRunner)
-    assert_type(rt.components, RuntimeComponents | None)
-    assert_type(rt.resolver, ValueResolver | None)
-    del runner, compiler, handle
+    assert_type(rt.resolve_value, ValueResolverFn | None)
+    assert_type(rt.with_(validate=False), Runtime)
+    rt_custom = Runtime(runner=wrapped)
+    assert_type(rt_custom.runner, FlowRunner)
+    del runner, compiler

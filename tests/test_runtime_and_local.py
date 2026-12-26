@@ -1,11 +1,13 @@
-"""Tests for Runtime, built-in plugins, tag routing, timeouts, retries, and Mermaid."""
+"""Tests for Runtime, LocalRunner, explicit middlewares, timeouts, retries, Mermaid."""
 
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
@@ -22,33 +24,33 @@ from streamlet import (
     par,
     safe,
 )
+from streamlet.compiler import CompiledFlow
 from streamlet.dsl import ext
-from streamlet.exceptions import FlowTimeoutError, NodeTimeoutError, RetryExhaustedError
-from streamlet.mermaid import MermaidCompiler, render_mermaid
-from streamlet.plugins import (
-    InterpreterRunner,
+from streamlet.exceptions import (
+    FlowControlSignal,
+    FlowTimeoutError,
+    NodeTimeoutError,
+    RetryExhaustedError,
+)
+from streamlet.ir import EMPTY_MAP
+from streamlet.local import (
     LocalExecutor,
-    LoggingPlugin,
+    LocalRunner,
+    LoggingMiddleware,
     RetryMiddleware,
     TimeoutMiddleware,
+    default_middlewares,
 )
-from streamlet.runner import _await_with_timeout_py310
+from streamlet.mermaid import MermaidCompiler, render_mermaid
 from streamlet.runtime import current_runtime
 from streamlet.spi import (
-    Event,
-    FlowFinished,
-    FlowStarted,
-    FlowStatus,
     NextCall,
     NodeCall,
-    NodeFinished,
-    NodeRetrying,
-    NodeStatus,
-    RuntimeBuilder,
     run_node_callable,
     run_node_callable_sync,
 )
-from tests.conftest import RecordingObserver, TaggedFuncExecutor
+from streamlet.validation import PydanticValidationMiddleware
+from tests.conftest import TaggedFuncExecutor
 
 
 def test_runtime_immutability_with_context_and_reentry_guard() -> None:
@@ -61,12 +63,17 @@ def test_runtime_immutability_with_context_and_reentry_guard() -> None:
     assert rt1.resources["k"] == 1 and rt2.resources["k"] == 10
     assert rt1.concurrency == 2 and rt2.strict_tags is True
     assert rt1.default_executor is not None
-    assert rt1.plugins == () and rt1.extensions == {} and rt1.executors == ()
+    assert rt1.extensions == EMPTY_MAP and rt1.executors == ()
+    assert rt1.resolve_value is None
+    assert rt1.with_() is rt1
+    assert rt1.with_(concurrency=None).concurrency is None
+    assert rt1.with_(resources=None).resources == EMPTY_MAP
+    assert rt1.with_(extensions=None).extensions == EMPTY_MAP
 
     with pytest.raises(AttributeError):
         rt1.foo = 1  # type: ignore[attr-defined]
     with pytest.raises(AttributeError):
-        del rt1._cfg  # type: ignore[attr-defined]
+        del rt1._runner  # type: ignore[attr-defined]
 
     with rt2:
         assert current_runtime() is rt2
@@ -80,23 +87,31 @@ def test_runtime_immutability_with_context_and_reentry_guard() -> None:
     with pytest.raises(WiringError, match="Cannot re-enter bounded Runtime"):
         rt1.run(reenter, 1)
 
-    # Validation errors on Runtime
+    # Validation errors on Runtime & LocalRunner
     with pytest.raises(TypeError):
         Runtime(runner="not-a-runner")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match=">= 1 tag"):
         Runtime(executors=[LocalExecutor()])
+    with pytest.raises(TypeError, match="resolve_value"):
+        LocalRunner(resolve_value=123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Extension kind"):
+        LocalRunner(extensions={" ": lambda ctx: None})  # type: ignore[dict-item]
     with pytest.raises(WiringError, match="Expected Flow"):
         rt1.run(123)  # type: ignore[arg-type]
+    with pytest.raises(WiringError, match="Cannot specify both middlewares"):
+        rt1.with_(middlewares=(), validate=False)
+    with pytest.raises(WiringError, match="Cannot combine runner"):
+        rt1.with_(runner=LocalRunner(), strict_tags=True)
     with pytest.raises(LookupError):
         current_flow()
 
 
-async def test_runtime_sync_inside_running_loop_raises() -> None:
+async def test_runtime_sync_inside_running_loop_raises_wiring_error() -> None:
     @node
     def ok() -> int:
         return 1
 
-    with pytest.raises(RuntimeError, match="running event loop"):
+    with pytest.raises(WiringError, match="running event loop"):
         Runtime().run(ok)
 
 
@@ -127,7 +142,16 @@ def test_executor_tag_routing_and_strict_tags() -> None:
     assert rt.with_(strict_tags=False).run(tpu_step, 1) == 3
 
 
-def test_middleware_stages_and_duplicate_guards() -> None:
+def test_default_middlewares_order_and_explicit_takeover() -> None:
+    defaults = default_middlewares()
+    assert [type(m) for m in defaults] == [
+        RetryMiddleware,
+        PydanticValidationMiddleware,
+        TimeoutMiddleware,
+    ]
+    no_val = default_middlewares(validate=False)
+    assert [type(m) for m in no_val] == [RetryMiddleware, TimeoutMiddleware]
+
     trace: list[str] = []
 
     class TraceMW:
@@ -140,12 +164,6 @@ def test_middleware_stages_and_duplicate_guards() -> None:
             trace.append(f"out:{self.label}:{call.attempt}")
             return res
 
-    class StagePlugin:
-        def configure(self, builder: RuntimeBuilder) -> None:
-            builder.add_middleware(TraceMW("outer_p"), stage="outer")
-            builder.add_middleware(TraceMW("attempt_p"), stage="attempt")
-            builder.add_resource("r", 1)
-
     calls = 0
 
     @node(retry=RetryPolicy(max_attempts=2, backoff_s=0.0))
@@ -156,36 +174,30 @@ def test_middleware_stages_and_duplicate_guards() -> None:
             raise RuntimeError("once")
         return "ok"
 
-    rt = Runtime(middlewares=[TraceMW("outer_u")], plugins=[StagePlugin()])
+    rt = Runtime(
+        middlewares=default_middlewares(
+            outer=[TraceMW("outer")],
+            attempt=[TraceMW("attempt")],
+        )
+    )
     assert rt.run(flaky) == "ok"
     assert trace == [
-        "in:outer_u:1",
-        "in:outer_p:1",
-        "in:attempt_p:1",
-        "in:attempt_p:2",
-        "out:attempt_p:2",
-        "out:outer_p:1",
-        "out:outer_u:1",
+        "in:outer:1",
+        "in:attempt:1",
+        "in:attempt:2",
+        "out:attempt:2",
+        "out:outer:1",
     ]
 
-    # Duplicate default middleware guards (RetryMiddleware & TimeoutMiddleware)
-    with pytest.raises(ValueError, match="RetryMiddleware"):
-        Runtime(middlewares=[RetryMiddleware()], use_defaults=True)
-    with pytest.raises(ValueError, match="TimeoutMiddleware"):
-        Runtime(middlewares=[TimeoutMiddleware()], use_defaults=True)
-
-    # Invalid stage rejected
-    class BadStagePlugin:
-        def configure(self, builder: RuntimeBuilder) -> None:
-            builder.add_middleware(TraceMW("x"), stage="bad")  # type: ignore[arg-type]
-
-    with pytest.raises(ValueError, match="Invalid middleware stage"):
-        Runtime(plugins=[BadStagePlugin()])
+    # Empty middlewares disables retry, validation, and timeout
+    calls = 0
+    with pytest.raises(RuntimeError, match="once"):
+        Runtime(middlewares=()).run(flaky)
 
 
-async def test_retry_reclamp_preserves_outer_timeout_and_attempt_count(
-    recorder: RecordingObserver,
-) -> None:
+async def test_retry_reclamp_preserves_outer_timeout_and_business_timeout_error() -> (
+    None
+):
     seen_timeouts: list[float | None] = []
     attempts = 0
 
@@ -193,13 +205,10 @@ async def test_retry_reclamp_preserves_outer_timeout_and_attempt_count(
         async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
             return await call_next(replace(call, timeout_s=0.2))
 
-    class InspectPlugin:
-        def configure(self, builder: RuntimeBuilder) -> None:
-            async def _inspect(call: NodeCall, call_next: NextCall) -> Any:
-                seen_timeouts.append(call.timeout_s)
-                return await call_next(call)
-
-            builder.add_middleware(_inspect, stage="attempt")
+    class InspectMW:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            seen_timeouts.append(call.timeout_s)
+            return await call_next(call)
 
     @node(timeout=10.0, retry=RetryPolicy(max_attempts=3, backoff_s=0.0))
     def fail_twice() -> int:
@@ -210,18 +219,23 @@ async def test_retry_reclamp_preserves_outer_timeout_and_attempt_count(
         return 77
 
     rt = Runtime(
-        middlewares=[CapTimeoutMW()],
-        plugins=[InspectPlugin()],
-        observers=[recorder],
+        middlewares=default_middlewares(
+            outer=[CapTimeoutMW()],
+            attempt=[InspectMW()],
+        )
     )
     assert await rt.aexecute(fail_twice, flow_timeout=5.0) == 77
     assert len(seen_timeouts) == 3
     assert all(t is not None and t <= 0.2 for t in seen_timeouts)
 
-    finished = [e for e in recorder.events if isinstance(e, NodeFinished)]
-    retrying = [e for e in recorder.events if isinstance(e, NodeRetrying)]
-    assert len(retrying) == 2
-    assert finished[-1].attempt == 3 and finished[-1].status is NodeStatus.COMPLETED
+    # Business TimeoutError inside node is NOT misclassified as Node/FlowTimeoutError
+    @node(timeout=2.0)
+    async def biz_timeout() -> int:
+        raise TimeoutError("upstream socket")
+
+    with pytest.raises(TimeoutError, match="upstream socket") as exc_info:
+        await Runtime().aexecute(biz_timeout, flow_timeout=5.0)
+    assert not isinstance(exc_info.value, (NodeTimeoutError, FlowTimeoutError))
 
 
 async def test_timeout_and_retry_budgets_exhaustion() -> None:
@@ -249,7 +263,7 @@ async def test_timeout_and_retry_budgets_exhaustion() -> None:
         await Runtime().aexecute(long_backoff, flow_timeout=0.05)
 
 
-async def test_flow_timeout_sets_cancel_event_without_defaults() -> None:
+async def test_flow_timeout_sets_cancel_event_without_middlewares() -> None:
     cancelled_seen = threading.Event()
 
     @node
@@ -263,97 +277,78 @@ async def test_flow_timeout_sets_cancel_event_without_defaults() -> None:
         return 0
 
     with pytest.raises(FlowTimeoutError):
-        await Runtime(use_defaults=False).aexecute(blocking_sync, flow_timeout=0.05)
+        await Runtime(middlewares=()).aexecute(blocking_sync, flow_timeout=0.05)
     assert cancelled_seen.wait(timeout=1.0)
 
 
-async def test_py310_timeout_helper_success_and_expiry() -> None:
-    async def _fast() -> int:
-        return 42
-
-    async def _slow() -> int:
-        await asyncio.sleep(1.0)
-        return 0
-
-    assert (
-        await _await_with_timeout_py310(_fast(), 1.0, lambda: TimeoutError("x")) == 42
-    )
-    with pytest.raises(NodeTimeoutError):
-        await _await_with_timeout_py310(_slow(), 0.02, lambda: NodeTimeoutError("to"))
-
-
-def test_runtime_with_explicit_none_clears_plugin_slots_and_exposes_resolver() -> None:
-    class DummyRunner:
-        async def arun(self, compiled: Any, *args: Any, **kwargs: Any) -> Any:
-            return "plugin-runner"
-
-    class DummyResolver:
-        async def resolve(self, value: Any) -> Any:
-            return value
-
-    plugin_exec = LocalExecutor()
-    plugin_resolver = DummyResolver()
-
-    class InjectAllPlugin:
-        def configure(self, builder: RuntimeBuilder) -> None:
-            builder.set_default_executor(plugin_exec)
-            builder.set_resolver(plugin_resolver)
-
-    class InjectRunnerPlugin:
-        def configure(self, builder: RuntimeBuilder) -> None:
-            builder.set_runner(DummyRunner())
-
-    @node
-    def identity(x: int) -> int:
-        return x
-
-    rt_tier2 = Runtime(plugins=[InjectAllPlugin()])
-    assert rt_tier2.default_executor is plugin_exec
-    assert rt_tier2.resolver is plugin_resolver
-
-    cleared_tier2 = rt_tier2.with_(default_executor=None, resolver=None)
-    assert cleared_tier2.default_executor is not plugin_exec
-    assert isinstance(cleared_tier2.default_executor, LocalExecutor)
-    assert cleared_tier2.resolver is None
-
-    rt_runner = Runtime(plugins=[InjectRunnerPlugin()])
-    assert rt_runner.run(identity, 7) == "plugin-runner"
-    assert rt_runner.resolver is None
-
-    cleared_runner = rt_runner.with_(runner=None)
-    assert isinstance(cleared_runner.runner, InterpreterRunner)
-    assert cleared_runner.run(identity, 7) == 7
-
-
-async def test_observer_isolation_logging_plugin_and_run_helpers(
+async def test_logging_middleware_otel_context_and_flow_runner_wrapper(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    events: list[Event] = []
+    span_var: contextvars.ContextVar[str] = contextvars.ContextVar("span", default="")
+    seen_spans: list[str] = []
+    flow_events: list[str] = []
 
-    async def async_obs(ev: Event) -> None:
-        events.append(ev)
+    class SpanMiddleware:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            token = span_var.set(f"span:{call.step_path}")
+            try:
+                return await call_next(call)
+            finally:
+                span_var.reset(token)
 
-    def broken_obs(_ev: Event) -> None:
-        raise RuntimeError("observer bug")
+    class TracingFlowRunner:
+        def __init__(self, inner: LocalRunner) -> None:
+            self._inner = inner
+
+        async def arun(
+            self,
+            compiled: CompiledFlow,
+            args: tuple[Any, ...] = (),
+            kwargs: Mapping[str, Any] = EMPTY_MAP,
+            **opts: Any,
+        ) -> Any:
+            flow_events.append(f"start:{compiled.topology_digest[:8]}")
+            try:
+                result = await self._inner.arun(compiled, args, kwargs, **opts)
+            except BaseException as exc:
+                flow_events.append(f"end:{type(exc).__name__}")
+                raise
+            flow_events.append("end:ok")
+            return result
 
     @node
-    def step(x: int) -> int:
+    def ok_step(x: int) -> int:
+        seen_spans.append(span_var.get())
         return x + 1
 
-    rt = Runtime(
-        observers=[broken_obs, async_obs],
-        plugins=[LoggingPlugin(logger_name="streamlet.test", level=logging.INFO)],
+    @node
+    def fail_step(x: int) -> int:
+        raise RuntimeError("node-err")
+
+    @node
+    def suspend_step(x: int) -> int:
+        raise FlowControlSignal("pause")
+
+    log_mw = LoggingMiddleware(logger_name="streamlet.test", level=logging.INFO)
+    inner = LocalRunner(
+        middlewares=default_middlewares(outer=[log_mw, SpanMiddleware()])
     )
-    with (
-        caplog.at_level(logging.INFO, logger="streamlet.test"),
-        pytest.warns(RuntimeWarning, match="observer bug"),
-    ):
-        assert await rt.arun(step, 5) == 6
-    assert any(isinstance(e, FlowStarted) for e in events)
-    assert any(
-        isinstance(e, FlowFinished) and e.status is FlowStatus.COMPLETED for e in events
-    )
-    assert "Flow started:" in caplog.text and "Node finished:" in caplog.text
+    rt = Runtime(runner=TracingFlowRunner(inner))
+
+    with caplog.at_level(logging.INFO, logger="streamlet.test"):
+        assert await rt.arun(ok_step, 5) == 6
+        with pytest.raises(RuntimeError, match="node-err"):
+            await rt.arun(fail_step, 1)
+        with pytest.raises(FlowControlSignal, match="pause"):
+            await rt.arun(suspend_step, 1)
+
+    assert seen_spans == ["span:/@ok_step"]
+    assert flow_events[0].startswith("start:") and flow_events[1] == "end:ok"
+    assert "end:RuntimeError" in flow_events and "end:FlowControlSignal" in flow_events
+    assert "Node started:" in caplog.text
+    assert "Node finished:" in caplog.text
+    assert "Node failed:" in caplog.text
+    assert "Node suspended:" in caplog.text
 
     # run_node_callable / run_node_callable_sync direct contracts
     @node
@@ -409,4 +404,4 @@ def test_mermaid_compiler_all_11_ast_nodes_and_direction_validation() -> None:
     with pytest.raises(WiringError, match="Unsupported Mermaid direction"):
         MermaidCompiler(direction="BAD")
     with pytest.raises(ValueError, match="concurrency"):
-        InterpreterRunner(default_executor=LocalExecutor(), concurrency=0)
+        LocalRunner(concurrency=0)

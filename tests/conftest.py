@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
 from pydantic import BaseModel
 
-from streamlet.ext.pydantic import clear_adapter_cache
-from streamlet.spi import Event, NodeCall
+from streamlet.spi import NodeCall
+from streamlet.validation import clear_adapter_cache
 
 
 class ItemModel(BaseModel):
@@ -20,14 +19,6 @@ class ItemModel(BaseModel):
 
 class ScoreModel(BaseModel):
     score: int
-
-
-@dataclass
-class RecordingObserver:
-    events: list[Event] = field(default_factory=list)
-
-    def __call__(self, event: Event) -> None:
-        self.events.append(event)
 
 
 class TaggedFuncExecutor:
@@ -59,8 +50,3 @@ class TaggedFuncExecutor:
 @pytest.fixture(autouse=True)
 def _reset_pydantic_cache() -> None:
     clear_adapter_cache()
-
-
-@pytest.fixture
-def recorder() -> RecordingObserver:
-    return RecordingObserver()

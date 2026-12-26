@@ -1,4 +1,4 @@
-"""Tests for optional streamlet.ext.pydantic validation plugin."""
+"""Tests for built-in streamlet.validation Pydantic v2 middleware."""
 
 from __future__ import annotations
 
@@ -10,14 +10,13 @@ import pytest
 
 from streamlet import Flow, Node, RetryPolicy, Runtime, node
 from streamlet.exceptions import InputValidationError, OutputValidationError
-from streamlet.ext.pydantic import (
-    PydanticPlugin,
+from streamlet.validation import (
     PydanticValidationMiddleware,
     clear_adapter_cache,
     get_type_adapter,
     validate_value,
 )
-from tests.conftest import ItemModel, RecordingObserver, ScoreModel
+from tests.conftest import ItemModel, ScoreModel
 
 
 class DictSchema(TypedDict):
@@ -32,7 +31,7 @@ class DataBox:
 _DEFAULT_BOX = DataBox(1)
 
 
-def test_pydantic_input_output_coercion_and_varargs() -> None:
+def test_default_runtime_validates_inputs_outputs_and_varargs() -> None:
     @node
     def process(
         item: ItemModel,
@@ -42,7 +41,8 @@ def test_pydantic_input_output_coercion_and_varargs() -> None:
     ) -> ScoreModel:
         return {"score": item.value + sum(nums) + box.x + sum(extras.values())}  # type: ignore[return-value]
 
-    rt = Runtime(plugins=[PydanticPlugin()])
+    # Built-in default Runtime validates out of the box without extra plugins
+    rt = Runtime()
     out = rt.run(process, {"id": "a", "value": "10"}, "2", "3", box={"x": "4"}, k="5")
     assert isinstance(out, ScoreModel) and out.score == 24
 
@@ -51,9 +51,7 @@ def test_pydantic_input_output_coercion_and_varargs() -> None:
     assert get_type_adapter(object) is None
 
 
-def test_pydantic_self_healing_output_retry_and_hard_input_error(
-    recorder: RecordingObserver,
-) -> None:
+def test_default_self_healing_output_retry_and_hard_input_error() -> None:
     attempts = 0
 
     @node(
@@ -68,7 +66,8 @@ def test_pydantic_self_healing_output_retry_and_hard_input_error(
             return {"score": "bad-int"}  # type: ignore[return-value]
         return {"score": x * 10}  # type: ignore[return-value]
 
-    rt = Runtime(plugins=[PydanticPlugin()], observers=[recorder])
+    # Out-of-the-box onion: Retry -> Pydantic -> Timeout
+    rt = Runtime()
     out = rt.run(flaky_llm, "4")
     assert isinstance(out, ScoreModel) and out.score == 40 and attempts == 3
 
@@ -90,7 +89,7 @@ def test_pydantic_self_healing_output_retry_and_hard_input_error(
         rt.run(strict_in, 1, 2)
 
 
-def test_pydantic_opt_out_subflow_bypass_and_custom_handle() -> None:
+def test_validation_disable_opt_out_subflow_bypass_and_skip_value() -> None:
     @node(meta={"validate": False})
     def unchecked(x: int) -> int:
         return x
@@ -111,7 +110,15 @@ def test_pydantic_opt_out_subflow_bypass_and_custom_handle() -> None:
     def pass_ref(x: int) -> int:
         return x
 
-    rt = Runtime(plugins=[PydanticPlugin(is_handle=lambda v: isinstance(v, CustomRef))])
+    # Runtime(validate=False) disables default Pydantic validation cleanly
+    assert Runtime(validate=False).run(pass_ref, "raw") == "raw"
+    assert Runtime().with_(validate=False).run(pass_ref, "raw") == "raw"
+
+    rt = Runtime(
+        middlewares=[
+            PydanticValidationMiddleware(skip_value=lambda v: isinstance(v, CustomRef))
+        ]
+    )
     assert rt.run(unchecked, "raw") == "raw"
     assert rt.run(make_subflow, "5") == 6
     ref = CustomRef("opaque")
@@ -123,8 +130,7 @@ def test_pydantic_opt_out_subflow_bypass_and_custom_handle() -> None:
         return "not-int"  # type: ignore[return-value]
 
     rt_in_only = Runtime(
-        middlewares=[PydanticValidationMiddleware(validate_outputs=False)],
-        use_defaults=False,
+        middlewares=[PydanticValidationMiddleware(validate_outputs=False)]
     )
     assert rt_in_only.run(loose_out, "3") == "not-int"
 
@@ -143,7 +149,7 @@ def test_pep563_unresolvable_local_forward_ref_warns_once() -> None:
         return takes_local
 
     local_node = build_local()
-    rt = Runtime(plugins=[PydanticPlugin()])
+    rt = Runtime()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         assert rt.run(local_node, "any") == 1

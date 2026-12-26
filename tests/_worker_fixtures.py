@@ -1,12 +1,11 @@
-"""Top-level importable nodes and helpers for cross-process spawn pickle tests."""
+"""Top-level importable nodes and helpers for cross-process spawn worker tests."""
 
 from __future__ import annotations
 
-import pickle
 from typing import Any
 
 from streamlet import Flow, Runtime, current_flow, named, node
-from streamlet.spi import NodeCall, run_node_callable_sync
+from streamlet.spi import NodeCall, dumps, loads, run_node_callable_sync
 
 
 @node
@@ -30,33 +29,21 @@ def combine_with_orig(x: int, orig: int) -> int:
     return x + orig
 
 
-class PortableCallable:
-    def __init__(self, offset: int) -> None:
-        self.offset = offset
-
-    def __call__(self, x: int) -> int:
-        return x + self.offset
-
-
-def stop_at_five(value: int) -> bool:
-    return value >= 5
-
-
-def build_portable_ref_flow() -> Flow[int]:
+def build_ref_flow() -> Flow[int]:
     first = named("first", double_value)
     return first >> combine_with_orig(orig=first.out)
 
 
-def worker_run_pickled_call(payload: bytes) -> Any:
-    call: NodeCall = pickle.loads(payload)
+def worker_run_serialized_call(payload: bytes) -> Any:
+    call: NodeCall = loads(payload)
     return run_node_callable_sync(call)
 
 
-def worker_run_pickled_compiled(payload: bytes, arg: int) -> Any:
-    compiled = pickle.loads(payload)
+def worker_run_serialized_compiled(payload: bytes, arg: int) -> Any:
+    compiled = loads(payload)
     return Runtime().run(compiled, arg)
 
 
-def worker_roundtrip_pickle(payload: bytes) -> bytes:
-    obj = pickle.loads(payload)
-    return pickle.dumps(obj)
+def worker_roundtrip_bytes(payload: bytes) -> bytes:
+    obj = loads(payload)
+    return dumps(obj)

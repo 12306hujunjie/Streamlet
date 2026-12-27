@@ -46,6 +46,7 @@ from streamlet._primitives import (
 from streamlet._route_key import route_key_equals
 from streamlet.compiler import CompiledFlow, PipeMode, compile_flow, to_static_path
 from streamlet.exceptions import (
+    FlowTimeoutError,
     InputValidationError,
     RetryExhaustedError,
     RoutingError,
@@ -532,6 +533,8 @@ class LocalRunner:
         try:
             with anyio.fail_after(flow_timeout) as scope, _with_cancel_scope(scope):
                 raw = await self._eval(expr, root_frame, {}, state)
+        except FlowTimeoutError:
+            raise
         except TimeoutError as exc:
             if not scope.cancelled_caught and not scope.cancel_called:
                 raise

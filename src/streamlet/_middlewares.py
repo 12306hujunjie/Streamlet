@@ -86,6 +86,8 @@ class TimeoutMiddleware:
             with anyio.fail_after(timeout_s) as scope, _with_cancel_scope(scope):
                 attempt_event.attach_scope(scope)
                 result = await call_next(attempt_call)
+        except FlowTimeoutError:
+            raise
         except TimeoutError as exc:
             if not scope.cancelled_caught and not scope.cancel_called:
                 raise
@@ -94,6 +96,11 @@ class TimeoutMiddleware:
             raise _signal_timeout_error(call, attempt_call, timeout_s) from exc
         except anyio.get_cancelled_exc_class():
             attempt_event.set()
+            if (
+                isinstance(call.cancel_event, _AttemptCancelEvent)
+                and call.cancel_event.is_per_attempt
+            ):
+                call.cancel_event.set()
             raise
         finally:
             attempt_event.mark_finished()
@@ -163,6 +170,20 @@ def _check_retry_budgets(
     return delay_s
 
 
+async def _invoke_attempt(call: spi.NodeCall, call_next: spi.NextCall) -> Any:
+    attempt_event = _AttemptCancelEvent(
+        parent=call.cancel_event,
+        scopes=_ACTIVE_CANCEL_SCOPES.get(),
+        deadline_mono=call._flow_deadline_mono,
+        per_attempt=True,
+    )
+    attempt_call = replace(call, cancel_event=attempt_event)
+    try:
+        return await call_next(attempt_call)
+    finally:
+        attempt_event.mark_finished()
+
+
 class RetryMiddleware:
     """Built-in :class:`~streamlet.spi.Middleware` enforcing ``RetryPolicy``."""
 
@@ -171,14 +192,14 @@ class RetryMiddleware:
         await _check_not_cancelled(call)
         policy = call.retry
         if policy is None:
-            return await call_next(call)
+            return await _invoke_attempt(call, call_next)
         start_mono = time.monotonic()
         attempt = 1
         while True:
             await _check_not_cancelled(call)
             try:
                 attempt_call = _reclamp_attempt_timeout(replace(call, attempt=attempt))
-                return await call_next(attempt_call)
+                return await _invoke_attempt(attempt_call, call_next)
             except Exception as exc:
                 if not policy.should_retry(exc):
                     raise

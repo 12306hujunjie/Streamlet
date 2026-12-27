@@ -39,7 +39,12 @@ from streamlet.exceptions import (
     RoutingError,
     SyncAwaitableError,
 )
-from streamlet.local import LoggingMiddleware, default_middlewares
+from streamlet.local import (
+    LoggingMiddleware,
+    RetryMiddleware,
+    TimeoutMiddleware,
+    default_middlewares,
+)
 from streamlet.mermaid import render_mermaid
 from streamlet.spi import NextCall, NodeCall
 from tests.conftest import ExcGroup
@@ -1057,3 +1062,43 @@ async def test_unshielded_nested_arun_and_dynamic_subflow_inherit_cancellation()
     with pytest.raises(FlowTimeoutError):
         await rt.aexecute(spawn_sub, flow_timeout=0.06)
     assert sub_cancelled == [True]
+
+
+async def test_flow_timeout_during_retry_backoff_preserves_node_name() -> None:
+    @node(
+        name="retrying_node",
+        retry=RetryPolicy(max_attempts=5, backoff_s=0.05),
+    )
+    async def overrun_then_fail() -> int:
+        deadline = time.monotonic() + 0.03
+        while time.monotonic() < deadline:
+            pass
+        raise RuntimeError("transient-overrun")
+
+    with pytest.raises(FlowTimeoutError) as ft_overrun:
+        await Runtime().aexecute(overrun_then_fail, flow_timeout=0.015)
+    assert ft_overrun.value.node_name == "retrying_node"
+    assert "during retry backoff" in str(ft_overrun.value)
+    assert isinstance(ft_overrun.value.__cause__, RuntimeError)
+    assert not isinstance(ft_overrun.value.__cause__, FlowTimeoutError)
+
+    @node(
+        name="retrying_node",
+        retry=RetryPolicy(max_attempts=5, backoff_s=1.0),
+    )
+    def fast_fail_long_backoff() -> int:
+        raise ValueError("transient-fast")
+
+    with pytest.raises(FlowTimeoutError) as ft_fast:
+        await Runtime().aexecute(fast_fail_long_backoff, flow_timeout=0.05)
+    assert ft_fast.value.node_name == "retrying_node"
+    assert "during retry backoff" in str(ft_fast.value)
+    assert isinstance(ft_fast.value.__cause__, ValueError)
+    assert not isinstance(ft_fast.value.__cause__, FlowTimeoutError)
+
+    rt_outer_timeout = Runtime(middlewares=[TimeoutMiddleware(), RetryMiddleware()])
+    with pytest.raises(FlowTimeoutError) as ft_tm:
+        await rt_outer_timeout.aexecute(overrun_then_fail, flow_timeout=0.015)
+    assert ft_tm.value.node_name == "retrying_node"
+    assert "during retry backoff" in str(ft_tm.value)
+    assert not isinstance(ft_tm.value.__cause__, FlowTimeoutError)

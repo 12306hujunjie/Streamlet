@@ -54,8 +54,7 @@ jobs:
         import streamlet
         from pydantic import BaseModel
         from immutables import Map as FrozenMap
-        from streamlet import RetryPolicy, Runtime, node, par
-        from streamlet.exceptions import OutputValidationError
+        from streamlet import OutputValidationError, RetryPolicy, Runtime, node, par
         from streamlet.spi import dumps, loads
 
         pyproject_text = Path("pyproject.toml").read_text(encoding="utf-8")
@@ -66,7 +65,7 @@ jobs:
             f"streamlet.__version__={streamlet.__version__!r}"
         )
 
-        assert len(streamlet.__all__) == 15
+        assert len(streamlet.__all__) == 19
         for mod in (
             "streamlet", "streamlet.exceptions", "streamlet.ir", "streamlet.compiler",
             "streamlet.spi", "streamlet.validation", "streamlet.local",

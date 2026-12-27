@@ -82,7 +82,7 @@ jobs:
           WHEEL=$(ls dist/*.whl)
           uv run --no-project --isolated --with "$WHEEL" python -W error -c '
           import streamlet
-          assert len(streamlet.__all__) == 15
+          assert len(streamlet.__all__) == 19
           print(streamlet.__version__)
           '
 

@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar, Token
 from dataclasses import replace
 from types import EllipsisType, TracebackType
-from typing import Any, Protocol, TypeAlias, runtime_checkable
+from typing import Any, Protocol, TypeAlias, TypeVar, overload, runtime_checkable
 
 import anyio
 
@@ -15,15 +15,31 @@ from streamlet import ir, spi
 from streamlet.compiler import CompiledFlow, compile_flow
 from streamlet.exceptions import WiringError
 from streamlet.ir import EMPTY_MAP, Expr
-from streamlet.local import LocalExecutor, LocalRunner, default_middlewares
+from streamlet.local import (
+    LocalExecutor,
+    LocalRunner,
+    RetryMiddleware,
+    TimeoutMiddleware,
+    default_middlewares,
+)
+from streamlet.validation import PydanticValidationMiddleware
 
 __all__ = ["Runtime", "current_runtime"]
+
+OutT_co = TypeVar("OutT_co", covariant=True)
 
 
 @runtime_checkable
 class _HasExpr(Protocol):
     @property
     def expr(self) -> Expr: ...
+
+
+class _TypedFlow(Protocol[OutT_co]):
+    @property
+    def expr(self) -> Expr: ...
+
+    def run(self, /, *args: Any, **kwargs: Any) -> OutT_co: ...
 
 
 FlowLike: TypeAlias = Expr | CompiledFlow | _HasExpr
@@ -59,7 +75,7 @@ def _has_local_init_options(
     resolve_value: spi.ValueResolverFn | None,
     concurrency: int | None,
     strict_tags: bool,
-    validate: bool,
+    validate: bool | None,
 ) -> bool:
     return bool(
         default_executor is not None
@@ -70,11 +86,38 @@ def _has_local_init_options(
         or resolve_value is not None
         or concurrency is not None
         or strict_tags
-        or not validate
+        or validate is not None
     )
 
 
+def _toggle_validation_middleware(
+    current: tuple[spi.Middleware, ...], validate: bool
+) -> tuple[spi.Middleware, ...]:
+    if not validate:
+        return tuple(
+            mw for mw in current if not isinstance(mw, PydanticValidationMiddleware)
+        )
+    if any(isinstance(mw, PydanticValidationMiddleware) for mw in current):
+        return current
+    items = list(current)
+    retry_indices = [
+        idx for idx, mw in enumerate(items) if isinstance(mw, RetryMiddleware)
+    ]
+    if retry_indices:
+        items.insert(retry_indices[-1] + 1, PydanticValidationMiddleware())
+        return tuple(items)
+    timeout_indices = [
+        idx for idx, mw in enumerate(items) if isinstance(mw, TimeoutMiddleware)
+    ]
+    if timeout_indices:
+        items.insert(timeout_indices[0], PydanticValidationMiddleware())
+        return tuple(items)
+    items.append(PydanticValidationMiddleware())
+    return tuple(items)
+
+
 def _resolve_middleware_override(
+    current: tuple[spi.Middleware, ...],
     middlewares: Sequence[spi.Middleware] | EllipsisType,
     validate: bool | EllipsisType,
 ) -> tuple[spi.Middleware, ...] | None:
@@ -83,13 +126,14 @@ def _resolve_middleware_override(
             raise WiringError("Cannot specify both middlewares and validate in with_()")
         return tuple(middlewares)
     if not isinstance(validate, EllipsisType):
-        return default_middlewares(validate=validate)
+        return _toggle_validation_middleware(current, validate)
     return None
 
 
 def _collect_local_updates(
+    current_middlewares: tuple[spi.Middleware, ...],
     *,
-    default_executor: spi.Executor | EllipsisType,
+    default_executor: spi.Executor | None | EllipsisType,
     executors: Sequence[spi.Executor] | EllipsisType,
     middlewares: Sequence[spi.Middleware] | EllipsisType,
     resources: Mapping[str, Any] | None | EllipsisType,
@@ -100,11 +144,16 @@ def _collect_local_updates(
     validate: bool | EllipsisType,
 ) -> dict[str, Any]:
     updates: dict[str, Any] = {}
-    resolved_middlewares = _resolve_middleware_override(middlewares, validate)
+    resolved_middlewares = _resolve_middleware_override(
+        current_middlewares, middlewares, validate
+    )
     if resolved_middlewares is not None:
         updates["middlewares"] = resolved_middlewares
+    if not isinstance(default_executor, EllipsisType):
+        updates["default_executor"] = (
+            LocalExecutor() if default_executor is None else default_executor
+        )
     direct_fields: tuple[tuple[str, Any], ...] = (
-        ("default_executor", default_executor),
         ("resolve_value", resolve_value),
         ("concurrency", concurrency),
         ("strict_tags", strict_tags),
@@ -151,7 +200,7 @@ class Runtime:
         resolve_value: spi.ValueResolverFn | None = None,
         concurrency: int | None = None,
         strict_tags: bool = False,
-        validate: bool = True,
+        validate: bool | None = None,
     ) -> None:
         if runner is not None:
             if _has_local_init_options(
@@ -174,8 +223,13 @@ class Runtime:
             object.__setattr__(self, "_runner", runner)
             return
 
+        if middlewares is not None and validate is not None:
+            raise WiringError(
+                "Cannot specify both middlewares and validate in Runtime()"
+            )
+        effective_validate = True if validate is None else validate
         effective_middlewares = (
-            default_middlewares(validate=validate)
+            default_middlewares(validate=effective_validate)
             if middlewares is None
             else tuple(middlewares)
         )
@@ -264,7 +318,7 @@ class Runtime:
         self,
         *,
         runner: spi.FlowRunner | EllipsisType = ...,
-        default_executor: spi.Executor | EllipsisType = ...,
+        default_executor: spi.Executor | None | EllipsisType = ...,
         executors: Sequence[spi.Executor] | EllipsisType = ...,
         middlewares: Sequence[spi.Middleware] | EllipsisType = ...,
         resources: Mapping[str, Any] | None | EllipsisType = ...,
@@ -275,7 +329,11 @@ class Runtime:
         validate: bool | EllipsisType = ...,
     ) -> Runtime:
         """Derive a new immutable :class:`Runtime` overriding selected options."""
+        current_mw = (
+            self._runner.middlewares if isinstance(self._runner, LocalRunner) else ()
+        )
         updates = _collect_local_updates(
+            current_mw,
             default_executor=default_executor,
             executors=executors,
             middlewares=middlewares,
@@ -314,6 +372,32 @@ class Runtime:
         tokens = _RUNTIME_TOKENS.get()
         _RUNTIME_TOKENS.set(tokens[:-1])
         _CURRENT_RUNTIME.reset(tokens[-1])
+
+    @overload
+    async def aexecute(
+        self,
+        flow: _TypedFlow[OutT_co],
+        args: Sequence[Any] = (),
+        kwargs: Mapping[str, Any] | None = None,
+        *,
+        run_id: str | None = None,
+        flow_name: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        flow_timeout: float | None = None,
+    ) -> OutT_co: ...
+
+    @overload
+    async def aexecute(
+        self,
+        flow: FlowLike,
+        args: Sequence[Any] = (),
+        kwargs: Mapping[str, Any] | None = None,
+        *,
+        run_id: str | None = None,
+        flow_name: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        flow_timeout: float | None = None,
+    ) -> Any: ...
 
     async def aexecute(
         self,
@@ -356,6 +440,32 @@ class Runtime:
             if bounded_token is not None:
                 _BOUNDED_RUNTIMES.reset(bounded_token)
 
+    @overload
+    def execute(
+        self,
+        flow: _TypedFlow[OutT_co],
+        args: Sequence[Any] = (),
+        kwargs: Mapping[str, Any] | None = None,
+        *,
+        run_id: str | None = None,
+        flow_name: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        flow_timeout: float | None = None,
+    ) -> OutT_co: ...
+
+    @overload
+    def execute(
+        self,
+        flow: FlowLike,
+        args: Sequence[Any] = (),
+        kwargs: Mapping[str, Any] | None = None,
+        *,
+        run_id: str | None = None,
+        flow_name: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        flow_timeout: float | None = None,
+    ) -> Any: ...
+
     def execute(
         self,
         flow: FlowLike,
@@ -380,9 +490,25 @@ class Runtime:
         )
         return _run_sync(coro_factory)
 
+    @overload
+    async def arun(
+        self, flow: _TypedFlow[OutT_co], /, *args: Any, **kwargs: Any
+    ) -> OutT_co: ...
+
+    @overload
+    async def arun(self, flow: FlowLike, /, *args: Any, **kwargs: Any) -> Any: ...
+
     async def arun(self, flow: FlowLike, /, *args: Any, **kwargs: Any) -> Any:
         """Execute ``flow`` asynchronously forwarding all business arguments."""
         return await self.aexecute(flow, args=args, kwargs=kwargs)
+
+    @overload
+    def run(
+        self, flow: _TypedFlow[OutT_co], /, *args: Any, **kwargs: Any
+    ) -> OutT_co: ...
+
+    @overload
+    def run(self, flow: FlowLike, /, *args: Any, **kwargs: Any) -> Any: ...
 
     def run(self, flow: FlowLike, /, *args: Any, **kwargs: Any) -> Any:
         """Execute ``flow`` synchronously forwarding all business arguments."""

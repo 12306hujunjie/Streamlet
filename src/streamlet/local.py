@@ -8,7 +8,9 @@ import logging
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import Any, Final, TypeAlias, TypeVar
 
@@ -38,10 +40,48 @@ __all__ = [
 _T = TypeVar("_T")
 _Outputs: TypeAlias = dict[StepPath, Any]
 _MAX_SUBFLOW_DEPTH: Final[int] = 64
-_PASSTHROUGH_ERRORS: Final[tuple[type[Exception], ...]] = (
-    WiringError,
-    FlowTimeoutError,
+_PASSTHROUGH_ERRORS: Final[tuple[type[Exception], ...]] = ir._PASSTHROUGH_ERRORS
+_ACTIVE_CANCEL_SCOPES: ContextVar[tuple[anyio.CancelScope, ...]] = ContextVar(
+    "streamlet_active_cancel_scopes", default=()
 )
+
+
+@contextmanager
+def _with_cancel_scope(scope: anyio.CancelScope) -> Iterator[None]:
+    token = _ACTIVE_CANCEL_SCOPES.set((*_ACTIVE_CANCEL_SCOPES.get(), scope))
+    try:
+        yield
+    finally:
+        _ACTIVE_CANCEL_SCOPES.reset(token)
+
+
+class _AttemptCancelEvent(threading.Event):
+    """Attempt-local cancel event isolated from outer events and post-return state."""
+
+    def __init__(
+        self,
+        parent: threading.Event | None = None,
+        scopes: tuple[anyio.CancelScope, ...] = (),
+    ) -> None:
+        super().__init__()
+        self._parent = parent
+        self._scopes = scopes
+        self._finished = False
+
+    def mark_finished(self) -> None:
+        self._finished = True
+
+    def attach_scope(self, scope: anyio.CancelScope) -> None:
+        self._scopes = (*self._scopes, scope)
+
+    def is_set(self) -> bool:
+        if super().is_set():
+            return True
+        if self._finished:
+            return False
+        if self._parent is not None and self._parent.is_set():
+            return True
+        return any(scope.cancel_called for scope in self._scopes)
 
 
 class _NoPipeType:
@@ -64,34 +104,38 @@ class LocalExecutor:
 
     async def execute(self, call: spi.NodeCall) -> Any:
         """Execute ``call`` locally with :func:`current_flow` mounted."""
-        if call.spec.is_async:
-            return await spi.run_node_callable(call)
-        cancel_event = call.cancel_event or threading.Event()
+        cancel_event = _AttemptCancelEvent(
+            parent=call.cancel_event, scopes=_ACTIVE_CANCEL_SCOPES.get()
+        )
         if cancel_event.is_set():
             raise anyio.get_cancelled_exc_class()()
-        effective_call = (
-            call
-            if call.cancel_event is not None
-            else replace(call, cancel_event=cancel_event)
-        )
+        effective_call = replace(call, cancel_event=cancel_event)
         try:
-            return await anyio.to_thread.run_sync(
-                spi.run_node_callable_sync,
-                effective_call,
-                abandon_on_cancel=True,
-            )
+            if call.spec.is_async:
+                result = await spi.run_node_callable(effective_call)
+            else:
+                result = await anyio.to_thread.run_sync(
+                    spi.run_node_callable_sync,
+                    effective_call,
+                    abandon_on_cancel=True,
+                )
         except anyio.get_cancelled_exc_class():
             cancel_event.set()
             raise
+        cancel_event.mark_finished()
+        return result
 
 
 def _build_timeout_error(call: spi.NodeCall, timeout_s: float) -> Exception:
     flow_deadline = call.flow_deadline_mono
     node_name = call.spec.name
     if flow_deadline is not None and time.monotonic() >= flow_deadline:
+        flow_timeout = (
+            call.flow_timeout_s if call.flow_timeout_s is not None else timeout_s
+        )
         return FlowTimeoutError(
             f"Flow {call.run_id!r} exceeded flow_timeout at {call.step_path!r}",
-            timeout_seconds=timeout_s,
+            timeout_seconds=flow_timeout,
             node_name=node_name,
         )
     return NodeTimeoutError(
@@ -109,27 +153,26 @@ class TimeoutMiddleware:
         if call.timeout_s is None:
             return await call_next(call)
         timeout_s = ir.validate_positive_finite("timeout_s", call.timeout_s)
-        cancel_event = call.cancel_event or threading.Event()
-        owns_cancel_event = call.cancel_event is None
+        attempt_event = _AttemptCancelEvent(parent=call.cancel_event)
         attempt_call = replace(
             call,
-            cancel_event=cancel_event,
+            cancel_event=attempt_event,
             deadline_mono=time.monotonic() + timeout_s,
         )
         try:
             with anyio.fail_after(timeout_s) as scope:
-                return await call_next(attempt_call)
+                attempt_event.attach_scope(scope)
+                result = await call_next(attempt_call)
+                attempt_event.mark_finished()
+                return result
         except TimeoutError as exc:
             if not scope.cancelled_caught:
                 raise
-            cancel_event.set()
+            attempt_event.set()
             raise _build_timeout_error(attempt_call, timeout_s) from exc
         except anyio.get_cancelled_exc_class():
-            cancel_event.set()
+            attempt_event.set()
             raise
-        finally:
-            if owns_cancel_event:
-                cancel_event.set()
 
 
 def _check_not_cancelled(call: spi.NodeCall) -> None:
@@ -144,6 +187,7 @@ def _reclamp_attempt_timeout(call: spi.NodeCall) -> spi.NodeCall:
     if remaining <= 0.0:
         raise FlowTimeoutError(
             f"Flow run {call.run_id!r} exceeded flow_timeout before retry",
+            timeout_seconds=call.flow_timeout_s,
             node_name=call.spec.name,
         )
     effective_timeout = (
@@ -186,6 +230,7 @@ def _check_retry_budgets(
     ):
         raise FlowTimeoutError(
             f"Flow {call.run_id!r} exceeded flow_timeout during retry backoff",
+            timeout_seconds=call.flow_timeout_s,
             node_name=node_name,
         ) from exc
     return delay_s
@@ -321,6 +366,7 @@ class _Frame:
     bound_kwargs: Mapping[str, Any] = EMPTY_MAP
     repeat_loop_path: StepPath | None = None
     bind_depth: int = 0
+    pipe_overridden: bool = False
 
     def step(self, *segments: str, **updates: Any) -> _Frame:
         return replace(self, step_path=(*self.step_path, *segments), **updates)
@@ -342,6 +388,7 @@ class _RunState:
     compiled: CompiledFlow
     metadata: Mapping[str, Any]
     flow_deadline_mono: float | None
+    flow_timeout_s: float | None
     chain: spi.NextCall
     subflow_depth: int = 0
 
@@ -358,7 +405,13 @@ def _normalize_executors(
     normalized: list[spi.Executor] = []
     for executor in executors:
         _ensure_protocol(executor, spi.Executor, "executor")
-        if not ir.normalize_tags(executor.tags):
+        raw_tags = executor.tags
+        if not isinstance(raw_tags, (frozenset, set)):
+            raise TypeError(
+                "executor.tags must be a frozenset[str] or set[str], "
+                f"got {type(raw_tags).__name__}"
+            )
+        if not ir.normalize_tags(raw_tags):
             raise ValueError("Registered executor needs >= 1 tag; use default_executor")
         normalized.append(executor)
     return tuple(normalized)
@@ -385,23 +438,20 @@ def _default_flow_name(expr: Expr) -> str:
     return "flow"
 
 
-def _flatten_group(exc: BaseException) -> list[BaseException]:
-    sub_exceptions = getattr(exc, "exceptions", None)
-    if not isinstance(sub_exceptions, tuple):
-        return [exc]
-    flattened: list[BaseException] = []
-    for sub in sub_exceptions:
-        flattened.extend(_flatten_group(sub))
-    return flattened
+def _contains_passthrough(exc: BaseException) -> bool:
+    return any(
+        isinstance(leaf, _PASSTHROUGH_ERRORS)
+        for leaf in ir.flatten_exception_group(exc)
+    )
 
 
 def _unwrap_task_group_error(exc: BaseException) -> BaseException:
-    flattened = _flatten_group(exc)
+    flattened = ir.flatten_exception_group(exc)
+    if any(not isinstance(item, (Exception, FlowControlSignal)) for item in flattened):
+        return exc
     for item in flattened:
         if isinstance(item, FlowControlSignal):
             return item
-    if any(not isinstance(item, Exception) for item in flattened):
-        return exc
     for item in flattened:
         if isinstance(item, _PASSTHROUGH_ERRORS):
             return item
@@ -429,15 +479,19 @@ async def _run_parallel(
             async with limiter:
                 results[index] = await branches[index]()
 
+    pending_exc: BaseException | None = None
     try:
         async with anyio.create_task_group() as task_group:
-            for index in range(total):
-                task_group.start_soon(_run_branch, index)
+            with _with_cancel_scope(task_group.cancel_scope):
+                for index in range(total):
+                    task_group.start_soon(_run_branch, index)
     except BaseException as exc:
         unwrapped = _unwrap_task_group_error(exc)
         if unwrapped is exc:
             raise
-        raise unwrapped from None
+        pending_exc = unwrapped
+    if pending_exc is not None:
+        raise pending_exc
     return results
 
 
@@ -471,7 +525,7 @@ def _extract_group_leaves(exc: Exception) -> list[BaseException] | None:
     sub_exceptions = getattr(exc, "exceptions", None)
     if not isinstance(sub_exceptions, tuple) or not sub_exceptions:
         return None
-    return _flatten_group(exc)
+    return ir.flatten_exception_group(exc)
 
 
 def _handler_matches(
@@ -517,6 +571,19 @@ def _resolve_bound_value(
     return value
 
 
+def _check_override_mode(mode: PipeMode) -> None:
+    if mode is PipeMode.NONE:
+        raise WiringError(
+            "Cannot pass pipe_override into child_pipe='inherit' when upstream "
+            "pipe is empty; set child_pipe='single'"
+        )
+    if mode is PipeMode.UNPACK_PAR:
+        raise WiringError(
+            "Cannot pass pipe_override into child_pipe='inherit' with Par "
+            "unpacking; set child_pipe='single'"
+        )
+
+
 def _build_call_args(
     leaf_static: StepPath, frame: _Frame, state: _RunState
 ) -> tuple[tuple[Any, ...], Mapping[str, Any]]:
@@ -533,6 +600,8 @@ def _build_call_args(
         mode = state.compiled.loop_repeat_modes[(frame.repeat_loop_path, leaf_static)]
     else:
         mode = state.compiled.pipe_modes[leaf_static]
+    if frame.pipe_overridden:
+        _check_override_mode(mode)
     if mode is PipeMode.SINGLE:
         return (*frame.bound_args, frame.pipe), frame.bound_kwargs
     if mode is PipeMode.UNPACK_PAR:
@@ -563,6 +632,7 @@ def _validate_map_items(value: Any) -> list[Any]:
 def _clamp_timeout(
     node_timeout_s: float | None,
     flow_deadline_mono: float | None,
+    flow_timeout_s: float | None,
     run_id: str,
     step_path: str,
 ) -> float | None:
@@ -571,7 +641,8 @@ def _clamp_timeout(
     remaining = flow_deadline_mono - time.monotonic()
     if remaining <= 0.0:
         raise FlowTimeoutError(
-            f"Flow {run_id!r} exceeded flow_timeout before {step_path!r}"
+            f"Flow {run_id!r} exceeded flow_timeout before {step_path!r}",
+            timeout_seconds=flow_timeout_s,
         )
     if node_timeout_s is None:
         return remaining
@@ -616,14 +687,23 @@ def _ext_child_frame(
             f"ExtExpr {expr.kind}:{expr.name!r} has child_pipe='empty' and cannot "
             "pass pipe_override to eval_child()"
         )
-    if parent_frame.is_entry and expr.child_pipe == "inherit":
+    if expr.child_pipe == "inherit":
+        if parent_frame.is_entry:
+            return _Frame(
+                step_path=child_path,
+                scope_prefixes=parent_frame.scope_prefixes,
+                active_error=parent_frame.active_error,
+                pipe=pipe_override,
+                entry_args=(pipe_override,),
+                is_entry=True,
+            )
         return _Frame(
             step_path=child_path,
             scope_prefixes=parent_frame.scope_prefixes,
             active_error=parent_frame.active_error,
             pipe=pipe_override,
-            entry_args=(pipe_override,),
-            is_entry=True,
+            repeat_loop_path=parent_frame.repeat_loop_path,
+            pipe_overridden=True,
         )
     return _Frame(
         step_path=child_path,
@@ -701,6 +781,18 @@ class LocalRunner:
             return value
         return await self.resolve_value(value)
 
+    async def _resolve_boundary(self, value: Any) -> Any:
+        if self.resolve_value is None:
+            return value
+        resolved = await self.resolve_value(value)
+        if type(resolved) is tuple:
+            return tuple([await self._resolve_boundary(item) for item in resolved])
+        if type(resolved) is list:
+            return [await self._resolve_boundary(item) for item in resolved]
+        if isinstance(resolved, spi.Result) and resolved.ok:
+            return spi.Result.success(await self._resolve_boundary(resolved.value))
+        return resolved
+
     def _check_extensions(self, compiled: CompiledFlow) -> None:
         missing = sorted(
             kind for kind in compiled.ext_kinds if kind not in self.extensions
@@ -757,6 +849,7 @@ class LocalRunner:
             compiled=compiled,
             metadata=ir.freeze_mapping(metadata),
             flow_deadline_mono=flow_deadline,
+            flow_timeout_s=flow_timeout,
             chain=self._build_chain(limiter),
         )
         root_frame = _Frame(
@@ -769,7 +862,7 @@ class LocalRunner:
         if flow_timeout is None:
             return await self._eval_and_resolve(compiled.expr, root_frame, state)
         try:
-            with anyio.fail_after(flow_timeout) as scope:
+            with anyio.fail_after(flow_timeout) as scope, _with_cancel_scope(scope):
                 return await self._eval_and_resolve(compiled.expr, root_frame, state)
         except TimeoutError as exc:
             if not scope.cancelled_caught:
@@ -785,7 +878,7 @@ class LocalRunner:
         raw = await self._eval(expr, frame, {}, state)
         if raw is _NO_PIPE:
             return None
-        return await self._maybe_resolve(raw)
+        return await self._resolve_boundary(raw)
 
     async def _eval(
         self, expr: Expr, frame: _Frame, outputs: _Outputs, state: _RunState
@@ -801,7 +894,11 @@ class LocalRunner:
         leaf_static = to_static_path(node_path[len(frame.scope_prefixes[0]) :])
         args, kwargs = _build_call_args(leaf_static, frame, state)
         effective_timeout = _clamp_timeout(
-            spec.timeout_s, state.flow_deadline_mono, state.run_id, rendered_path
+            spec.timeout_s,
+            state.flow_deadline_mono,
+            state.flow_timeout_s,
+            state.run_id,
+            rendered_path,
         )
         call = spi.NodeCall(
             run_id=state.run_id,
@@ -816,6 +913,7 @@ class LocalRunner:
             resources=self.resources,
             topology_digest=state.compiled.topology_digest,
             flow_deadline_mono=state.flow_deadline_mono,
+            flow_timeout_s=state.flow_timeout_s,
         )
         raw = await state.chain(call)
         subflow_expr = ir.extract_subflow_expr(raw)
@@ -956,9 +1054,9 @@ class LocalRunner:
                 dict(outputs),
                 state,
             )
-        except _PASSTHROUGH_ERRORS:
-            raise
         except Exception as exc:
+            if _contains_passthrough(exc):
+                raise
             error_record = spi.ErrorRecord.from_exception(exc)
             matched = _match_catch(expr, exc, error_record)
             if matched is None:
@@ -981,9 +1079,9 @@ class LocalRunner:
             value = await self._eval(
                 expr.expr, frame.step(ir.PATH_SAFE), dict(outputs), state
             )
-        except _PASSTHROUGH_ERRORS:
-            raise
         except Exception as exc:
+            if _contains_passthrough(exc):
+                raise
             return spi.Result.failure(spi.ErrorRecord.from_exception(exc))
         return spi.Result.success(_unwrap_pipe_sentinel(value))
 
@@ -1036,10 +1134,20 @@ class LocalRunner:
         ext_static = to_static_path(ext_path[len(frame.scope_prefixes[0]) :])
 
         async def _eval_child(index: int, pipe_override: Any = _NO_PIPE) -> Any:
+            if (
+                isinstance(index, bool)
+                or not isinstance(index, int)
+                or not (0 <= index < len(expr.children))
+            ):
+                raise IndexError(
+                    f"ExtExpr {expr.kind}:{expr.name!r} child index {index!r} "
+                    "out of range"
+                )
             child_frame = _ext_child_frame(expr, frame, segment, index, pipe_override)
-            return await self._eval(
+            child_result = await self._eval(
                 expr.children[index], child_frame, dict(outputs), state
             )
+            return _unwrap_pipe_sentinel(child_result)
 
         ext_context = spi.ExtensionContext(
             expr=expr,

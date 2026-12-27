@@ -141,11 +141,11 @@ class Flow(Generic[OutT_co]):
 
     def run(self, /, *args: Any, **kwargs: Any) -> OutT_co:
         """Execute synchronously via the active :class:`Runtime`."""
-        return cast(OutT_co, current_runtime().run(self, *args, **kwargs))
+        return current_runtime().run(self, *args, **kwargs)
 
     async def arun(self, /, *args: Any, **kwargs: Any) -> OutT_co:
         """Execute asynchronously via the active :class:`Runtime`."""
-        return cast(OutT_co, await current_runtime().arun(self, *args, **kwargs))
+        return await current_runtime().arun(self, *args, **kwargs)
 
     def __eq__(self, other: object) -> bool:
         if isinstance(other, Flow):
@@ -215,6 +215,10 @@ class _VoidNodeDec(Protocol):
     def __call__(self, fn: Callable[P, Any], /) -> Node[P, None]: ...
 
 
+class _AnyNodeDec(Protocol):
+    def __call__(self, fn: Callable[P, Any], /) -> Node[P, Any]: ...
+
+
 def _is_generator_callable(fn: Any) -> bool:
     if inspect.isgeneratorfunction(fn) or inspect.isasyncgenfunction(fn):
         return True
@@ -227,6 +231,10 @@ def _is_generator_callable(fn: Any) -> bool:
 
 
 def _validate_callable(fn: Any) -> None:
+    if isinstance(fn, Flow):
+        raise WiringError(
+            "@node cannot wrap an existing Flow or Node; compose it directly"
+        )
     if isinstance(fn, functools.partial):
         raise WiringError("functools.partial is not supported; use step(k=v) binding")
     if not callable(fn):
@@ -236,19 +244,93 @@ def _validate_callable(fn: Any) -> None:
 
 
 @overload
-def node(fn: Callable[P, Coroutine[Any, Any, Flow[R]]], /) -> Node[P, R]: ...
+def node(
+    fn: Callable[P, Any],
+    /,
+    *,
+    id: str | None = None,
+    name: str | None = None,
+    tags: Iterable[str] | str | None = None,
+    retry: int | RetryPolicy | None = None,
+    timeout: float | None = None,
+    void: Literal[True],
+    meta: Mapping[str, Any] | None = None,
+) -> Node[P, None]: ...
 
 
 @overload
-def node(fn: Callable[P, Coroutine[Any, Any, R]], /) -> Node[P, R]: ...
+def node(
+    fn: Callable[P, Coroutine[Any, Any, Flow[R]]],
+    /,
+    *,
+    id: str | None = None,
+    name: str | None = None,
+    tags: Iterable[str] | str | None = None,
+    retry: int | RetryPolicy | None = None,
+    timeout: float | None = None,
+    void: Literal[False] = False,
+    meta: Mapping[str, Any] | None = None,
+) -> Node[P, R]: ...
 
 
 @overload
-def node(fn: Callable[P, Flow[R]], /) -> Node[P, R]: ...
+def node(
+    fn: Callable[P, Coroutine[Any, Any, R]],
+    /,
+    *,
+    id: str | None = None,
+    name: str | None = None,
+    tags: Iterable[str] | str | None = None,
+    retry: int | RetryPolicy | None = None,
+    timeout: float | None = None,
+    void: Literal[False] = False,
+    meta: Mapping[str, Any] | None = None,
+) -> Node[P, R]: ...
 
 
 @overload
-def node(fn: Callable[P, R], /) -> Node[P, R]: ...
+def node(
+    fn: Callable[P, Flow[R]],
+    /,
+    *,
+    id: str | None = None,
+    name: str | None = None,
+    tags: Iterable[str] | str | None = None,
+    retry: int | RetryPolicy | None = None,
+    timeout: float | None = None,
+    void: Literal[False] = False,
+    meta: Mapping[str, Any] | None = None,
+) -> Node[P, R]: ...
+
+
+@overload
+def node(
+    fn: Callable[P, R],
+    /,
+    *,
+    id: str | None = None,
+    name: str | None = None,
+    tags: Iterable[str] | str | None = None,
+    retry: int | RetryPolicy | None = None,
+    timeout: float | None = None,
+    void: Literal[False] = False,
+    meta: Mapping[str, Any] | None = None,
+) -> Node[P, R]: ...
+
+
+@overload
+def node(
+    fn: Callable[P, Any],
+    /,
+    *,
+    id: str | None = None,
+    name: str | None = None,
+    tags: Iterable[str] | str | None = None,
+    retry: int | RetryPolicy | None = None,
+    timeout: float | None = None,
+    void: bool,
+    meta: Mapping[str, Any] | None = None,
+) -> Node[P, Any]: ...
 
 
 @overload
@@ -277,6 +359,19 @@ def node(
 ) -> _TypedNodeDec: ...
 
 
+@overload
+def node(
+    *,
+    id: str | None = None,
+    name: str | None = None,
+    tags: Iterable[str] | str | None = None,
+    retry: int | RetryPolicy | None = None,
+    timeout: float | None = None,
+    void: bool,
+    meta: Mapping[str, Any] | None = None,
+) -> _AnyNodeDec: ...
+
+
 def node(
     fn: Callable[..., Any] | None = None,
     /,
@@ -292,10 +387,14 @@ def node(
     """Decorate a sync or async Python function as a composable :class:`Node`."""
 
     def _wrap(target: Any) -> Node[Any, Any]:
+        if isinstance(target, staticmethod):
+            target = target.__func__
         _validate_callable(target)
         module = getattr(target, "__module__", None) or type(target).__module__
         qualname = getattr(target, "__qualname__", None) or type(target).__qualname__
         target_name = getattr(target, "__name__", None) or type(target).__name__
+        resolved_name = target_name if name is None else name
+        ir.inspect_signature(target, node_name=resolved_name)
         is_async = inspect.iscoroutinefunction(target) or inspect.iscoroutinefunction(
             type(target).__call__
         )
@@ -307,7 +406,7 @@ def node(
             )
         spec = NodeSpec(
             id=f"{module}.{qualname}" if id is None else id,
-            name=target_name if name is None else name,
+            name=resolved_name,
             fn=target,
             is_async=is_async,
             tags=ir.normalize_tags(tags),

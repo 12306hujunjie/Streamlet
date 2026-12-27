@@ -62,10 +62,14 @@ class CompiledFlow:
 class _PipeShape:
     kind: Literal["empty", "single", "par"]
     arity: int = 0
+    maybe_empty: bool = False
 
 
 _PIPE_EMPTY: Final[_PipeShape] = _PipeShape(kind="empty", arity=0)
 _PIPE_SINGLE: Final[_PipeShape] = _PipeShape(kind="single", arity=1)
+_PIPE_MAYBE_SINGLE: Final[_PipeShape] = _PipeShape(
+    kind="single", arity=1, maybe_empty=True
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +92,21 @@ class _Binding:
     rel_path: StepPath
 
 
+class _AmbiguousBinding:
+    __slots__ = ()
+
+
+_AMBIGUOUS: Final[_AmbiguousBinding] = _AmbiguousBinding()
+_VisibleEntry: TypeAlias = _Binding | _AmbiguousBinding
+
+
+def _merge_visible(
+    target: dict[int, _VisibleEntry], incoming: Mapping[int, _VisibleEntry]
+) -> None:
+    for key, entry in incoming.items():
+        target[key] = _AMBIGUOUS if key in target else entry
+
+
 @dataclass(frozen=True, slots=True)
 class _CompileContext:
     static_path: StepPath
@@ -96,7 +115,7 @@ class _CompileContext:
     is_entry: bool
     pipe: _PipeShape
     pending_bind: _PendingBind
-    visible: Mapping[int, _Binding]
+    visible: Mapping[int, _VisibleEntry]
     in_catch_fallback: bool
     bind_depth: int = 0
 
@@ -112,7 +131,7 @@ class _CompileContext:
 
 @dataclass(slots=True)
 class _CompileState:
-    expr_counts: dict[int, int]
+    expr_ids: frozenset[int]
     node_specs: dict[str, NodeSpec] = field(default_factory=dict)
     pipe_modes: dict[StepPath, PipeMode] = field(default_factory=dict)
     loop_repeat_modes: dict[tuple[StepPath, StepPath], PipeMode] = field(
@@ -125,7 +144,7 @@ class _CompileState:
 @dataclass(frozen=True, slots=True)
 class _CompileResult:
     output: _PipeShape
-    exported: Mapping[int, _Binding]
+    exported: Mapping[int, _VisibleEntry]
 
 
 def _normalize_segment(segment: str) -> str:
@@ -145,12 +164,14 @@ def to_static_path(path: StepPath) -> StepPath:
 def _merge_outputs(outputs: list[_PipeShape]) -> _PipeShape:
     if not outputs or all(shape.kind == "empty" for shape in outputs):
         return _PIPE_EMPTY
+    has_empty = any(shape.kind == "empty" or shape.maybe_empty for shape in outputs)
     if (
-        all(shape.kind == "par" for shape in outputs)
+        not has_empty
+        and all(shape.kind == "par" for shape in outputs)
         and len({shape.arity for shape in outputs}) == 1
     ):
         return outputs[0]
-    return _PIPE_SINGLE
+    return _PIPE_MAYBE_SINGLE if has_empty else _PIPE_SINGLE
 
 
 _POSITIONAL_KINDS: Final[tuple[inspect._ParameterKind, ...]] = (
@@ -159,11 +180,30 @@ _POSITIONAL_KINDS: Final[tuple[inspect._ParameterKind, ...]] = (
 )
 
 
+def _filter_posonly_var_kwargs(
+    signature: inspect.Signature, kwargs: Mapping[str, Any]
+) -> Mapping[str, Any]:
+    if not kwargs:
+        return kwargs
+    params = tuple(signature.parameters.values())
+    if not any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params):
+        return kwargs
+    pos_only = {
+        param.name
+        for param in params
+        if param.kind is inspect.Parameter.POSITIONAL_ONLY
+    }
+    if not any(key in pos_only for key in kwargs):
+        return kwargs
+    return {key: val for key, val in kwargs.items() if key not in pos_only}
+
+
 def _validate_partial_bind(
     signature: inspect.Signature, spec: NodeSpec, bind: _PendingBind
 ) -> None:
+    effective_kwargs = _filter_posonly_var_kwargs(signature, bind.kwargs)
     try:
-        signature.bind_partial(*bind.args, **bind.kwargs)
+        signature.bind_partial(*bind.args, **effective_kwargs)
     except TypeError as exc:
         raise WiringError(
             f"Invalid binding for {spec.id!r}: {exc}", node_name=spec.name
@@ -192,7 +232,10 @@ def _find_free_positional(
     free: list[inspect.Parameter] = []
     blocked = False
     for param in positional[len(bind.args) :]:
-        if param.name in bind.kwargs:
+        if (
+            param.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+            and param.name in bind.kwargs
+        ):
             blocked = True
         elif blocked:
             if param.default is inspect.Parameter.empty:
@@ -236,6 +279,13 @@ def _select_pipe_mode(
                 node_name=spec.name,
             )
         return PipeMode.NONE
+    if pipe.maybe_empty:
+        if min_pos > 0:
+            raise WiringError(
+                f"Node {spec.id!r} needs {min_pos} arg(s); upstream pipe may be empty",
+                node_name=spec.name,
+            )
+        return PipeMode.DISCARD if max_pos == 0 else PipeMode.SINGLE
     if max_pos == 0:
         return PipeMode.DISCARD
     if pipe.kind == "par":
@@ -265,18 +315,15 @@ def _check_bound_value(
     if not isinstance(value, ir.OutputRef):
         return
     target_id = id(value.target)
-    occurrences = state.expr_counts.get(target_id, 0)
-    if occurrences == 0:
+    if target_id not in state.expr_ids:
         raise WiringError(
             "Cannot reference .out of an expression outside this workflow"
-        )
-    if occurrences > 1:
-        raise WiringError(
-            f"Ambiguous .out ({occurrences} occurrences); wrap with named()"
         )
     binding = ctx.visible.get(target_id)
     if binding is None:
         raise WiringError("Cannot reference .out outside current lexical scope")
+    if isinstance(binding, _AmbiguousBinding):
+        raise WiringError("Ambiguous .out in current lexical scope; wrap with named()")
     state.resolved_refs[site] = ResolvedRef(
         target_static_path=binding.target_static_path,
         scope_depth=binding.scope_depth,
@@ -303,7 +350,8 @@ def _register_spec(spec: NodeSpec, state: _CompileState) -> None:
     existing = state.node_specs.get(spec.id)
     if existing is not None and existing != spec:
         raise WiringError(
-            f"Duplicate node id {spec.id!r} used by distinct NodeSpecs",
+            f"Duplicate node id {spec.id!r} used by distinct NodeSpecs; "
+            "pass explicit id= to @node(...)",
             node_name=spec.name,
         )
     state.node_specs[spec.id] = spec
@@ -316,7 +364,7 @@ def _compile_node(
     segment = ir.node_segment(spec.name)
     leaf_static = (*ctx.static_path, segment)
     leaf_rel = (*ctx.rel_path, segment)
-    signature = ir.inspect_signature(spec.fn)
+    signature = ir.inspect_signature(spec.fn, node_name=spec.name)
     if ctx.is_entry:
         _validate_partial_bind(signature, spec, ctx.pending_bind)
         mode = PipeMode.NONE
@@ -362,8 +410,8 @@ def _compile_bind(
 def _compile_seq(
     expr: ir.Seq, ctx: _CompileContext, state: _CompileState
 ) -> _CompileResult:
-    visible = dict(ctx.visible)
-    exported: dict[int, _Binding] = {}
+    visible: dict[int, _VisibleEntry] = dict(ctx.visible)
+    exported: dict[int, _VisibleEntry] = {}
     pipe = ctx.pipe
     for index, step in enumerate(expr.steps):
         step_ctx = ctx.step(
@@ -374,8 +422,8 @@ def _compile_seq(
             visible=visible,
         )
         result = _compile_expr(step, step_ctx, state)
-        visible.update(result.exported)
-        exported.update(result.exported)
+        _merge_visible(visible, result.exported)
+        _merge_visible(exported, result.exported)
         pipe = result.output
     return _CompileResult(output=pipe, exported=exported)
 
@@ -383,22 +431,29 @@ def _compile_seq(
 def _compile_par(
     expr: ir.Par, ctx: _CompileContext, state: _CompileState
 ) -> _CompileResult:
-    exported: dict[int, _Binding] = {}
+    exported: dict[int, _VisibleEntry] = {}
     for index, branch in enumerate(expr.branches):
         branch_result = _compile_expr(branch, ctx.step(ir.par_segment(index)), state)
-        exported.update(branch_result.exported)
+        _merge_visible(exported, branch_result.exported)
     return _CompileResult(
         output=_PipeShape(kind="par", arity=len(expr.branches)),
         exported=exported,
     )
 
 
+def _require_non_empty_pipe(pipe: _PipeShape, label: str, needed: str) -> None:
+    if pipe.kind == "empty":
+        raise WiringError(f"{label} requires {needed}, but upstream cleared pipe")
+    if pipe.maybe_empty:
+        raise WiringError(f"{label} requires {needed}, but upstream pipe may be empty")
+
+
 def _compile_map(
     expr: ir.Map, ctx: _CompileContext, state: _CompileState
 ) -> _CompileResult:
     _require_no_bind(expr, ctx.pending_bind)
-    if not ctx.is_entry and ctx.pipe.kind == "empty":
-        raise WiringError("Map requires an iterable input, but upstream cleared pipe")
+    if not ctx.is_entry:
+        _require_non_empty_pipe(ctx.pipe, "Map", "an iterable input")
     body_ctx = _CompileContext(
         static_path=(*ctx.static_path, ir.PATH_MAP_WILDCARD),
         rel_path=(),
@@ -417,8 +472,8 @@ def _compile_route(
     expr: ir.Route, ctx: _CompileContext, state: _CompileState
 ) -> _CompileResult:
     _require_no_bind(expr, ctx.pending_bind)
-    if not ctx.is_entry and ctx.pipe.kind == "empty":
-        raise WiringError("Route requires a route key, but upstream cleared pipe")
+    if not ctx.is_entry:
+        _require_non_empty_pipe(ctx.pipe, "Route", "a route key")
     branch_base = replace(
         ctx,
         is_entry=False,
@@ -483,7 +538,7 @@ def _repeat_entry_node(
     spec = expr.spec
     leaf_static = (*static_path, ir.node_segment(spec.name))
     min_pos, max_pos = _remaining_arity(
-        ir.inspect_signature(spec.fn), spec, pending_bind
+        ir.inspect_signature(spec.fn, node_name=spec.name), spec, pending_bind
     )
     out_modes[(loop_path, leaf_static)] = _select_pipe_mode(
         spec, pipe, min_pos, max_pos
@@ -555,10 +610,9 @@ def _repeat_entry_require_input(
     _out_modes: dict[tuple[StepPath, StepPath], PipeMode],
 ) -> None:
     _require_no_bind(expr, pending_bind)
-    if pipe.kind == "empty":
-        label = "Map" if isinstance(expr, ir.Map) else "Route"
-        needed = "an iterable input" if isinstance(expr, ir.Map) else "a route key"
-        raise WiringError(f"{label} requires {needed}, but upstream cleared pipe")
+    label = "Map" if isinstance(expr, ir.Map) else "Route"
+    needed = "an iterable input" if isinstance(expr, ir.Map) else "a route key"
+    _require_non_empty_pipe(pipe, label, needed)
 
 
 def _repeat_entry_ext(
@@ -669,7 +723,7 @@ def _compile_named(
     )
     return _CompileResult(
         output=result.output,
-        exported={**result.exported, id(expr): binding},
+        exported={id(expr): binding},
     )
 
 
@@ -720,10 +774,8 @@ def _compile_expr(
 
 def compile_flow(expr: Expr) -> CompiledFlow:
     """Statically validate and compile ``expr`` into a frozen :class:`CompiledFlow`."""
-    expr_counts: dict[int, int] = {}
-    for node in ir.walk_expr(expr):
-        expr_counts[id(node)] = expr_counts.get(id(node), 0) + 1
-    state = _CompileState(expr_counts=expr_counts)
+    expr_ids = frozenset(id(node) for node in ir.walk_expr(expr))
+    state = _CompileState(expr_ids=expr_ids)
     root_ctx = _CompileContext(
         static_path=(),
         rel_path=(),

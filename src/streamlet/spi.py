@@ -158,14 +158,30 @@ def _extract_cause(exc: BaseException) -> BaseException | None:
     return cause if isinstance(cause, BaseException) else None
 
 
+def _iter_leaf_exceptions(
+    exc: BaseException, seen: set[int]
+) -> Iterator[BaseException]:
+    exc_id = id(exc)
+    if exc_id in seen:
+        return
+    seen.add(exc_id)
+    sub_exceptions = getattr(exc, "exceptions", None)
+    if isinstance(sub_exceptions, tuple) and sub_exceptions:
+        for sub in sub_exceptions:
+            yield from _iter_leaf_exceptions(sub, seen)
+        return
+    yield exc
+
+
 def _format_exception_message(exc: BaseException) -> str:
     base_msg = str(exc)
     sub_exceptions = getattr(exc, "exceptions", None)
     if not isinstance(sub_exceptions, tuple) or not sub_exceptions:
         return base_msg
+    leaves = list(_iter_leaf_exceptions(exc, set()))
     summary = "; ".join(
-        f"{type(sub).__name__}: {sub}" if str(sub) else type(sub).__name__
-        for sub in sub_exceptions
+        f"{type(leaf).__name__}: {leaf}" if str(leaf) else type(leaf).__name__
+        for leaf in leaves
     )
     return f"{base_msg} [{summary}]" if base_msg else f"[{summary}]"
 
@@ -289,6 +305,7 @@ class NodeCall:
     cancel_event: threading.Event | None = None
     deadline_mono: float | None = None
     flow_deadline_mono: float | None = None
+    flow_timeout_s: float | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "kwargs", freeze_mapping(self.kwargs, recursive=False))
@@ -307,6 +324,10 @@ class NodeCall:
 
 
 NextCall: TypeAlias = Callable[[NodeCall], Awaitable[Any]]
+# Boundary value resolver invoked at Route keys, Map inputs, Loop.until, and
+# terminal return values (recursing into top-level tuple/list/Result(ok=True)).
+# Remote dynamic subflows, deferred-error handles, and non-serializable local
+# resources remain the responsibility of custom Executor/Middleware plugins.
 ValueResolverFn: TypeAlias = Callable[[Any], Awaitable[Any]]
 
 

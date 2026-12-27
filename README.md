@@ -384,7 +384,7 @@ assert rt.run(
 ## 文档导航
 
 - **[API 参考手册](https://github.com/12306hujunjie/Streamlet/blob/main/docs/API%E5%8F%82%E8%80%83.md)**：全部功能与参数速查——`@node`、全套流程编排语法、`Runtime` 与运行期上下文、重试/超时/校验、完整异常表。
-- **[插件开发指南](https://github.com/12306hujunjie/Streamlet/blob/main/docs/%E6%8F%92%E4%BB%B6%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97.md)**：手把手编写中间件（追踪/缓存）、自定义执行器（多进程/GPU/零拷贝句柄）、自定义整图运行器、导出器与人工审批等扩展语法。
+- **[插件开发指南](https://github.com/12306hujunjie/Streamlet/blob/main/docs/%E6%8F%92%E4%BB%B6%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97.md)**：手把手编写中间件（追踪/缓存）、自定义执行器（多进程/GPU 标签路由）、自定义整图运行器、导出器与人工审批等扩展语法。
 - **[核心架构设计文档](https://github.com/12306hujunjie/Streamlet/blob/main/docs/%E6%A0%B8%E5%BF%83%E6%9E%B6%E6%9E%84%E8%AE%BE%E8%AE%A1%E6%96%87%E6%A1%A3.md)**：底层 IR、静态编译原理与微内核设计契约（供框架贡献者与深度定制者查阅）。
 
 ## 本地开发与测试

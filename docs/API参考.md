@@ -427,7 +427,7 @@ except WiringError as exc:
 
 任何同步或异步 `@node` 都可以直接返回一个新组装的 `Flow`（例如 Agent 根据模型输出动态决定后续要调哪些工具）。运行时会自动编译并内联执行该子流，将其结果作为该节点的最终输出（最大嵌套深度 64 层）。
 
-> **提示**：动态子流以空入口参数启动，请使用 `step(arg=...)` 把动态数据绑定到返回的子流上。
+> **提示**：动态子流以空入口参数启动，请使用 `step(arg=...)` 把动态数据绑定到返回的子流上。在追踪与中间件视角下，工厂节点产出 `Flow` 即完成该节点自身生命周期，随后运行器在 `/<node>/$sub/...` 路径下执行子流，并向子流节点透传由父流与子流确定性派生的组合 `topology_digest`。
 
 ```python
 from streamlet import Flow, node
@@ -485,21 +485,19 @@ class Runtime:
         default_executor: Executor | None = None,
         strict_tags: bool = False,
         extensions: Mapping[str, ExtensionHandler] | None = None,
-        resolve_value: ValueResolverFn | None = None,
     ) -> None: ...
 ```
 
 | 参数 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `concurrency` | `int \| None` | `None` | 单次运行内的最大并发上限（同时作用于并行分支、批量映射和叶子节点执行）；`None` 表示不限流。 |
-| `resources` | `Mapping[str, Any] \| None` | `None` | 注入给节点的共享资源字典（如数据库连接池、API 客户端、配置），在节点内通过 `current_flow().resource(key)` 读取。 |
+| `resources` | `Mapping[str, Any] \| None` | `None` | 进程内本地依赖注入资源字典（如数据库连接池、锁、API 客户端），在本地节点内通过 `current_flow().resource(key)` 读取。跨进程序列化 `NodeCall` 时会默认剥离为 `EMPTY_MAP`，远端 Worker 按需由远端执行器自行注入本地资源。 |
 | `validate` | `bool \| None` | `None`（等价 `True`） | 是否启用默认的 Pydantic 输入/输出类型校验；不能与 `middlewares` 或自定义 `runner` 同时显式传入（否则抛 `WiringError`）。 |
 | `middlewares` | `Sequence[Middleware] \| None` | `None` | 完全自定义中间件栈（从外到内执行）；传 `()` 可清空全部中间件；推荐用 `default_middlewares(outer=..., attempt=...)` 在默认栈基础上增删。 |
 | `executors` | `Sequence[Executor]` | `()` | 按 `@node(tags=...)` 路由的扩展执行器列表（详见[插件开发指南](插件开发指南.md)）。 |
 | `default_executor` | `Executor \| None` | `LocalExecutor()` | 无标签节点或未命中特定执行器时的兜底执行器。 |
 | `strict_tags` | `bool` | `False` | 设为 `True` 时，带 `tags` 的节点若找不到匹配的 `Executor` 立即抛 `WiringError`，不回退到 `default_executor`。 |
 | `extensions` | `Mapping[str, ExtensionHandler] \| None` | `None` | 自定义 `ext(kind, ...)` 扩展原语的解释器映射。 |
-| `resolve_value` | `ValueResolverFn \| None` | `None` | 边界值解析异步钩子（用于把远端对象句柄在 `Route`/`Map`/`Loop` 判定或最终返回前自动拉取为真实值）。 |
 | `runner` | `FlowRunner \| None` | `None` | 接管整图执行的自定义运行器（不能与上述本地选项同时传入）。 |
 
 ### 3.3 `with rt:`、`rt.with_(...)` 与 `execute()` / `aexecute()`
@@ -615,15 +613,15 @@ class RetryPolicy:
 
 默认中间件执行顺序由 `default_middlewares(outer=(), attempt=(), *, validate=True)` 构建，从外到内依次为：
 
-`(*outer, RetryMiddleware(), [PydanticValidationMiddleware()], *attempt, TimeoutMiddleware())`
+`(*outer, RetryMiddleware(), *attempt, [PydanticValidationMiddleware()], TimeoutMiddleware())`
 
 | 内置组件（导入自 `streamlet.local` / `streamlet.validation`） | 作用 |
 |---|---|
-| `default_middlewares(outer=(), attempt=(), *, validate=True)` | 构建默认中间件栈，可方便地往重试环外层（`outer`）或单次尝试内层（`attempt`）插入自定义中间件。 |
+| `default_middlewares(outer=(), attempt=(), *, validate=True)` | 构建默认中间件栈，可方便地往重试环外层（`outer`）或单次尝试内层（`attempt`）插入自定义中间件；`attempt` 层包裹完整的单次入参校验、执行、超时与出参校验。 |
 | `RetryMiddleware()` | 执行节点 `RetryPolicy`，管理重试次数、指数退避、总时长和 `flow_timeout` 预算。 |
-| `PydanticValidationMiddleware(*, validate_outputs=True, skip_value=None)` | 校验并转换节点入参/出参（仅关键字参数）；`skip_value` 可跳过特定句柄对象。 |
+| `PydanticValidationMiddleware(*, validate_outputs=True)` | 校验并转换节点入参/出参（仅关键字参数）。 |
 | `TimeoutMiddleware()` | 执行单次尝试超时（`timeout`）并协作设置取消信号；不吞没业务代码自己抛出的 `TimeoutError`。 |
-| `LoggingMiddleware(logger_name="streamlet", level=logging.INFO)` | 用标准库 `logging` 记录每个节点的开始、完成耗时、挂起、取消或失败日志（按需放进 `outer` 或 `attempt`）。 |
+| `LoggingMiddleware(logger_name="streamlet", level=logging.INFO)` | 用标准库 `logging` 记录每个节点的开始、完成耗时、挂起、取消或失败日志（放进 `outer` 记录整节点生命周期，放进 `attempt` 可观测含校验失败在内的每次尝试）。 |
 
 ```python
 import logging
@@ -725,16 +723,16 @@ else:
 
 ## 6. 扩展与自定义插件入口
 
-如果你需要编写追踪/缓存中间件、多进程/GPU 执行器、零拷贝对象桥接、外部编排器适配、自定义导出器或扩展语法原语，请按需从以下进阶模块导入，并参考 **[插件开发指南](插件开发指南.md)** 中的完整实战示例：
+如果你需要编写追踪/缓存中间件、多进程/GPU 执行器、外部编排器适配、自定义导出器或扩展语法原语，请按需从以下进阶模块导入，并参考 **[插件开发指南](插件开发指南.md)** 中的完整实战示例：
 
 | 模块 | 主要公开导出 | 典型用途 |
 |---|---|---|
 | `streamlet.spi` | `Middleware`、`Executor`、`FlowRunner`、`FlowCompiler`、`ExtensionHandler`、`NodeCall`、`ExtensionContext`、`run_node_callable`、`run_node_callable_sync`、`dumps`、`loads`、`use_flow_context` | 编写各类插件与跨进程序列化 |
 | `streamlet.local` | `LocalRunner`、`LocalExecutor`、`default_middlewares`、`RetryMiddleware`、`TimeoutMiddleware`、`LoggingMiddleware` | 定制本地运行器、编排中间件栈 |
-| `streamlet.validation` | `PydanticValidationMiddleware`、`validate_value`、`get_type_adapter`、`clear_adapter_cache` | 定制校验跳过规则（如句柄）或复用校验器 |
+| `streamlet.validation` | `PydanticValidationMiddleware`、`validate_value`、`get_type_adapter`、`clear_adapter_cache` | 定制校验开关或复用 Pydantic 校验器 |
 | `streamlet.dsl` | `ext`（以及顶层已导出的 `node`、`Flow`、`Node`、`par`、`named`、`safe`、`loop`） | 构造自定义扩展原语 |
 | `streamlet.compiler` | `CompiledFlow`、`PipeMode`、`ResolvedRef`、`compile_flow`、`to_static_path` | 编写整图运行器或静态编译导出器 |
-| `streamlet.ir` | `Expr`（11 种 IR 节点）、`NodeSpec`、`walk_expr`、`iter_children_with_segments`、`topology_digest`、`format_step_path`、`parse_step_path` | 遍历流程语法树、计算拓扑指纹与规范路径 |
+| `streamlet.ir` | `Expr`（11 种 IR 节点）、`NodeSpec`、`walk_expr`、`iter_children_with_segments`、`topology_digest`、`default_flow_name`、`format_step_path`、`parse_step_path` | 遍历流程语法树、计算拓扑指纹与规范路径 |
 | `streamlet.mermaid` | `MermaidCompiler`、`render_mermaid` | 复用或参考内置 Mermaid 导出器 |
 | `streamlet.runtime` | `Runtime`、`current_runtime` | 读取或管理当前上下文运行时 |
 | `streamlet.exceptions` | 全部 8 个框架异常 + `FlowControlSignal` | 精确捕获异常或编写挂起控制流插件 |

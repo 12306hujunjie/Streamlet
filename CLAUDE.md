@@ -42,16 +42,16 @@ uv build                                          # 验证打包（提交前清�
 | `ir.py` | `EMPTY_MAP`/`freeze_mapping`（基于 `immutables.Map`）、11 冻结 AST（含 `ExtExpr`）、`NodeSpec`、`RetryPolicy`、`OutputRef`、`Error`、`extract_subflow_expr`、`iter_children_with_segments`、双射 `StepPath`、`topology_digest`、`walk_expr` |
 | `compiler.py` | 进程无关 `CompiledFlow`（`immutables.Map` 纯 `StepPath` 索引、`tags` 派生 `@property`）、`PipeMode`、`ResolvedRef`、`compile_flow()`、`to_static_path()` |
 | `spi.py` | 5 个正交 SPI 协议（`FlowRunner`、`FlowCompiler`、`Executor`、`Middleware`、`ExtensionHandler`）、`FlowContext`/`NodeContext`/`current_flow()`、`NodeCall`、`ExtensionContext`、`Result`、`ErrorRecord`、`dumps`/`loads`、`run_node_callable[_sync]` |
-| `validation.py` | 内置 Pydantic v2 中间件：`PydanticValidationMiddleware`（支持 `skip_value` 回调、跳过动态子流与 PEP 563 一次性告警）、`validate_value`、`get_type_adapter`、`clear_adapter_cache` |
-| `local.py` | 默认 `anyio` 本地执行套件：`LocalRunner`（含可选单函数 `resolve_value` 边界钩子与动态子流）、`LocalExecutor`、`TimeoutMiddleware`、`RetryMiddleware`、`LoggingMiddleware`、`default_middlewares()` |
-| `runtime.py` | 极薄不可变 `Runtime` 门面（托管 `FlowRunner` 或便捷构造 `LocalRunner`，`with_()`、`with rt:`、`anyio.run` 同步桥、有界并发重入守卫）与 `current_runtime()` |
+| `validation.py` | 内置 Pydantic v2 中间件：`PydanticValidationMiddleware`（跳过动态子流与 PEP 563 一次性告警）、`validate_value`、`get_type_adapter`、`clear_adapter_cache` |
+| `local.py` | 默认 `anyio` 本地执行套件：`LocalRunner`（含有界并发重入守卫与动态子流组合指纹）、`LocalExecutor`、`TimeoutMiddleware`、`RetryMiddleware`、`LoggingMiddleware`、`default_middlewares()` |
+| `runtime.py` | 极薄不可变 `Runtime` 门面（托管 `FlowRunner` 或便捷构造 `LocalRunner`，`with_()`、`with rt:`、`anyio.run` 同步桥、提前物化默认 `run_id`/`flow_name`）与 `current_runtime()` |
 | `mermaid.py` | `MermaidCompiler`（`FlowCompiler[str]`）与 `render_mermaid()` |
 | `dsl.py` | 声明式 DSL：`@node`、`Node[P, R]`、`Flow[OutT]`、`par`、`named`、`safe`、`loop`、`ext` |
 | `__init__.py` | 纯重导出层，维护精确 15 个顶层公开符号 |
 
 ## 关键运行时不变式
 
-- **显式单一有序中间件列表**：默认开箱 `default_middlewares(outer=(), attempt=(), *, validate=True)` 顺序为 `(*outer, RetryMiddleware(), [PydanticValidationMiddleware()], *attempt, TimeoutMiddleware())`。用户传入 `middlewares=[...]` 完全接管，传入 `validate=False` 可关闭默认 Pydantic 校验。
+- **显式单一有序中间件列表**：默认开箱 `default_middlewares(outer=(), attempt=(), *, validate=True)` 顺序为 `(*outer, RetryMiddleware(), *attempt, [PydanticValidationMiddleware()], TimeoutMiddleware())`。用户传入 `middlewares=[...]` 完全接管，传入 `validate=False` 可关闭默认 Pydantic 校验。
 - **统一可观测性**：取消 `Observer` 协议与事件 DTO；节点级可观测性统一由 `Middleware` 承担（支持 OpenTelemetry `with span:` 上下文传播及内置 `LoggingMiddleware`），流级可观测性由标准 Python 组合包装 `LocalRunner` 的 `FlowRunner` 承担。
 - **故障与控制流边界**：`Catch`/`RetryPolicy` 拒绝非 `Exception` 的 `BaseException`；`FlowControlSignal(BaseException)` 绕过 `Catch`/`Safe`/`RetryMiddleware` 且在 `Par`/`Map` `anyio` 任务组中优先解包穿透；`anyio.fail_after` 通过 `scope.cancelled_caught` 精确区分框架超时与业务自身 `TimeoutError`。
 - **外部组合**：Tier 1 `FlowRunner` 直接用标准 Python 组合包装 `LocalRunner`；向 `Runtime(runner=...)` 混传本地参数立即抛 `WiringError`。

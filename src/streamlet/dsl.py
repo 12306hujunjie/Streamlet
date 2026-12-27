@@ -21,7 +21,7 @@ from streamlet import ir
 from streamlet.compiler import CompiledFlow, compile_flow
 from streamlet.exceptions import WiringError
 from streamlet.ir import EMPTY_MAP, Expr, NodeSpec, OutputRef, RetryPolicy
-from streamlet.mermaid import render_mermaid
+from streamlet.mermaid import MermaidDirection, render_mermaid
 from streamlet.runtime import current_runtime
 from streamlet.spi import Result
 
@@ -179,7 +179,7 @@ class Flow(Generic[OutT_co]):
         """Statically compile and validate this flow into a :class:`CompiledFlow`."""
         return compile_flow(self._expr)
 
-    def to_mermaid(self, *, direction: str = "LR") -> str:
+    def to_mermaid(self, *, direction: MermaidDirection = "LR") -> str:
         """Render this workflow as a deterministic Mermaid flowchart."""
         return render_mermaid(self._expr, direction=direction)
 
@@ -496,7 +496,9 @@ def par(
 
 
 @overload
-def par(*branches: Flow[Any] | list[Any]) -> Flow[tuple[Any, ...]]: ...
+def par(
+    b1: Flow[Any] | list[Any], /, *branches: Flow[Any] | list[Any]
+) -> Flow[tuple[Any, ...]]: ...
 
 
 def par(*branches: Flow[Any] | list[Any]) -> Flow[tuple[Any, ...]]:
@@ -525,8 +527,16 @@ def each(
 def route(
     branches: Mapping[Any, Flow[OutT]],
     *,
-    default: Flow[OutT] | None = None,
+    default: None = None,
 ) -> Flow[OutT]: ...
+
+
+@overload
+def route(
+    branches: Mapping[Any, Flow[OutT]],
+    *,
+    default: Flow[_AltT] | None,
+) -> Flow[OutT | _AltT]: ...
 
 
 @overload
@@ -574,7 +584,10 @@ def safe(target: Flow[Any] | list[Any]) -> Flow[Result[Any]]:
 
 @overload
 def loop(
-    body: Flow[OutT], *, until: Callable[[Any], Any] | None = None, max_steps: int = 100
+    body: Flow[OutT],
+    *,
+    until: Callable[[OutT], Any] | None = None,
+    max_steps: int = 100,
 ) -> Flow[OutT]: ...
 
 

@@ -269,8 +269,8 @@ assert bad.error.matches(InputValidationError)
 def route(
     branches: Mapping[Any, Flow[OutT]],
     *,
-    default: Flow[OutT] | None = None,
-) -> Flow[OutT]: ...
+    default: Flow[_AltT] | None = None,
+) -> Flow[OutT | _AltT]: ...
 ```
 
 - `route({k1: b1, k2: b2}, default=default_branch)` 是强类型一等组合子（返回 `Flow[OutT]`），支持独立 `.run()`/`.arun()` 及任意组合；`upstream >> {k1: b1, k2: b2, ...: default_branch}` 是等价的字典简写语法糖。
@@ -387,7 +387,10 @@ assert resilient.run("ok") == "data:ok"
 | `.message` | `str` | 异常消息文本。 |
 | `.retryable` | `bool` | 是否可重试标记。 |
 | `.cause` | `ErrorRecord \| None` | 原始根因异常快照（如有）。 |
-| `.matches(*exc_types)` | `(*type[BaseException]) -> bool` | 判断该异常或其父类是否匹配给定异常类型。 |
+| `.node_name` | `str \| None` | 触发该异常的节点名（若异常附带 `node_name`）。 |
+| `.step_path` | `str \| None` | 触发该异常的规范路径（如 `RoutingError` 或 `FlowControlSignal` 附带的 `step_path`）。 |
+| `.sub_errors` | `tuple[ErrorRecord, ...]` | 当原异常为 `ExceptionGroup` / `BaseExceptionGroup` 时展开的所有叶子异常快照元组；普通异常为空元组 `()`。 |
+| `.matches(*exc_types)` | `(*type[BaseException]) -> bool` | 判断该异常自身或其父类（`type_mro`）是否匹配给定异常类型；若 `.sub_errors` 非空，当所有子异常均匹配给定异常类型时也返回 `True`。 |
 
 ```python
 from streamlet import Result, node, safe
@@ -413,7 +416,7 @@ assert err_res.error.matches(ZeroDivisionError, ArithmeticError)
 def loop(
     body: Flow[OutT] | list,
     *,
-    until: Callable[[Any], Any] | None = None,
+    until: Callable[[OutT], Any] | None = None,
     max_steps: int = 100,
 ) -> Flow[OutT]: ...
 ```
@@ -717,8 +720,8 @@ ans = rt.run(structured_call, "200")
 assert isinstance(ans, Answer) and ans.code == 200 and tries == 2
 
 # 单节点豁免校验或全局关闭校验
-assert rt.run(raw_passthrough, "not-checked") == "not-checked"  # type: ignore[arg-type]
-assert Runtime(validate=False).run(structured_call, "300") == {"code": "300"}
+assert rt.run(raw_passthrough, "not-checked") == "not-checked"  # type: ignore[comparison-overlap]
+assert Runtime(validate=False).run(structured_call, "300") == {"code": "300"}  # type: ignore[comparison-overlap]
 ```
 
 ---
@@ -758,7 +761,7 @@ async def slow_node() -> str:
 
 
 # 1. 入参校验失败会被 safe() 捕获，而不会被重试
-bad_in = safe(need_int).run("abc")  # type: ignore[arg-type]
+bad_in = safe(need_int).run("abc")
 assert not bad_in.ok and bad_in.error is not None
 assert bad_in.error.matches(InputValidationError)
 
@@ -784,12 +787,12 @@ else:
 
 | 模块 | 主要公开导出 | 典型用途 |
 |---|---|---|
-| `streamlet.spi` | `Middleware`、`Executor`、`FlowRunner`、`FlowCompiler`、`ExtensionHandler`、`NodeCall`、`ExtensionContext`、`NO_PIPE`、`run_node_callable`、`run_node_callable_sync`、`dumps`、`loads`、`use_flow_context` | 编写各类插件与跨进程序列化 |
+| `streamlet.spi` | `Middleware`、`Executor`、`FlowRunner`、`FlowCompiler`、`ExtensionHandler`、`NextCall`、`NodeCall`、`ExtensionContext`、`NO_PIPE`、`run_node_callable`、`run_node_callable_sync`、`dumps`、`loads`、`use_flow_context` | 编写各类插件与跨进程序列化 |
 | `streamlet.local` | `LocalRunner`、`LocalExecutor`、`default_middlewares`、`RetryMiddleware`、`TimeoutMiddleware`、`LoggingMiddleware` | 定制本地运行器、编排中间件栈 |
 | `streamlet.validation` | `PydanticValidationMiddleware`、`validate_value`、`get_type_adapter`、`clear_adapter_cache` | 定制校验开关或复用 Pydantic 校验器 |
 | `streamlet.dsl` | `ext`（以及顶层已导出的 `node`、`Flow`、`Node`、`par`、`each`、`route`、`named`、`safe`、`loop`） | 构造自定义扩展原语 |
 | `streamlet.compiler` | `CompiledFlow`、`PipeMode`、`ResolvedRef`、`compile_flow`、`to_static_path` | 编写整图运行器或静态编译导出器 |
-| `streamlet.ir` | `Expr`（11 种 IR 节点）、`NodeSpec`、`walk_expr`、`iter_children_with_segments`、`topology_digest`、`default_flow_name`、`format_step_path`、`parse_step_path` | 遍历流程语法树、计算拓扑指纹与规范路径 |
+| `streamlet.ir` | `EMPTY_MAP`、`Expr`（11 种 IR 节点）、`NodeSpec`、`walk_expr`、`iter_children_with_segments`、`topology_digest`、`default_flow_name`、`format_step_path`、`parse_step_path` | 遍历流程语法树、计算拓扑指纹与规范路径 |
 | `streamlet.mermaid` | `MermaidCompiler`、`render_mermaid` | 复用或参考内置 Mermaid 导出器 |
 | `streamlet.runtime` | `Runtime`、`current_runtime` | 读取或管理当前上下文运行时 |
 | `streamlet.exceptions` | 全部 9 个框架异常 + `FlowControlSignal` | 精确捕获异常或编写挂起控制流插件 |

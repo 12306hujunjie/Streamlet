@@ -4,26 +4,26 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Final, TypeAlias
+from typing import Any, Final, Literal, TypeAlias, cast, get_args
 
 from streamlet import ir
 from streamlet.compiler import CompiledFlow
 from streamlet.exceptions import WiringError
 from streamlet.ir import Expr
 
-__all__ = ["MermaidCompiler", "render_mermaid"]
+__all__ = ["MermaidCompiler", "MermaidDirection", "render_mermaid"]
+
+MermaidDirection: TypeAlias = Literal["LR", "RL", "TB", "TD", "BT"]
+_VALID_DIRECTIONS: Final[frozenset[str]] = frozenset(get_args(MermaidDirection))
 
 
-_VALID_DIRECTIONS: Final[frozenset[str]] = frozenset({"LR", "RL", "TB", "TD", "BT"})
-
-
-def _validate_direction(direction: str) -> str:
+def _validate_direction(direction: str) -> MermaidDirection:
     if direction not in _VALID_DIRECTIONS:
         options = sorted(_VALID_DIRECTIONS)
         raise WiringError(
             f"Unsupported Mermaid direction {direction!r}; expected {options}"
         )
-    return direction
+    return cast(MermaidDirection, direction)
 
 
 def _escape_label(text: str) -> str:
@@ -207,7 +207,7 @@ def _render_expr(expr: Expr, builder: _DiagramBuilder) -> _Endpoints:
     return _RENDERERS[type(expr)](expr, builder)
 
 
-def render_mermaid(target: Any, *, direction: str = "LR") -> str:
+def render_mermaid(target: Any, *, direction: MermaidDirection = "LR") -> str:
     """Render a Flow, AST :data:`Expr`, or :class:`CompiledFlow` into Mermaid."""
     valid_direction = _validate_direction(direction)
     expr = (
@@ -227,7 +227,7 @@ def render_mermaid(target: Any, *, direction: str = "LR") -> str:
 class MermaidCompiler:
     """Built-in Tier-1 :class:`FlowCompiler` rendering flows as Mermaid text."""
 
-    def __init__(self, *, direction: str = "LR") -> None:
+    def __init__(self, *, direction: MermaidDirection = "LR") -> None:
         self._direction = _validate_direction(direction)
 
     def compile(self, compiled: CompiledFlow) -> str:

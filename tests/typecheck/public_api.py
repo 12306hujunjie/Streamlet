@@ -39,7 +39,7 @@ from streamlet.local import (
     TimeoutMiddleware,
     default_middlewares,
 )
-from streamlet.mermaid import MermaidCompiler
+from streamlet.mermaid import MermaidCompiler, MermaidDirection, render_mermaid
 from streamlet.spi import (
     NO_PIPE,
     Executor,
@@ -133,8 +133,14 @@ async def check_dsl_inference() -> None:
     assert_type(f_safe, Flow[Result[str]])
     assert_type(f_safe.run(1), Result[str])
 
-    f_loop = loop(inc, max_steps=3)
+    f_loop = loop(inc, until=lambda v: v.bit_length() > 3, max_steps=3)
     assert_type(f_loop, Flow[int])
+
+    # MermaidDirection literal SSOT across Flow.to_mermaid / render_mermaid / Compiler
+    direction: MermaidDirection = "TD"
+    assert_type(f_seq.to_mermaid(direction=direction), str)
+    assert_type(render_mermaid(f_seq, direction="RL"), str)
+    assert_type(MermaidCompiler(direction="BT"), MermaidCompiler)
 
     f_par1 = par(inc)
     assert_type(f_par1, Flow[tuple[int]])
@@ -160,6 +166,11 @@ async def check_dsl_inference() -> None:
     assert_type(f_route.run("a"), int)
     f_route_no_def = route({"a": inc, "b": inc})
     assert_type(f_route_no_def, Flow[int])
+    f_route_hetero = route({"a": inc}, default=to_str)
+    assert_type(f_route_hetero, Flow[int | str])
+    maybe_default: Flow[str] | None = to_str
+    f_route_opt_def = route({"a": inc}, default=maybe_default)
+    assert_type(f_route_opt_def, Flow[int | str])
     mixed_branches: dict[str, Flow[int | str]] = {"a": inc, "b": to_str}
     f_route_union = route(mixed_branches)
     assert_type(f_route_union, Flow[int | str])
@@ -265,4 +276,16 @@ def check_spi_conformance() -> None:
     assert_type(rt_custom.runner, FlowRunner)
     rt_pos = Runtime(wrapped)
     assert_type(rt_pos.runner, FlowRunner)
+    assert_type(rt.with_(runner=wrapped), Runtime)
     del runner, compiler
+
+
+def check_negative_type_guards() -> None:
+    rt = Runtime()
+    rt.with_(runner=None)  # type: ignore[call-overload]
+    rt.with_(runner=LocalRunner(), concurrency=2)  # type: ignore[call-overload]
+    par()  # type: ignore[call-overload]
+    inc.to_mermaid(direction="INVALID")  # type: ignore[arg-type]
+    render_mermaid(inc, direction="BAD")  # type: ignore[arg-type]
+    MermaidCompiler(direction="NOPE")  # type: ignore[arg-type]
+    loop(inc, until=lambda v: v.upper())  # type: ignore[attr-defined]

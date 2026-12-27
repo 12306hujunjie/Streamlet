@@ -61,6 +61,12 @@ def _run_sync(func: Callable[[], Awaitable[Any]]) -> Any:
     return anyio.run(func)
 
 
+def _validate_runner(runner: Any) -> spi.FlowRunner:
+    if not isinstance(runner, spi.FlowRunner):
+        raise TypeError("runner must implement FlowRunner")
+    return runner
+
+
 def _has_local_init_options(
     *,
     default_executor: spi.Executor | None,
@@ -196,9 +202,7 @@ class Runtime:
                     "Cannot combine custom FlowRunner with LocalRunner options; "
                     "wrap LocalRunner directly in your FlowRunner instead"
                 )
-            if not isinstance(runner, spi.FlowRunner):
-                raise TypeError("runner must implement FlowRunner")
-            object.__setattr__(self, "_runner", runner)
+            object.__setattr__(self, "_runner", _validate_runner(runner))
             return
 
         if middlewares is not None and validate is not None:
@@ -284,6 +288,23 @@ class Runtime:
             return self._runner.strict_tags
         return False
 
+    @overload
+    def with_(self, *, runner: spi.FlowRunner) -> Runtime: ...
+
+    @overload
+    def with_(
+        self,
+        *,
+        default_executor: spi.Executor | None | EllipsisType = ...,
+        executors: Sequence[spi.Executor] | EllipsisType = ...,
+        middlewares: Sequence[spi.Middleware] | EllipsisType = ...,
+        resources: Mapping[str, Any] | None | EllipsisType = ...,
+        extensions: Mapping[str, spi.ExtensionHandler] | None | EllipsisType = ...,
+        concurrency: int | None | EllipsisType = ...,
+        strict_tags: bool | EllipsisType = ...,
+        validate: bool | EllipsisType = ...,
+    ) -> Runtime: ...
+
     def with_(
         self,
         *,
@@ -317,7 +338,7 @@ class Runtime:
                 raise WiringError(
                     "Cannot combine runner with LocalRunner overrides in with_()"
                 )
-            return Runtime(runner=runner)
+            return Runtime(runner=_validate_runner(runner))
         if not updates:
             return self
         if not isinstance(self._runner, LocalRunner):

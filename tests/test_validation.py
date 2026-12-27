@@ -514,3 +514,71 @@ def test_warned_unresolvable_cache_is_bounded_and_thread_safe() -> None:
     assert len(validation._WARNED_UNRESOLVABLE) == validation._ADAPTER_CACHE_SIZE
     clear_adapter_cache()
     assert len(validation._WARNED_UNRESOLVABLE) == 0
+
+
+def test_unhashable_annotated_unannotated_param_and_forward_ref() -> None:
+    from typing import ForwardRef
+
+    # 1. Unhashable Annotated metadata triggers uncached TypeAdapter build path
+    unhashable_ann = Annotated[int, {"meta": 1}]
+    assert validate_value("42", unhashable_ann) == 42
+    with pytest.raises(InputValidationError):
+        validate_value("not-int", unhashable_ann)
+
+    @node
+    def takes_unhashable(x: Annotated[int, {"meta": 1}]) -> int:
+        return x + 1
+
+    rt = Runtime()
+    assert rt.run(takes_unhashable, "9") == 10
+    with pytest.raises(InputValidationError):
+        rt.run(takes_unhashable, "bad")
+
+    # 2. Unannotated parameter is skipped while annotated sibling is validated
+    @node
+    def mixed_ann(raw, count: int) -> tuple[Any, int]:  # type: ignore[no-untyped-def]
+        return raw, count
+
+    sentinel = object()
+    assert rt.run(mixed_ann, sentinel, "5") == (sentinel, 5)
+    with pytest.raises(InputValidationError):
+        rt.run(mixed_ann, sentinel, "bad")
+
+    # 3. Explicit ForwardRef annotation resolution (resolvable and unresolvable)
+    import inspect
+
+    def f_ref(x: Any) -> Any:
+        return x
+
+    f_ref.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
+        parameters=[
+            inspect.Parameter(
+                "x",
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                annotation=ForwardRef("int"),
+            )
+        ],
+        return_annotation=ForwardRef("int"),
+    )
+    assert rt.run(node(name="f_ref")(f_ref), "17") == 17
+    with pytest.raises(InputValidationError):
+        rt.run(node(name="f_ref_bad")(f_ref), "bad")
+
+    clear_adapter_cache()
+
+    def f_missing(x: Any) -> Any:
+        return x
+
+    f_missing.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
+        parameters=[
+            inspect.Parameter(
+                "x",
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                annotation=ForwardRef("DefinitelyMissingSymbol"),
+            )
+        ]
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert rt.run(node(name="f_missing")(f_missing), "opaque") == "opaque"
+    assert any(issubclass(w.category, RuntimeWarning) for w in caught)

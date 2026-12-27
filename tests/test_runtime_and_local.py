@@ -180,6 +180,10 @@ def test_runtime_immutability_with_context_and_reentry_guard() -> None:
     ]
     new_runner = LocalRunner()
     assert rt1.with_(runner=new_runner).runner is new_runner
+    with pytest.raises(TypeError, match="runner must implement FlowRunner"):
+        rt1.with_(runner=None)  # type: ignore[call-overload]
+    with pytest.raises(WiringError, match="Cannot combine runner"):
+        rt1.with_(runner=None, concurrency=2)  # type: ignore[call-overload]
 
     # L-4: Executor returning list for tags raises TypeError at construction time
     class BadTagExecutor:

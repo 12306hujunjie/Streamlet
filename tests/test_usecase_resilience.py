@@ -1,0 +1,929 @@
+"""User usecase tests: error handling, retries, timeouts, and cancellation."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+import sys
+import threading
+import time
+from dataclasses import replace
+from typing import Any
+
+import anyio
+import anyio.lowlevel
+import pytest
+
+from streamlet import (
+    Error,
+    ErrorRecord,
+    Result,
+    RetryPolicy,
+    Runtime,
+    StreamletError,
+    WiringError,
+    current_flow,
+    node,
+    par,
+    safe,
+)
+from streamlet.dsl import ext
+from streamlet.exceptions import (
+    FlowControlSignal,
+    FlowTimeoutError,
+    InputValidationError,
+    NodeTimeoutError,
+    OutputValidationError,
+    RetryExhaustedError,
+    RoutingError,
+    SyncAwaitableError,
+)
+from streamlet.local import LoggingMiddleware, default_middlewares
+from streamlet.mermaid import render_mermaid
+from streamlet.spi import NextCall, NodeCall
+from tests.conftest import ExcGroup
+
+
+def test_exception_hierarchy_and_retryable_defaults() -> None:
+    assert StreamletError("e").retryable is False
+    assert StreamletError("e", retryable=True).retryable is True
+    assert WiringError("w").retryable is False
+    assert InputValidationError("i").retryable is False
+    assert OutputValidationError("o").retryable is False
+    assert RoutingError("rt").retryable is False
+    assert RoutingError("rt", step_path="/s1/$route").step_path == "/s1/$route"
+    assert isinstance(RoutingError("rt"), StreamletError)
+    assert NodeTimeoutError("t", timeout_seconds=1.5).retryable is True
+    assert isinstance(NodeTimeoutError("t"), TimeoutError)
+    assert FlowTimeoutError("ft", timeout_seconds=5.0).retryable is False
+    assert isinstance(FlowTimeoutError("ft"), TimeoutError)
+    assert RetryExhaustedError("r").retryable is False
+    assert SyncAwaitableError("s").retryable is False
+    assert isinstance(SyncAwaitableError("s"), TypeError)
+    assert issubclass(FlowControlSignal, BaseException)
+    assert not issubclass(FlowControlSignal, Exception)
+
+
+def test_error_record_cause_chain_cycle_guard_and_sub_errors() -> None:
+    root = KeyError("missing")
+    wrapper = RuntimeError("outer")
+    wrapper.__cause__ = root
+    rec = ErrorRecord.from_exception(wrapper)
+    assert rec.matches(RuntimeError, Exception)
+    assert not rec.matches()
+    assert not rec.matches(ValueError)
+    assert rec.cause is not None and rec.cause.matches(KeyError, LookupError)
+
+    with pytest.raises(TypeError, match="BaseException subclasses"):
+        rec.matches("ValueError")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="BaseException subclasses"):
+        rec.matches(ValueError, int)  # type: ignore[arg-type]
+
+    try:
+        try:
+            raise ValueError("inner")
+        except ValueError:
+            raise RuntimeError("ctx")  # noqa: B904
+    except RuntimeError as err:
+        rec_ctx = ErrorRecord.from_exception(err)
+        assert rec_ctx.cause is not None and rec_ctx.cause.matches(ValueError)
+
+    try:
+        try:
+            raise ValueError("suppressed")
+        except ValueError:
+            raise RuntimeError("clean") from None
+    except RuntimeError as err:
+        assert ErrorRecord.from_exception(err).cause is None
+
+    rerr = RetryExhaustedError("x", attempts=2, last_exception=ValueError("v"))
+    rerr.__cause__ = None
+    rec_r = ErrorRecord.from_exception(rerr)
+    assert rec_r.cause is not None and rec_r.cause.matches(ValueError)
+
+    e1 = ValueError("a")
+    e2 = ValueError("b")
+    e1.__cause__ = e2
+    e2.__cause__ = e1
+    rec_cyc = ErrorRecord.from_exception(e1)
+    assert rec_cyc.cause is not None and rec_cyc.cause.cause is None
+
+    class CyclicGroup(Exception):
+        def __init__(self) -> None:
+            super().__init__("cyclic")
+            self.exceptions: tuple[BaseException, ...] = ()
+
+    g1 = CyclicGroup()
+    g2 = CyclicGroup()
+    g1.exceptions = (g2, ValueError("leaf"))
+    g2.exceptions = (g1,)
+    rec_cyc_grp = ErrorRecord.from_exception(g1)
+    assert len(rec_cyc_grp.sub_errors) == 1
+    assert rec_cyc_grp.sub_errors[0].matches(ValueError)
+
+    eg_blocked = ExcGroup("eg", [ValueError("ok"), InputValidationError("bad-in")])
+    rec_blocked = ErrorRecord.from_exception(eg_blocked)
+    assert rec_blocked.retryable is False
+    assert len(rec_blocked.sub_errors) == 2
+    assert not rec_blocked.matches(ValueError)
+    assert rec_blocked.matches(ValueError, InputValidationError)
+
+    eg_same = ExcGroup("eg", [ValueError("v1"), ExcGroup("sub", [ValueError("v2")])])
+    rec_same = ErrorRecord.from_exception(eg_same)
+    assert rec_same.retryable is True
+    assert len(rec_same.sub_errors) == 2
+    assert rec_same.matches(ValueError)
+    assert rec_same.cause is not None
+
+    rec_sig = ErrorRecord.from_exception(
+        FlowControlSignal("wait", step_path="/x[hitl:a]")
+    )
+    assert rec_sig.retryable is False and rec_sig.step_path == "/x[hitl:a]"
+
+    rec_rt = ErrorRecord.from_exception(
+        RoutingError("no branch", step_path="/s1/$route")
+    )
+    assert rec_rt.retryable is False and rec_rt.step_path == "/s1/$route"
+    assert rec_rt.matches(RoutingError, StreamletError)
+
+
+def test_result_invariants_and_structured_unwrap() -> None:
+    ok = Result.success(42)
+    assert ok.ok and ok.unwrap() == 42
+
+    err = ErrorRecord.from_exception(ValueError("bad"))
+    fail = Result.failure(err)
+    assert not fail.ok
+    with pytest.raises(StreamletError, match="ValueError: bad"):
+        fail.unwrap()
+
+    err_empty = ErrorRecord("builtins.ValueError", ("builtins.Exception",), "")
+    with pytest.raises(StreamletError, match="builtins.ValueError"):
+        Result.failure(err_empty).unwrap()
+
+    in_err = InputValidationError("bad input", node_name="parse_step")
+    rec_in = ErrorRecord.from_exception(in_err)
+    assert rec_in.retryable is False and rec_in.node_name == "parse_step"
+    with pytest.raises(StreamletError) as unwrapped:
+        Result.failure(rec_in).unwrap()
+    assert unwrapped.value.node_name == "parse_step"
+    assert unwrapped.value.retryable is False
+    assert unwrapped.value.context == {"error": rec_in}
+
+    with pytest.raises(TypeError, match="ok must be a bool"):
+        Result(ok="false", value=1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="Result error must be ErrorRecord or None"):
+        Result(ok=False, error="not-a-record")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="cannot carry an error"):
+        Result(ok=True, value=1, error=err)
+    with pytest.raises(ValueError, match="must carry an ErrorRecord"):
+        Result(ok=False, value=None, error=None)
+    with pytest.raises(ValueError, match="cannot carry a value"):
+        Result(ok=False, value=1, error=err)
+
+
+def test_catch_tuple_keys_retry_cause_matching_and_safe_isolation() -> None:
+    @node
+    def ok_node(x: int) -> int:
+        return x
+
+    @node
+    def fail_val(x: int) -> int:
+        raise ValueError(f"bad:{x}")
+
+    @node
+    def fail_key(x: int) -> int:
+        raise KeyError(f"miss:{x}")
+
+    @node
+    def fb_step(x: int) -> int:
+        return x * 10
+
+    @node
+    def use_ref(val: int, prev: int, err: ErrorRecord) -> str:
+        return f"{val}+{prev}:{err.matches(ValueError, KeyError)}"
+
+    handler_flow = fb_step >> use_ref(prev=fb_step.out, err=Error)
+    rt = Runtime()
+    assert rt.run(ok_node | {(ValueError, KeyError): handler_flow}, 2) == 2
+    assert rt.run(fail_val | {(ValueError, KeyError): handler_flow}, 2) == "20+20:True"
+    assert rt.run(fail_key | {(ValueError, KeyError): handler_flow}, 3) == "30+30:True"
+    mmd = render_mermaid((ok_node | {(ValueError, KeyError): fb_step}).expr)
+    assert "ValueError, KeyError" in mmd and mmd.count("fb_step") == 1
+
+    with pytest.raises(ValueError, match="bad:1"):
+        rt.run(fail_val | {KeyError: fb_step}, 1)
+
+    @node(retry=RetryPolicy(max_attempts=2, backoff_s=0.0))
+    def flaky_val(x: int) -> int:
+        raise ValueError("exhaust-me")
+
+    @node
+    def on_val(x: int, err: ErrorRecord) -> str:
+        assert err.matches(RetryExhaustedError)
+        assert err.cause is not None and err.cause.matches(ValueError)
+        return f"caught:{x}"
+
+    @node
+    def on_any(x: int) -> str:
+        return f"any:{x}"
+
+    @node
+    def on_retry(x: int) -> str:
+        return f"retry:{x}"
+
+    assert (
+        rt.run(flaky_val | {ValueError: on_val(err=Error), Exception: on_any}, 5)
+        == "caught:5"
+    )
+    assert (
+        rt.run(
+            flaky_val | {RetryExhaustedError: on_retry, ValueError: on_val(err=Error)},
+            5,
+        )
+        == "retry:5"
+    )
+
+    res_fail: Result[int] = rt.run(safe(fail_val), 9)
+    assert (
+        not res_fail.ok
+        and res_fail.error is not None
+        and res_fail.error.matches(ValueError)
+    )
+
+
+def test_passthrough_errors_and_routing_map_isolation() -> None:
+    @node
+    def llm_classify(text: str) -> str:
+        return text
+
+    @node
+    def ok_vip() -> str:
+        return "vip-ok"
+
+    @node
+    def fb_route(text: str, err: ErrorRecord) -> str:
+        return f"fallback:{text}:{err.matches(RoutingError)}:{err.step_path}"
+
+    @node
+    def bad_src(val: Any) -> Any:
+        return val
+
+    @node
+    def inc(x: int) -> int:
+        return x + 1
+
+    @node
+    def fb_map(val: Any, err: ErrorRecord) -> str:
+        return f"map-err:{type(val).__name__}:{err.matches(InputValidationError)}"
+
+    @node
+    def raise_wiring() -> int:
+        raise WiringError("hard wire")
+
+    rt = Runtime()
+    route_flow = llm_classify >> {"vip": ok_vip}
+    safe_route = rt.run(safe(route_flow), "unknown")
+    assert not safe_route.ok and safe_route.error is not None
+    assert safe_route.error.matches(RoutingError)
+    assert safe_route.error.step_path == "/safe/s1/$route"
+    assert (
+        rt.run(route_flow | {RoutingError: fb_route(err=Error)}, "unknown")
+        == "fallback:unknown:True:/try/s1/$route"
+    )
+
+    map_flow = bad_src >> [inc, ...]
+    for invalid in (None, 42, "str", b"bytes", bytearray(b"b"), {"k": 1}):
+        safe_map = rt.run(safe(map_flow), invalid)
+        assert not safe_map.ok and safe_map.error is not None
+        assert safe_map.error.matches(InputValidationError)
+        assert (
+            rt.run(map_flow | {InputValidationError: fb_map(err=Error)}, invalid)
+            == f"map-err:{type(invalid).__name__}:True"
+        )
+
+    with pytest.raises(WiringError, match="hard wire"):
+        rt.run(safe(raise_wiring))
+    with pytest.raises(WiringError, match="hard wire"):
+        rt.run(raise_wiring | ok_vip)
+    with pytest.raises(WiringError, match="ExtensionHandler"):
+        rt.run(safe(ext("unregistered", "x")))
+
+    class SubWiringError(WiringError):
+        pass
+
+    for bad_exc in (WiringError, FlowTimeoutError, SubWiringError):
+        with pytest.raises(WiringError, match="passthrough"):
+            _ = inc | {bad_exc: inc}
+        with pytest.raises(WiringError, match="passthrough"):
+            _ = inc | {(ValueError, bad_exc): inc}
+
+
+def test_retry_policy_validation_should_retry_and_delay() -> None:
+    p = RetryPolicy(
+        max_attempts=3, backoff_s=0.1, backoff_factor=2.0, max_backoff_s=0.5, jitter=0.2
+    )
+    assert p.should_retry(ValueError("x")) is True
+    assert p.should_retry(WiringError("w")) is False
+    assert p.should_retry(InputValidationError("i")) is False
+    assert p.should_retry(OutputValidationError("o")) is False
+    assert p.should_retry(RoutingError("rt")) is False
+    assert p.should_retry(KeyboardInterrupt()) is False
+
+    class NonRetryErr(Exception):
+        retryable = False
+
+    class NonRetryGroup(ExcGroup):
+        retryable = False
+
+    assert p.should_retry(NonRetryErr("x")) is False
+    assert p.should_retry(ExcGroup("eg", [OutputValidationError("o")])) is False
+    assert (
+        p.should_retry(ExcGroup("eg", [ValueError("ok"), NonRetryErr("no")])) is False
+    )
+    assert p.should_retry(NonRetryGroup("ng", [ValueError("v")])) is False
+    assert (
+        p.should_retry(ExcGroup("outer", [NonRetryGroup("mid", [ValueError("v")])]))
+        is False
+    )
+    assert p.should_retry(ExcGroup("eg", [ValueError("ok")])) is True
+
+    p_out = RetryPolicy(retry_on=(OutputValidationError,))
+    assert p_out.should_retry(OutputValidationError("o")) is True
+    assert p_out.should_retry(StreamletError("s")) is False
+    assert p_out.should_retry(ExcGroup("eg", [OutputValidationError("o")])) is True
+
+    p_route = RetryPolicy(retry_on=(RoutingError,))
+    assert p_route.should_retry(RoutingError("r")) is True
+    assert (
+        RetryPolicy(retry_on=(StreamletError,)).should_retry(RoutingError("r")) is False
+    )
+
+    p_val = RetryPolicy(retry_on=(ValueError,))
+    assert (
+        p_val.should_retry(ExcGroup("eg", [ValueError("v1"), ValueError("v2")])) is True
+    )
+    assert (
+        p_val.should_retry(ExcGroup("eg", [ValueError("v1"), TypeError("t")])) is False
+    )
+
+    p_all = RetryPolicy(retry_on=(RetryExhaustedError, Exception))
+    assert p_all.should_retry(RetryExhaustedError("exhausted")) is False
+    for hard_err in (
+        WiringError("w"),
+        InputValidationError("i"),
+        FlowTimeoutError("ft"),
+        RetryExhaustedError("r"),
+        SyncAwaitableError("s"),
+    ):
+        assert p_all.should_retry(ExcGroup("eg", [ValueError("ok"), hard_err])) is False
+
+    assert 0.0 <= p.compute_delay(1) <= 0.5
+    assert 0.0 <= p.compute_delay(10000) <= 0.5
+    assert (
+        RetryPolicy(
+            backoff_s=1.0, backoff_factor=1e300, max_backoff_s=5.0
+        ).compute_delay(5)
+        == 5.0
+    )
+
+    rp_neg_zero = RetryPolicy(backoff_s=-0.0, max_backoff_s=-0.0, jitter=-0.0)
+    assert math.copysign(1.0, rp_neg_zero.backoff_s) == 1.0
+    assert math.copysign(1.0, rp_neg_zero.max_backoff_s) == 1.0
+    assert math.copysign(1.0, rp_neg_zero.jitter) == 1.0
+    assert rp_neg_zero.compute_delay(1) == 0.0
+    for bad_attempt in (0, -1, True, 1.5, "1"):
+        with pytest.raises((TypeError, ValueError)):
+            rp_neg_zero.compute_delay(bad_attempt)  # type: ignore[arg-type]
+
+    for bad_kwargs in (
+        {"max_attempts": 0},
+        {"max_attempts": True},
+        {"max_attempts": "2"},
+        {"backoff_s": -0.1},
+        {"backoff_s": float("nan")},
+        {"backoff_s": float("inf")},
+        {"backoff_s": 10**400},
+        {"backoff_s": False},
+        {"max_duration": 0.0},
+        {"backoff_factor": 0.5},
+        {"jitter": 1.5},
+        {"retry_on": ()},
+        {"retry_on": (KeyboardInterrupt,)},
+    ):
+        with pytest.raises((TypeError, ValueError)):
+            RetryPolicy(**bad_kwargs)  # type: ignore[arg-type]
+
+
+async def test_retry_budgets_backoff_and_single_attempt_passthrough() -> None:
+    @node(timeout=0.03, retry=RetryPolicy(max_attempts=2, backoff_s=0.0))
+    async def slow_async() -> int:
+        await asyncio.sleep(1.0)
+        return 1
+
+    with pytest.raises(RetryExhaustedError) as exc_info:
+        await Runtime().arun(slow_async)
+    assert isinstance(exc_info.value.__cause__, NodeTimeoutError)
+
+    @node(retry=RetryPolicy(max_attempts=5, backoff_s=0.05, max_duration=0.02))
+    def slow_backoff() -> int:
+        raise RuntimeError("boom")
+
+    with pytest.raises(RetryExhaustedError, match="max_duration"):
+        await Runtime().arun(slow_backoff)
+
+    @node(retry=RetryPolicy(max_attempts=5, backoff_s=1.0))
+    def long_backoff() -> int:
+        raise RuntimeError("boom")
+
+    with pytest.raises(FlowTimeoutError) as ft_backoff:
+        await Runtime().aexecute(long_backoff, flow_timeout=0.05)
+    assert ft_backoff.value.timeout_seconds == 0.05
+
+    @node(retry=RetryPolicy(max_attempts=1, backoff_s=0.0))
+    def single_attempt_fail() -> int:
+        raise ValueError("direct-err")
+
+    with pytest.raises(ValueError, match="direct-err"):
+        await Runtime().arun(single_attempt_fail)
+
+    backoff_tries = 0
+
+    @node(retry=RetryPolicy(max_attempts=2, backoff_s=0.01))
+    def recover_after_backoff() -> int:
+        nonlocal backoff_tries
+        backoff_tries += 1
+        if backoff_tries == 1:
+            raise RuntimeError("retry-sleep")
+        return 99
+
+    assert await Runtime().arun(recover_after_backoff) == 99
+    assert backoff_tries == 2
+
+    @node(timeout=0.01, retry=RetryPolicy(max_attempts=20, backoff_s=0.0))
+    async def retry_past_flow_deadline() -> int:
+        await asyncio.sleep(0.03)
+        return 1
+
+    with pytest.raises(FlowTimeoutError) as ft_reclamp:
+        await Runtime().aexecute(retry_past_flow_deadline, flow_timeout=0.05)
+    assert ft_reclamp.value.timeout_seconds == 0.05
+
+
+async def test_timeout_attribution_node_vs_flow_and_middleware_override() -> None:
+    seen_timeouts: list[float | None] = []
+    attempts = 0
+
+    class CapTimeoutMW:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            return await call_next(replace(call, timeout_s=0.2))
+
+    class InspectMW:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            seen_timeouts.append(call.timeout_s)
+            return await call_next(call)
+
+    @node(timeout=10.0, retry=RetryPolicy(max_attempts=3, backoff_s=0.0))
+    def fail_twice() -> int:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise RuntimeError("retry")
+        return 77
+
+    rt_cap = Runtime(
+        middlewares=default_middlewares(outer=[CapTimeoutMW()], attempt=[InspectMW()])
+    )
+    assert await rt_cap.aexecute(fail_twice, flow_timeout=5.0) == 77
+    assert len(seen_timeouts) == 3
+    assert all(t is not None and t <= 0.2 for t in seen_timeouts)
+
+    @node(timeout=0.02)
+    async def short_node() -> int:
+        await anyio.sleep(1.0)
+        return 1
+
+    with pytest.raises(NodeTimeoutError) as nt_exc:
+        await Runtime().aexecute(short_node, flow_timeout=5.0)
+    assert nt_exc.value.timeout_seconds == 0.02
+    assert nt_exc.value.node_name == "short_node"
+
+    flow_attempts = 0
+
+    @node(timeout=1.0, retry=RetryPolicy(max_attempts=3, backoff_s=0.0))
+    async def long_retryable() -> str:
+        nonlocal flow_attempts
+        flow_attempts += 1
+        await anyio.sleep(1.0)
+        return "never"
+
+    with pytest.raises(FlowTimeoutError) as ft_exc:
+        await Runtime().aexecute(safe(long_retryable), flow_timeout=0.03)
+    assert ft_exc.value.timeout_seconds == 0.03
+    assert flow_attempts == 1
+
+    class ShortInjectMW:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            return await call_next(replace(call, timeout_s=0.02))
+
+    @node
+    async def unconfigured_slow() -> str:
+        await anyio.sleep(1.0)
+        return "done"
+
+    rt_inject = Runtime(middlewares=default_middlewares(outer=[ShortInjectMW()]))
+    injected_safe = await rt_inject.aexecute(safe(unconfigured_slow), flow_timeout=5.0)
+    assert not injected_safe.ok and injected_safe.error is not None
+    assert injected_safe.error.matches(NodeTimeoutError)
+    assert not injected_safe.error.matches(FlowTimeoutError)
+    assert injected_safe.error.node_name == "unconfigured_slow"
+
+
+async def test_business_timeout_swallowed_cancel_and_pre_expired_flow_budget() -> None:
+    @node(timeout=2.0)
+    async def biz_timeout() -> int:
+        raise TimeoutError("upstream socket")
+
+    with pytest.raises(TimeoutError, match="upstream socket") as biz_exc:
+        await Runtime().aexecute(biz_timeout, flow_timeout=5.0)
+    assert not isinstance(biz_exc.value, (NodeTimeoutError, FlowTimeoutError))
+
+    # Non-yielding step overruns flow_timeout; next step detects expired budget
+    @node
+    async def overrun_budget() -> int:
+        deadline = time.monotonic() + 0.035
+        while time.monotonic() < deadline:
+            pass
+        return 1
+
+    @node
+    async def step_b(x: int) -> int:
+        return x + 1
+
+    with pytest.raises(FlowTimeoutError, match=r"^Flow .* exceeded") as pre_expired:
+        await Runtime().aexecute(overrun_budget >> step_b, flow_timeout=0.015)
+    assert pre_expired.value.node_name == "step_b"
+    assert pre_expired.value.timeout_seconds == 0.015
+
+    # Inner node swallowing CancelledError still raises Node/FlowTimeoutError
+    @node(timeout=0.03)
+    async def swallow_cancel_node() -> str:
+        try:
+            await asyncio.sleep(1.0)
+        except asyncio.CancelledError:
+            return "swallowed"
+        return "done"
+
+    @node
+    async def swallow_cancel_flow() -> str:
+        try:
+            await asyncio.sleep(1.0)
+        except asyncio.CancelledError:
+            return "swallowed"
+        return "done"
+
+    with pytest.raises(NodeTimeoutError):
+        await Runtime().arun(swallow_cancel_node)
+    with pytest.raises(FlowTimeoutError):
+        await Runtime().aexecute(swallow_cancel_flow, flow_timeout=0.03)
+    with pytest.raises(FlowTimeoutError):
+        await Runtime(middlewares=()).aexecute(swallow_cancel_flow, flow_timeout=0.03)
+
+
+async def test_outer_cancel_with_shielded_cleanup_penetrates_timeouts() -> None:
+    cleanup_completed = 0
+    retry_attempts = 0
+
+    @node(timeout=0.01)
+    async def shielded_node() -> str:
+        nonlocal cleanup_completed
+        try:
+            await anyio.sleep(1.0)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await anyio.sleep(0.04)
+                cleanup_completed += 1
+        return "unreachable"
+
+    @node(timeout=0.01, retry=RetryPolicy(max_attempts=3, backoff_s=0.0))
+    async def shielded_retry_node() -> str:
+        nonlocal retry_attempts
+        retry_attempts += 1
+        try:
+            await anyio.sleep(1.0)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await anyio.sleep(0.04)
+        return "unreachable"
+
+    rt = Runtime()
+    with anyio.move_on_after(0.02) as outer_node:
+        await rt.arun(shielded_node)
+    assert outer_node.cancelled_caught is True
+
+    with anyio.move_on_after(0.02) as outer_flow:
+        await rt.aexecute(shielded_node, flow_timeout=0.015)
+    assert outer_flow.cancelled_caught is True
+
+    safe_res: Any = "unset"
+    with anyio.move_on_after(0.02) as outer_safe:
+        safe_res = await rt.arun(safe(shielded_node))
+    assert outer_safe.cancelled_caught is True
+    assert safe_res == "unset"
+
+    with anyio.move_on_after(0.02) as outer_retry:
+        await rt.arun(shielded_retry_node)
+    assert outer_retry.cancelled_caught is True
+    assert retry_attempts == 1
+    assert cleanup_completed == 3
+
+
+async def test_cancellation_symmetry_across_scopes_and_shielded_cleanup() -> None:
+    move_states: list[tuple[bool, bool, bool]] = []
+    move_ctxs: list[Any] = []
+
+    @node
+    async def slow_async() -> str:
+        ctx = current_flow()
+        move_ctxs.append(ctx)
+        try:
+            await anyio.sleep(5.0)
+        except anyio.get_cancelled_exc_class():
+            before = ctx.node.is_cancelled()
+            with anyio.CancelScope(shield=True):
+                await anyio.lowlevel.checkpoint()
+                in_shield = ctx.node.is_cancelled()
+                in_worker = await anyio.to_thread.run_sync(ctx.node.is_cancelled)
+            move_states.append((before, in_shield, in_worker))
+            raise
+        return "done"
+
+    with anyio.move_on_after(0.02):
+        await Runtime().arun(slow_async)
+    assert move_states == [(True, True, True)]
+    assert move_ctxs[-1].node.is_cancelled() is True
+
+    if sys.version_info >= (3, 11):
+        move_states.clear()
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(Runtime().arun(slow_async), timeout=0.02)
+        assert move_states == [(True, True, True)]
+
+        move_states.clear()
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.02):
+                await Runtime().arun(slow_async)
+        assert move_states == [(True, True, True)]
+
+        move_states.clear()
+        task = asyncio.create_task(Runtime().arun(slow_async))
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert move_states == [(True, True, True)]
+
+    # Cleanup flow inside CancelScope(shield=True) after outer cancel runs cleanly
+    cleanup_seen: list[bool] = []
+
+    @node(timeout=1.0)
+    async def cleanup_node() -> str:
+        cleanup_seen.append(current_flow().node.is_cancelled())
+        return "cleaned"
+
+    @node
+    async def outer_with_shielded_cleanup() -> str:
+        try:
+            await anyio.sleep(5.0)
+        finally:
+            with anyio.CancelScope(shield=True):
+                res = await Runtime().arun(cleanup_node)
+                assert res == "cleaned"
+        return "unreachable"
+
+    with anyio.move_on_after(0.02):
+        await Runtime().arun(outer_with_shielded_cleanup)
+    assert cleanup_seen == [False]
+
+
+async def test_cancel_event_isolation_par_fail_fast_and_flow_timeout_sync_node() -> (
+    None
+):
+    external_cancel = threading.Event()
+    attempts = 0
+    seen_cancelled: list[bool] = []
+
+    class InjectCancelMW:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            return await call_next(replace(call, cancel_event=external_cancel))
+
+    @node(timeout=0.03, retry=RetryPolicy(max_attempts=2, backoff_s=0.0))
+    async def timeout_then_succeed() -> str:
+        nonlocal attempts
+        attempts += 1
+        seen_cancelled.append(current_flow().node.is_cancelled())
+        if attempts == 1:
+            await asyncio.sleep(0.5)
+        return "healed"
+
+    rt = Runtime(middlewares=default_middlewares(outer=[InjectCancelMW()]))
+    assert await rt.arun(timeout_then_succeed) == "healed"
+    assert attempts == 2 and seen_cancelled == [False, False]
+    assert external_cancel.is_set() is False
+
+    external_cancel.set()
+    with pytest.raises(StreamletError, match="cancelled") as cancel_err:
+        await rt.arun(timeout_then_succeed)
+    assert cancel_err.value.node_name == "timeout_then_succeed"
+    assert cancel_err.value.retryable is False
+    assert attempts == 2
+
+    # Pre-cancelled external event also fails fast without RetryMiddleware
+    @node
+    def quick() -> int:
+        return 1
+
+    with pytest.raises(StreamletError, match="cancelled") as no_mw_err:
+        await Runtime(middlewares=[InjectCancelMW()]).arun(quick)
+    assert no_mw_err.value.node_name == "quick"
+    assert no_mw_err.value.retryable is False
+
+    # Normal completion & non-cancel business error freeze is_cancelled() == False
+    post_err_cancel = threading.Event()
+    err_ctx_holder: list[Any] = []
+
+    class InjectPostErrMW:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            return await call_next(replace(call, cancel_event=post_err_cancel))
+
+    @node(timeout=2.0)
+    async def biz_err_node() -> int:
+        err_ctx_holder.append(current_flow())
+        raise ValueError("plain-biz-err")
+
+    with pytest.raises(ValueError, match="plain-biz-err"):
+        await Runtime(middlewares=default_middlewares(outer=[InjectPostErrMW()])).arun(
+            biz_err_node
+        )
+    post_err_cancel.set()
+    assert err_ctx_holder[0].node.is_cancelled() is False
+
+    # Blocking sync node sees flow_timeout cancel even with middlewares=()
+    cancelled_seen = threading.Event()
+
+    @node
+    def blocking_sync() -> int:
+        ctx = current_flow()
+        for _ in range(100):
+            if ctx.node.is_cancelled():
+                cancelled_seen.set()
+                return -1
+            time.sleep(0.01)
+        return 0
+
+    with pytest.raises(FlowTimeoutError):
+        await Runtime(middlewares=()).aexecute(blocking_sync, flow_timeout=0.05)
+    assert cancelled_seen.wait(timeout=1.0)
+
+
+async def test_siblings_is_cancelled_on_par_fail_fast_and_flow_timeout() -> None:
+    saved_ctxs: list[Any] = []
+
+    @node(timeout=2.0)
+    async def async_ok() -> int:
+        saved_ctxs.append(current_flow())
+        return 1
+
+    @node(timeout=2.0)
+    def sync_ok() -> int:
+        saved_ctxs.append(current_flow())
+        return 2
+
+    assert await Runtime().arun(par(async_ok, sync_ok)) == (1, 2)
+    assert all(ctx.node.is_cancelled() is False for ctx in saved_ctxs)
+
+    sync_started = threading.Event()
+    async_started = asyncio.Event()
+    sync_cancelled = threading.Event()
+    in_except_cancelled: list[bool] = []
+    sync_ctx_holder: list[Any] = []
+    async_ctx_holder: list[Any] = []
+    boom_ctx_holder: list[Any] = []
+    fast_ok_ctx_holder: list[Any] = []
+
+    @node
+    async def fast_ok_sibling() -> int:
+        fast_ok_ctx_holder.append(current_flow())
+        return 10
+
+    @node
+    def slow_sync_branch() -> int:
+        ctx = current_flow()
+        sync_ctx_holder.append(ctx)
+        sync_started.set()
+        for _ in range(200):
+            if ctx.node.is_cancelled():
+                sync_cancelled.set()
+                return -1
+            time.sleep(0.01)
+        return 0
+
+    @node
+    async def slow_async_branch() -> int:
+        ctx = current_flow()
+        async_ctx_holder.append(ctx)
+        async_started.set()
+        try:
+            await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            in_except_cancelled.append(ctx.node.is_cancelled())
+            raise
+        return 0
+
+    @node(timeout=2.0)
+    async def boom_branch() -> int:
+        boom_ctx_holder.append(current_flow())
+        await async_started.wait()
+        await anyio.to_thread.run_sync(sync_started.wait)
+        raise RuntimeError("business-boom")
+
+    with pytest.raises(RuntimeError, match="business-boom"):
+        await Runtime().arun(
+            par(fast_ok_sibling, par(slow_sync_branch, slow_async_branch), boom_branch)
+        )
+    assert sync_cancelled.wait(timeout=1.0)
+    assert in_except_cancelled == [True]
+    assert fast_ok_ctx_holder[0].node.is_cancelled() is False
+    assert boom_ctx_holder[0].node.is_cancelled() is False
+    assert sync_ctx_holder[0].node.is_cancelled() is True
+    assert async_ctx_holder[0].node.is_cancelled() is True
+
+    ft_in_except: list[bool] = []
+    ft_ctx_holder: list[Any] = []
+
+    @node
+    async def slow_no_timeout() -> int:
+        ctx = current_flow()
+        ft_ctx_holder.append(ctx)
+        try:
+            await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            ft_in_except.append(ctx.node.is_cancelled())
+            raise
+        return 0
+
+    with pytest.raises(FlowTimeoutError):
+        await Runtime().aexecute(slow_no_timeout, flow_timeout=0.03)
+    assert ft_in_except == [True]
+    assert ft_ctx_holder[0].node.is_cancelled() is True
+
+
+async def test_broken_str_isolation_and_sync_async_exception_context_parity(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    @node
+    def boom() -> int:
+        raise ValueError("clean-err")
+
+    sync_exc_holder: list[BaseException] = []
+
+    def _run_in_fresh_thread() -> None:
+        try:
+            Runtime().run(boom)
+        except ValueError as exc:
+            sync_exc_holder.append(exc)
+
+    t = threading.Thread(target=_run_in_fresh_thread)
+    t.start()
+    t.join()
+    assert len(sync_exc_holder) == 1
+    assert sync_exc_holder[0].__context__ is None
+
+    with pytest.raises(ValueError, match="clean-err") as async_exc:
+        await Runtime().arun(boom)
+    assert async_exc.value.__context__ is None
+
+    class BrokenStrError(Exception):
+        def __str__(self) -> str:
+            raise RuntimeError("str exploded")
+
+    @node(retry=RetryPolicy(max_attempts=2, backoff_s=0.0))
+    def raise_broken() -> int:
+        raise BrokenStrError()
+
+    @node
+    def recover(err: Any) -> str:
+        return err.message
+
+    log_mw = LoggingMiddleware(logger_name="streamlet.broken_str", level=logging.INFO)
+    rt_log = Runtime(middlewares=default_middlewares(outer=[log_mw]))
+    with caplog.at_level(logging.INFO, logger="streamlet.broken_str"):
+        res_safe = await rt_log.arun(safe(raise_broken))
+    assert not res_safe.ok and res_safe.error is not None
+    assert "BrokenStrError" in res_safe.error.message
+    assert "__str__ raised RuntimeError" in res_safe.error.message
+    assert "Node failed:" in caplog.text
+
+    caught_msg = await rt_log.arun(raise_broken | recover(err=Error))
+    assert "__str__ raised RuntimeError" in caught_msg

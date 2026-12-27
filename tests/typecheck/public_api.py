@@ -177,7 +177,7 @@ async def check_dsl_inference() -> None:
     f_route_list = route({"a": [inc, to_str]})
     assert_type(f_route_list, Flow[Any])
 
-    # Node.run / Node.arun bind ParamSpec P (A-07)
+    # Node.run / Node.arun preserve ParamSpec P
     @node
     def kw_node(a: int, *, flag: bool = False) -> str:
         return f"{a}:{flag}"

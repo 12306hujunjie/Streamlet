@@ -92,7 +92,7 @@ def test_default_self_healing_output_retry_and_hard_input_error() -> None:
         rt.run(strict_in, 1, 2)
 
 
-def test_validation_disable_opt_out_subflow_bypass_and_skip_value() -> None:
+def test_validation_disable_opt_out_and_subflow_bypass() -> None:
     @node(meta={"validate": False})
     def unchecked(x: int) -> int:
         return x
@@ -105,27 +105,17 @@ def test_validation_disable_opt_out_subflow_bypass_and_skip_value() -> None:
     def make_subflow(x: int) -> Flow[int]:
         return leaf(x)
 
-    class CustomRef:
-        def __init__(self, v: Any) -> None:
-            self.v = v
-
     @node
-    def pass_ref(x: int) -> int:
+    def pass_int(x: int) -> int:
         return x
 
     # Runtime(validate=False) disables default Pydantic validation cleanly
-    assert Runtime(validate=False).run(pass_ref, "raw") == "raw"
-    assert Runtime().with_(validate=False).run(pass_ref, "raw") == "raw"
+    assert Runtime(validate=False).run(pass_int, "raw") == "raw"
+    assert Runtime().with_(validate=False).run(pass_int, "raw") == "raw"
 
-    rt = Runtime(
-        middlewares=[
-            PydanticValidationMiddleware(skip_value=lambda v: isinstance(v, CustomRef))
-        ]
-    )
+    rt = Runtime(middlewares=[PydanticValidationMiddleware()])
     assert rt.run(unchecked, "raw") == "raw"
     assert rt.run(make_subflow, "5") == 6
-    ref = CustomRef("opaque")
-    assert rt.run(pass_ref, ref) is ref
 
     # validate_outputs=False skips output validation
     @node
@@ -339,11 +329,11 @@ def test_full_callable_reflection_matrix_and_error_attribution() -> None:
         return a + b
 
     part = functools.partial(add_pair, 10)
-    v_args, v_kwargs = _validate_inputs(part, ("5",), {}, None, node_name="p_node")
+    v_args, v_kwargs = _validate_inputs(part, ("5",), {}, node_name="p_node")
     assert v_args == (5,) and v_kwargs == {}
-    assert _validate_output(part, "15", None, node_name="p_node") == 15
+    assert _validate_output(part, "15", node_name="p_node") == 15
     with pytest.raises(InputValidationError) as part_err:
-        _validate_inputs(part, ("bad",), {}, None, node_name="p_node")
+        _validate_inputs(part, ("bad",), {}, node_name="p_node")
     assert part_err.value.node_name == "p_node"
 
     # M-8: Error attribution sets node_name and NEVER leaks secret repr(fn) fields

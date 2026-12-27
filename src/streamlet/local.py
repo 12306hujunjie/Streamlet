@@ -727,7 +727,6 @@ class LocalRunner:
     middlewares: tuple[spi.Middleware, ...] = field(default_factory=default_middlewares)
     resources: Mapping[str, Any] = EMPTY_MAP
     extensions: Mapping[str, spi.ExtensionHandler] = EMPTY_MAP
-    resolve_value: spi.ValueResolverFn | None = None
     concurrency: int | None = None
     strict_tags: bool = False
 
@@ -740,8 +739,6 @@ class LocalRunner:
         )
         normalized_resources = ir.freeze_mapping(self.resources, recursive=False)
         normalized_extensions = _normalize_extensions(self.extensions)
-        if self.resolve_value is not None and not callable(self.resolve_value):
-            raise TypeError("resolve_value must be an async callable or None")
         validated_concurrency = (
             ir.validate_positive_int("concurrency", self.concurrency)
             if self.concurrency is not None
@@ -774,23 +771,6 @@ class LocalRunner:
                 node_name=spec.name,
             )
         return self.default_executor
-
-    async def _maybe_resolve(self, value: Any) -> Any:
-        if self.resolve_value is None:
-            return value
-        return await self.resolve_value(value)
-
-    async def _resolve_boundary(self, value: Any) -> Any:
-        if self.resolve_value is None:
-            return value
-        resolved = await self.resolve_value(value)
-        if type(resolved) is tuple:
-            return tuple([await self._resolve_boundary(item) for item in resolved])
-        if type(resolved) is list:
-            return [await self._resolve_boundary(item) for item in resolved]
-        if isinstance(resolved, spi.Result) and resolved.ok:
-            return spi.Result.success(await self._resolve_boundary(resolved.value))
-        return resolved
 
     def _check_extensions(self, compiled: CompiledFlow) -> None:
         missing = sorted(
@@ -859,10 +839,14 @@ class LocalRunner:
             is_entry=True,
         )
         if flow_timeout is None:
-            return await self._eval_and_resolve(compiled.expr, root_frame, state)
+            return _unwrap_pipe_sentinel(
+                await self._eval(compiled.expr, root_frame, {}, state)
+            )
         try:
             with anyio.fail_after(flow_timeout) as scope, _with_cancel_scope(scope):
-                return await self._eval_and_resolve(compiled.expr, root_frame, state)
+                return _unwrap_pipe_sentinel(
+                    await self._eval(compiled.expr, root_frame, {}, state)
+                )
         except TimeoutError as exc:
             if not scope.cancelled_caught:
                 raise
@@ -870,14 +854,6 @@ class LocalRunner:
                 f"Flow {effective_run_id!r} exceeded flow_timeout ({flow_timeout}s)"
             )
             raise FlowTimeoutError(message, timeout_seconds=flow_timeout) from exc
-
-    async def _eval_and_resolve(
-        self, expr: Expr, frame: _Frame, state: _RunState
-    ) -> Any:
-        raw = await self._eval(expr, frame, {}, state)
-        if raw is _NO_PIPE:
-            return None
-        return await self._resolve_boundary(raw)
 
     async def _eval(
         self, expr: Expr, frame: _Frame, outputs: _Outputs, state: _RunState
@@ -1011,9 +987,7 @@ class LocalRunner:
     async def _eval_map(
         self, expr: ir.Map, frame: _Frame, outputs: _Outputs, state: _RunState
     ) -> Any:
-        raw_input = _extract_single_input(frame, "Map")
-        resolved_input = await self._maybe_resolve(raw_input)
-        items = _validate_map_items(resolved_input)
+        items = _validate_map_items(_extract_single_input(frame, "Map"))
         if not items:
             return []
         concurrency = self.concurrency if expr.concurrency is None else expr.concurrency
@@ -1038,7 +1012,7 @@ class LocalRunner:
         self, expr: ir.Route, frame: _Frame, outputs: _Outputs, state: _RunState
     ) -> Any:
         decision_path = ir.format_step_path((*frame.step_path, ir.PATH_ROUTE_DECISION))
-        route_key = await self._maybe_resolve(_extract_single_input(frame, "Route"))
+        route_key = _extract_single_input(frame, "Route")
         selected_segment, selected_expr = _match_route(expr, route_key, decision_path)
         next_frame = frame.with_pipe().step(selected_segment)
         return await self._eval(selected_expr, next_frame, dict(outputs), state)
@@ -1098,16 +1072,13 @@ class LocalRunner:
                 scope_prefixes=(*frame.scope_prefixes, iter_path),
             )
             value = await self._eval(expr.body, iter_frame, dict(outputs), state)
+            last_value = value
             if expr.until is not None:
-                resolved = await self._maybe_resolve(_unwrap_pipe_sentinel(value))
-                predicate_result = expr.until(resolved)
+                predicate_result = expr.until(_unwrap_pipe_sentinel(value))
                 if inspect.isawaitable(predicate_result):
                     predicate_result = await predicate_result
-                last_value = _NO_PIPE if value is _NO_PIPE else resolved
                 if predicate_result:
                     return last_value
-            else:
-                last_value = value
             current_frame = frame.with_pipe(last_value, repeat_loop_path=loop_static)
         return last_value
 

@@ -45,7 +45,6 @@ from streamlet.spi import (
     Middleware,
     NextCall,
     NodeCall,
-    ValueResolverFn,
 )
 from streamlet.validation import PydanticValidationMiddleware
 
@@ -190,10 +189,6 @@ class _WrappedRunner:
         )
 
 
-async def _resolve(value: Any) -> Any:
-    return value
-
-
 def check_spi_conformance() -> None:
     exec_: Executor = LocalExecutor(tags="cpu")
     mw: Middleware = _MyMiddleware()
@@ -203,14 +198,12 @@ def check_spi_conformance() -> None:
     to_mw: Middleware = TimeoutMiddleware()
     ext_h: ExtensionHandler = _MyExtHandler()
     compiler: FlowCompiler[str] = MermaidCompiler()
-    resolver_fn: ValueResolverFn = _resolve
 
     local = LocalRunner(
         default_executor=LocalExecutor(),
         executors=(exec_,),
         middlewares=default_middlewares(outer=[log_mw, mw]),
         extensions={"custom": ext_h},
-        resolve_value=resolver_fn,
     )
     runner: FlowRunner = local
     wrapped: FlowRunner = _WrappedRunner(local)
@@ -219,10 +212,8 @@ def check_spi_conformance() -> None:
         executors=[exec_],
         middlewares=[retry_mw, val_mw, to_mw],
         extensions={"custom": ext_h},
-        resolve_value=resolver_fn,
     )
     assert_type(rt.runner, FlowRunner)
-    assert_type(rt.resolve_value, ValueResolverFn | None)
     assert_type(rt.with_(validate=False), Runtime)
     rt_custom = Runtime(runner=wrapped)
     assert_type(rt_custom.runner, FlowRunner)

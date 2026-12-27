@@ -72,7 +72,6 @@ def _has_local_init_options(
     middlewares: Sequence[spi.Middleware] | None,
     resources: Mapping[str, Any] | None,
     extensions: Mapping[str, spi.ExtensionHandler] | None,
-    resolve_value: spi.ValueResolverFn | None,
     concurrency: int | None,
     strict_tags: bool,
     validate: bool | None,
@@ -83,7 +82,6 @@ def _has_local_init_options(
         or middlewares is not None
         or resources is not None
         or extensions is not None
-        or resolve_value is not None
         or concurrency is not None
         or strict_tags
         or validate is not None
@@ -138,7 +136,6 @@ def _collect_local_updates(
     middlewares: Sequence[spi.Middleware] | EllipsisType,
     resources: Mapping[str, Any] | None | EllipsisType,
     extensions: Mapping[str, spi.ExtensionHandler] | None | EllipsisType,
-    resolve_value: spi.ValueResolverFn | None | EllipsisType,
     concurrency: int | None | EllipsisType,
     strict_tags: bool | EllipsisType,
     validate: bool | EllipsisType,
@@ -154,7 +151,6 @@ def _collect_local_updates(
             LocalExecutor() if default_executor is None else default_executor
         )
     direct_fields: tuple[tuple[str, Any], ...] = (
-        ("resolve_value", resolve_value),
         ("concurrency", concurrency),
         ("strict_tags", strict_tags),
     )
@@ -197,7 +193,6 @@ class Runtime:
         middlewares: Sequence[spi.Middleware] | None = None,
         resources: Mapping[str, Any] | None = None,
         extensions: Mapping[str, spi.ExtensionHandler] | None = None,
-        resolve_value: spi.ValueResolverFn | None = None,
         concurrency: int | None = None,
         strict_tags: bool = False,
         validate: bool | None = None,
@@ -209,7 +204,6 @@ class Runtime:
                 middlewares=middlewares,
                 resources=resources,
                 extensions=extensions,
-                resolve_value=resolve_value,
                 concurrency=concurrency,
                 strict_tags=strict_tags,
                 validate=validate,
@@ -241,7 +235,6 @@ class Runtime:
             middlewares=effective_middlewares,
             resources=EMPTY_MAP if resources is None else resources,
             extensions=EMPTY_MAP if extensions is None else extensions,
-            resolve_value=resolve_value,
             concurrency=concurrency,
             strict_tags=strict_tags,
         )
@@ -294,13 +287,6 @@ class Runtime:
         return EMPTY_MAP
 
     @property
-    def resolve_value(self) -> spi.ValueResolverFn | None:
-        """Boundary value resolver hook when backed by :class:`LocalRunner`."""
-        if isinstance(self._runner, LocalRunner):
-            return self._runner.resolve_value
-        return None
-
-    @property
     def concurrency(self) -> int | None:
         """Configured concurrency cap when backed by :class:`LocalRunner`."""
         if isinstance(self._runner, LocalRunner):
@@ -323,7 +309,6 @@ class Runtime:
         middlewares: Sequence[spi.Middleware] | EllipsisType = ...,
         resources: Mapping[str, Any] | None | EllipsisType = ...,
         extensions: Mapping[str, spi.ExtensionHandler] | None | EllipsisType = ...,
-        resolve_value: spi.ValueResolverFn | None | EllipsisType = ...,
         concurrency: int | None | EllipsisType = ...,
         strict_tags: bool | EllipsisType = ...,
         validate: bool | EllipsisType = ...,
@@ -339,7 +324,6 @@ class Runtime:
             middlewares=middlewares,
             resources=resources,
             extensions=extensions,
-            resolve_value=resolve_value,
             concurrency=concurrency,
             strict_tags=strict_tags,
             validate=validate,

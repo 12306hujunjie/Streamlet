@@ -65,7 +65,6 @@ def test_runtime_immutability_with_context_and_reentry_guard() -> None:
     assert rt1.concurrency == 2 and rt2.strict_tags is True
     assert rt1.default_executor is not None
     assert rt1.extensions == EMPTY_MAP and rt1.executors == ()
-    assert rt1.resolve_value is None
     assert rt1.with_() is rt1
     assert rt1.with_(concurrency=None).concurrency is None
     assert rt1.with_(resources=None).resources == EMPTY_MAP
@@ -93,8 +92,6 @@ def test_runtime_immutability_with_context_and_reentry_guard() -> None:
         Runtime(runner="not-a-runner")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match=">= 1 tag"):
         Runtime(executors=[LocalExecutor()])
-    with pytest.raises(TypeError, match="resolve_value"):
-        LocalRunner(resolve_value=123)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="Extension kind"):
         LocalRunner(extensions={" ": lambda ctx: None})  # type: ignore[dict-item]
     with pytest.raises(WiringError, match="Expected Flow"):
@@ -118,21 +115,16 @@ def test_runtime_immutability_with_context_and_reentry_guard() -> None:
         async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
             return await call_next(call)
 
-    async def resolver(v: Any) -> Any:
-        return v
-
     metrics = MetricsMW()
     derived = (
         rt1.with_(default_executor=default_exec)
         .with_(default_executor=None)
         .with_(executors=[custom_exec])
-        .with_(resolve_value=resolver)
         .with_(middlewares=default_middlewares(outer=[metrics]))
     )
     assert isinstance(derived.default_executor, LocalExecutor)
     assert derived.default_executor is not default_exec
     assert derived.executors == (custom_exec,)
-    assert derived.resolve_value is resolver
     assert [type(m) for m in derived.middlewares] == [
         MetricsMW,
         RetryMiddleware,

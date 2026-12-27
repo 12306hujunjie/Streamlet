@@ -1,4 +1,4 @@
-"""Tests for spawn cloudpickle, resolve_value, Tier-1 wrapping, HITL, and DAG."""
+"""Tests for spawn cloudpickle, custom Executors, Tier-1 wrapping, HITL, and DAG."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import multiprocessing
 import threading
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -32,8 +31,6 @@ from streamlet.exceptions import FlowControlSignal, RetryExhaustedError
 from streamlet.ir import EMPTY_MAP, ExtExpr
 from streamlet.local import (
     LocalRunner,
-    RetryMiddleware,
-    TimeoutMiddleware,
     default_middlewares,
 )
 from streamlet.spi import (
@@ -45,7 +42,6 @@ from streamlet.spi import (
     dumps,
     loads,
 )
-from streamlet.validation import PydanticValidationMiddleware
 from tests import _worker_fixtures as wf
 from tests.conftest import ItemModel
 
@@ -154,105 +150,61 @@ def test_real_spawn_process_pool_cloudpickle_roundtrip() -> None:
         assert ErrorRecord.from_exception(unpickled_err).cause is not None
 
 
-def test_resolve_value_hook_and_distributed_handle_bridge_middleware() -> None:
-    @dataclass(frozen=True)
-    class RemoteRef:
-        payload: Any
+def test_custom_executor_tag_routing_and_middleware_composition() -> None:
+    dispatched: list[str] = []
 
-    def is_ref(val: Any) -> bool:
-        return isinstance(val, RemoteRef)
+    class ProcessPoolTagExecutor:
+        def __init__(
+            self,
+            tags: set[str],
+            label: str,
+            pool: concurrent.futures.ProcessPoolExecutor,
+        ) -> None:
+            self._tags = frozenset(tags)
+            self._label = label
+            self._pool = pool
 
-    received_on_remote: list[Any] = []
-
-    class RemoteExec:
-        tags = frozenset({"remote"})
+        @property
+        def tags(self) -> frozenset[str]:
+            return self._tags
 
         async def execute(self, call: NodeCall) -> Any:
-            received_on_remote.append(call.args)
-            args = tuple(
-                a.payload if isinstance(a, RemoteRef) else a for a in call.args
-            )
-            return RemoteRef(call.spec.fn(*args, **call.kwargs))
+            dispatched.append(f"{self._label}:{call.spec.name}")
+            payload = dumps(call)
+            fut = self._pool.submit(wf.worker_run_serialized_call, payload)
+            return await anyio.to_thread.run_sync(lambda: fut.result(timeout=20))
 
-    class HandleBridgeMW:
-        """Distributed plugin middleware: materialize RemoteRef for local nodes."""
+    seen_paths: list[str] = []
 
+    class AuditMiddleware:
         async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
-            if "remote" not in call.spec.tags:
-                args = tuple(
-                    a.payload if isinstance(a, RemoteRef) else a for a in call.args
-                )
-                kwargs = {
-                    k: (v.payload if isinstance(v, RemoteRef) else v)
-                    for k, v in call.kwargs.items()
-                }
-                call = replace(call, args=args, kwargs=kwargs)
+            seen_paths.append(call.step_path)
             return await call_next(call)
 
-    async def resolve_ref(val: Any) -> Any:
-        return val.payload if isinstance(val, RemoteRef) else val
-
-    @node(tags="remote")
-    def produce(x: int) -> ItemModel:
+    @node(tags="worker")
+    def build_item(x: int) -> ItemModel:
         return ItemModel(id=f"i-{x}", value=x + 1)
 
-    @node(tags="remote")
-    def consume(item: ItemModel) -> int:
+    @node(tags={"worker", "heavy"})
+    def scale_item(item: ItemModel) -> int:
         return item.value * 2
 
     @node
-    def local_read(item: ItemModel) -> int:
-        assert not isinstance(item, RemoteRef)
-        return item.value * 3
+    def local_finish(total: int) -> int:
+        return total + 3
 
-    @node(tags="remote")
-    def pick_key(x: int) -> str:
-        return "hi" if x > 0 else "lo"
-
-    @node
-    def on_hi() -> str:
-        return "HI"
-
-    @node(tags="remote")
-    def make_seq(n: int) -> list[int]:
-        return [n, n + 1]
-
-    @node
-    def double_item(x: int) -> int:
-        return x * 2
-
-    @node(tags="remote")
-    def inc_remote(x: int) -> int:
-        return x + 1
-
-    rt = Runtime(
-        executors=[RemoteExec()],
-        resolve_value=resolve_ref,
-        middlewares=[
-            RetryMiddleware(),
-            HandleBridgeMW(),
-            PydanticValidationMiddleware(skip_value=is_ref),
-            TimeoutMiddleware(),
-        ],
-    )
-    # 1. Homogeneous remote >> remote stays zero-copy
-    assert rt.run(produce >> consume, 9) == 20
-    assert isinstance(received_on_remote[-1][0], RemoteRef)
-    # 2. Heterogeneous remote >> local bridged via HandleBridgeMW
-    assert rt.run(produce >> local_read, 9) == 30
-    # 3. Boundary resolve_value at Route key, Map sequence, Loop.until, and final return
-    assert rt.run(pick_key >> {"hi": on_hi}, 1) == "HI"
-    assert rt.run(make_seq >> [double_item, ...], 3) == [6, 8]
-    assert rt.run(loop(inc_remote, until=lambda v: v >= 4, max_steps=10), 1) == 4
-    assert rt.run(produce, 5) == ItemModel(id="i-5", value=6)
-
-    # 4. M-10: Recursive boundary materialization for terminal par / map / safe
-    par_out = rt.run(par(produce, produce), 2)
-    assert par_out == (ItemModel(id="i-2", value=3), ItemModel(id="i-2", value=3))
-    map_out = rt.run(make_seq >> [produce, ...], 1)
-    assert map_out == [ItemModel(id="i-1", value=2), ItemModel(id="i-2", value=3)]
-    safe_out = rt.run(safe(produce), 4)
-    assert safe_out.ok and safe_out.unwrap() == ItemModel(id="i-4", value=5)
+    ctx = multiprocessing.get_context("spawn")
+    with concurrent.futures.ProcessPoolExecutor(max_workers=2, mp_context=ctx) as pool:
+        basic_exec = ProcessPoolTagExecutor({"worker"}, "basic", pool)
+        heavy_exec = ProcessPoolTagExecutor({"worker", "heavy"}, "heavy", pool)
+        rt = Runtime(
+            executors=[basic_exec, heavy_exec],
+            middlewares=default_middlewares(outer=[AuditMiddleware()]),
+            strict_tags=True,
+        )
+        assert rt.run(build_item >> scale_item >> local_finish, 9) == 23
+        assert dispatched == ["basic:build_item", "heavy:scale_item"]
+        assert seen_paths == ["/s0/@build_item", "/s1/@scale_item", "/s2/@local_finish"]
 
 
 def test_tier1_flow_runner_composition_and_isolation_guards() -> None:
@@ -284,7 +236,6 @@ def test_tier1_flow_runner_composition_and_isolation_guards() -> None:
     assert rt.resources == EMPTY_MAP
     assert rt.extensions == EMPTY_MAP
     assert rt.executors == ()
-    assert rt.resolve_value is None
     assert rt.concurrency is None
     assert rt.strict_tags is False
     assert rt.run(add_offset, "5") == 105

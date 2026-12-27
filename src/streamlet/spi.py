@@ -39,7 +39,6 @@ __all__ = [
     "NodeCall",
     "NodeContext",
     "Result",
-    "ValueResolverFn",
     "current_flow",
     "dumps",
     "loads",
@@ -324,11 +323,6 @@ class NodeCall:
 
 
 NextCall: TypeAlias = Callable[[NodeCall], Awaitable[Any]]
-# Boundary value resolver invoked at Route keys, Map inputs, Loop.until, and
-# terminal return values (recursing into top-level tuple/list/Result(ok=True)).
-# Remote dynamic subflows, deferred-error handles, and non-serializable local
-# resources remain the responsibility of custom Executor/Middleware plugins.
-ValueResolverFn: TypeAlias = Callable[[Any], Awaitable[Any]]
 
 
 class _EvalChildFn(Protocol):

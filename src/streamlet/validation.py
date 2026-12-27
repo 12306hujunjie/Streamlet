@@ -231,34 +231,39 @@ def validate_value(
         raise error_cls(message, node_name=node_name) from exc
 
 
-def _should_skip(value: Any, skip_value: Callable[[Any], bool] | None) -> bool:
-    return skip_value is not None and skip_value(value)
-
-
 def _validate_param(
     param: inspect.Parameter,
     raw_value: Any,
     annotation: Any,
     fn_name: str,
-    skip_value: Callable[[Any], bool] | None,
     node_name: str | None = None,
 ) -> Any:
-    def _validate_one(value: Any, context: str) -> Any:
-        if _should_skip(value, skip_value):
-            return value
-        return validate_value(value, annotation, context=context, node_name=node_name)
-
     if param.kind is inspect.Parameter.VAR_POSITIONAL:
         return tuple(
-            _validate_one(item, f"{fn_name}(*{param.name}[{index}])")
+            validate_value(
+                item,
+                annotation,
+                context=f"{fn_name}(*{param.name}[{index}])",
+                node_name=node_name,
+            )
             for index, item in enumerate(raw_value)
         )
     if param.kind is inspect.Parameter.VAR_KEYWORD:
         return {
-            key: _validate_one(val, f"{fn_name}(**{param.name}[{key!r}])")
+            key: validate_value(
+                val,
+                annotation,
+                context=f"{fn_name}(**{param.name}[{key!r}])",
+                node_name=node_name,
+            )
             for key, val in raw_value.items()
         }
-    return _validate_one(raw_value, f"{fn_name}({param.name})")
+    return validate_value(
+        raw_value,
+        annotation,
+        context=f"{fn_name}({param.name})",
+        node_name=node_name,
+    )
 
 
 def _bind_inputs(
@@ -292,7 +297,6 @@ def _validate_inputs(
     fn: Callable[..., Any],
     args: tuple[Any, ...],
     kwargs: Mapping[str, Any],
-    skip_value: Callable[[Any], bool] | None,
     *,
     node_name: str | None = None,
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
@@ -309,7 +313,7 @@ def _validate_inputs(
         if name in hints:
             param = signature.parameters[name]
             bound.arguments[name] = _validate_param(
-                param, raw_value, hints[name], fn_name, skip_value, node_name
+                param, raw_value, hints[name], fn_name, node_name
             )
     return bound.args, dict(bound.kwargs)
 
@@ -317,12 +321,9 @@ def _validate_inputs(
 def _validate_output(
     fn: Callable[..., Any],
     value: Any,
-    skip_value: Callable[[Any], bool] | None,
     *,
     node_name: str | None = None,
 ) -> Any:
-    if _should_skip(value, skip_value):
-        return value
     signature = inspect_signature(fn, node_name=node_name)
     if signature.return_annotation is inspect.Parameter.empty:
         return value
@@ -342,14 +343,8 @@ def _validate_output(
 class PydanticValidationMiddleware:
     """Built-in :class:`~streamlet.spi.Middleware` validating node inputs/outputs."""
 
-    def __init__(
-        self,
-        *,
-        validate_outputs: bool = True,
-        skip_value: Callable[[Any], bool] | None = None,
-    ) -> None:
+    def __init__(self, *, validate_outputs: bool = True) -> None:
         self._validate_outputs = validate_outputs
-        self._skip_value = skip_value
 
     async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
         """Validate inputs before ``call_next`` and outputs afterward."""
@@ -360,7 +355,6 @@ class PydanticValidationMiddleware:
             call.spec.fn,
             call.args,
             call.kwargs,
-            self._skip_value,
             node_name=node_name,
         )
         result = await call_next(
@@ -368,6 +362,4 @@ class PydanticValidationMiddleware:
         )
         if not self._validate_outputs or extract_subflow_expr(result) is not None:
             return result
-        return _validate_output(
-            call.spec.fn, result, self._skip_value, node_name=node_name
-        )
+        return _validate_output(call.spec.fn, result, node_name=node_name)

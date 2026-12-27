@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import inspect
+import operator
 import sys
 import threading
 import types
@@ -80,31 +81,25 @@ def _unwrap_annotated(annotation: Any) -> Any:
     return base
 
 
-def _supports_adapter_config(annotation: Any) -> bool:
-    base = _unwrap_annotated(annotation)
-    if isinstance(base, type) and issubclass(base, BaseModel):
-        return False
-    return not (is_typeddict(base) or dataclasses.is_dataclass(base))
+def _is_typeddict(tp: Any) -> bool:
+    if is_typeddict(tp):
+        return True
+    te = sys.modules.get("typing_extensions")
+    te_check = getattr(te, "is_typeddict", None)
+    return bool(te_check(tp)) if callable(te_check) else False
 
 
-def _is_unconfigured_std_struct(annotation: Any) -> bool:
-    base = _unwrap_annotated(annotation)
-    if isinstance(base, type) and issubclass(base, BaseModel):
-        return False
-    if not (is_typeddict(base) or dataclasses.is_dataclass(base)):
-        return False
-    return getattr(base, "__pydantic_config__", None) is None
+def _strip_zero_loc(loc: tuple[int | str, ...]) -> tuple[int | str, ...]:
+    return loc[1:] if loc and loc[0] == 0 else loc
 
 
 def _strip_leading_zero_error(exc: ValidationError, title: str) -> ValidationError:
     raw_errors = exc.errors(include_url=False)
     standard: list[InitErrorDetails] = []
     for err in raw_errors:
-        loc = err["loc"]
-        stripped_loc = loc[1:] if loc and loc[0] == 0 else loc
         detail: InitErrorDetails = {
             "type": err["type"],
-            "loc": stripped_loc,
+            "loc": _strip_zero_loc(err["loc"]),
             "input": err["input"],
         }
         if "ctx" in err:
@@ -116,9 +111,7 @@ def _strip_leading_zero_error(exc: ValidationError, title: str) -> ValidationErr
         custom: list[InitErrorDetails] = [
             {
                 "type": PydanticCustomError(err["type"], "{msg}", {"msg": err["msg"]}),
-                "loc": err["loc"][1:]
-                if err["loc"] and err["loc"][0] == 0
-                else err["loc"],
+                "loc": _strip_zero_loc(err["loc"]),
                 "input": err["input"],
             }
             for err in raw_errors
@@ -142,7 +135,7 @@ class _TupleProxyAdapter:
             raise _strip_leading_zero_error(exc, self._title) from None
 
 
-def _build_tuple_proxy(annotation: Any) -> _TupleProxyAdapter | None:
+def _build_tuple_proxy(annotation: Any, base: Any) -> _TupleProxyAdapter | None:
     try:
         wrapped: Any = types.GenericAlias(tuple, (annotation,))
         adapter: TypeAdapter[Any] = TypeAdapter(wrapped, config=_DEFAULT_ADAPTER_CONFIG)
@@ -150,7 +143,6 @@ def _build_tuple_proxy(annotation: Any) -> _TupleProxyAdapter | None:
         return None
     if not getattr(adapter, "pydantic_complete", True):
         return None
-    base = _unwrap_annotated(annotation)
     title = getattr(base, "__name__", str(annotation))
     return _TupleProxyAdapter(adapter, title)
 
@@ -158,16 +150,17 @@ def _build_tuple_proxy(annotation: Any) -> _TupleProxyAdapter | None:
 def _build_adapter(annotation: Any) -> _ValidatorLike | None:
     if annotation in (inspect.Parameter.empty, Any, object, _UNRESOLVABLE):
         return None
+    base = _unwrap_annotated(annotation)
+    is_model = isinstance(base, type) and issubclass(base, BaseModel)
+    is_struct = not is_model and (_is_typeddict(base) or dataclasses.is_dataclass(base))
     try:
-        if _supports_adapter_config(annotation):
-            adapter: TypeAdapter[Any] = TypeAdapter(
-                annotation, config=_DEFAULT_ADAPTER_CONFIG
-            )
+        if is_model or is_struct:
+            adapter: TypeAdapter[Any] = TypeAdapter(annotation)
         else:
-            adapter = TypeAdapter(annotation)
+            adapter = TypeAdapter(annotation, config=_DEFAULT_ADAPTER_CONFIG)
     except PydanticSchemaGenerationError:
-        if _is_unconfigured_std_struct(annotation):
-            return _build_tuple_proxy(annotation)
+        if is_struct and getattr(base, "__pydantic_config__", None) is None:
+            return _build_tuple_proxy(annotation, base)
         return None
     except Exception:
         return None
@@ -240,34 +233,30 @@ def _uses_default_basemodel_init(target: type[Any]) -> bool:
     )
 
 
-def _hint_target(fn: Callable[..., Any]) -> Any:
-    target = _unwrap_callable(fn)
-    if isinstance(target, type):
-        if _uses_default_basemodel_init(target):
-            return target
-        if not issubclass(target, BaseModel) and _has_explicit_signature(target):
-            return target
-        init_fn: Any = getattr(target, "__init__", None)
+def _hint_target(unwrapped: Any) -> Any:
+    if isinstance(unwrapped, type):
+        if _uses_default_basemodel_init(unwrapped):
+            return unwrapped
+        if not issubclass(unwrapped, BaseModel) and _has_explicit_signature(unwrapped):
+            return unwrapped
+        init_fn: Any = getattr(unwrapped, "__init__", None)
         if init_fn is object.__init__:
-            new_fn: Any = getattr(target, "__new__", None)
+            new_fn: Any = getattr(unwrapped, "__new__", None)
             return _unwrap_callable(new_fn) if new_fn is not object.__new__ else None
         return _unwrap_callable(init_fn)
-    if _has_explicit_signature(target):
-        return target
-    if inspect.isroutine(target):
-        return target
-    if not callable(target):
+    if _has_explicit_signature(unwrapped) or inspect.isroutine(unwrapped):
+        return unwrapped
+    if not callable(unwrapped):
         return None
-    return _unwrap_callable(target.__call__)
+    return _unwrap_callable(unwrapped.__call__)
 
 
-def _uses_init_hints(fn: Callable[..., Any]) -> bool:
-    target = _unwrap_callable(fn)
-    if not isinstance(target, type):
+def _uses_init_hints(unwrapped: Any) -> bool:
+    if not isinstance(unwrapped, type):
         return False
-    if not issubclass(target, BaseModel) and _has_explicit_signature(target):
+    if not issubclass(unwrapped, BaseModel) and _has_explicit_signature(unwrapped):
         return False
-    return getattr(target, "__init__", None) is not object.__init__
+    return getattr(unwrapped, "__init__", None) is not object.__init__
 
 
 def _extract_globals(target: Any) -> dict[str, Any] | None:
@@ -287,42 +276,39 @@ def _extract_globals(target: Any) -> dict[str, Any] | None:
     return None
 
 
-def _resolve_owner_class(fn: Any, target: Any) -> type[Any] | None:
-    for candidate in (target, _unwrap_callable(fn), fn):
-        bound_self = getattr(candidate, "__self__", None)
-        if bound_self is not None:
-            return bound_self if isinstance(bound_self, type) else type(bound_self)
-        if isinstance(candidate, type):
-            return candidate
+def _candidate_owner_class(
+    candidate: Any, *, include_instance: bool = False
+) -> type[Any] | None:
+    bound_self = getattr(candidate, "__self__", None)
+    if bound_self is not None:
+        return bound_self if isinstance(bound_self, type) else type(bound_self)
+    if isinstance(candidate, type):
+        return candidate
+    if include_instance and not inspect.isroutine(candidate):
+        return type(candidate)
     return None
 
 
-def _collect_owner_classes(fn: Any, target: Any) -> list[type[Any]]:
-    owners: list[type[Any]] = []
-    for candidate in (fn, _unwrap_callable(fn), target):
-        bound_self = getattr(candidate, "__self__", None)
-        if bound_self is not None:
-            cls: type[Any] = (
-                bound_self if isinstance(bound_self, type) else type(bound_self)
-            )
-        elif isinstance(candidate, type):
-            cls = candidate
-        elif not inspect.isroutine(candidate):
-            cls = type(candidate)
-        else:
-            continue
-        if cls not in owners:
-            owners.append(cls)
-    return owners
+def _resolve_owner_class(fn: Any, unwrapped: Any, target: Any) -> type[Any] | None:
+    for candidate in (target, unwrapped, fn):
+        owner = _candidate_owner_class(candidate)
+        if owner is not None:
+            return owner
+    return None
 
 
-def _extract_type_params(fn: Any, target: Any) -> dict[str, Any] | None:
+def _extract_type_params(fn: Any, unwrapped: Any, target: Any) -> dict[str, Any] | None:
     params: dict[str, Any] = {}
-    for owner in _collect_owner_classes(fn, target):
+    seen_owners: set[type[Any]] = set()
+    for candidate in (fn, unwrapped, target):
+        owner = _candidate_owner_class(candidate, include_instance=True)
+        if owner is None or owner in seen_owners:
+            continue
+        seen_owners.add(owner)
         for cls in reversed(owner.__mro__):
             for tp in getattr(cls, "__type_params__", ()):
                 params[tp.__name__] = tp
-    for obj in (fn, _unwrap_callable(fn), target, getattr(target, "__func__", None)):
+    for obj in (fn, unwrapped, target, getattr(target, "__func__", None)):
         for tp in getattr(obj, "__type_params__", ()):
             params[tp.__name__] = tp
     return params or None
@@ -352,7 +338,7 @@ def _substitute_callable_self(
     new_ret = _substitute_self(ret, owner_cls)
     if params_same and new_ret is ret:
         return annotation
-    return origin[(new_params, new_ret)]
+    return operator.getitem(origin, (new_params, new_ret))
 
 
 def _substitute_self(annotation: Any, owner_cls: type[Any]) -> Any:
@@ -364,17 +350,21 @@ def _substitute_self(annotation: Any, owner_cls: type[Any]) -> Any:
         return annotation
     if origin is Annotated:
         inner = _substitute_self(args[0], owner_cls)
-        return annotation if inner is args[0] else annotation.copy_with((inner,))
+        if inner is args[0]:
+            return annotation
+        return operator.getitem(Annotated, (inner, *args[1:]))
     if origin is Callable:
         return _substitute_callable_self(annotation, origin, args, owner_cls)
     new_args = tuple(_substitute_self(arg, owner_cls) for arg in args)
     if all(new is old for new, old in zip(new_args, args, strict=True)):
         return annotation
     if origin is types.UnionType or origin is typing.Union:
-        return typing.Union.__getitem__(new_args)
-    if hasattr(annotation, "copy_with"):
-        return annotation.copy_with(new_args)
-    return origin[new_args[0]] if len(new_args) == 1 else origin[new_args]
+        return (
+            new_args[0]
+            if len(new_args) == 1
+            else operator.getitem(typing.Union, new_args)
+        )
+    return operator.getitem(origin, new_args[0] if len(new_args) == 1 else new_args)
 
 
 def _warn_unresolvable(fn_name: str, raw_annotation: str, exc: Exception) -> None:
@@ -420,28 +410,7 @@ def _resolve_single_annotation(
         return _UNRESOLVABLE
 
 
-def _resolve_signature_hints(
-    target: Any,
-    signature: inspect.Signature,
-    *,
-    localns: dict[str, Any] | None = None,
-    node_name: str | None = None,
-) -> dict[str, Any]:
-    globalns = _extract_globals(target)
-    fn_name = _callable_label(target, node_name)
-    resolved = {
-        name: _resolve_single_annotation(param.annotation, globalns, localns, fn_name)
-        for name, param in signature.parameters.items()
-        if param.annotation is not inspect.Parameter.empty
-    }
-    if signature.return_annotation is not inspect.Parameter.empty:
-        resolved["return"] = _resolve_single_annotation(
-            signature.return_annotation, globalns, localns, fn_name
-        )
-    return resolved
-
-
-def _resolve_from_type_hints(
+def _merge_resolved_hints(
     target: Any,
     signature: inspect.Signature,
     raw_hints: Mapping[str, Any],
@@ -451,11 +420,11 @@ def _resolve_from_type_hints(
 ) -> dict[str, Any]:
     globalns = _extract_globals(target)
     fn_name = _callable_label(target, node_name)
-    resolved = {
-        name: raw_hints[name] for name in signature.parameters if name in raw_hints
-    }
+    resolved: dict[str, Any] = {}
     for name, param in signature.parameters.items():
-        if name not in resolved and param.annotation is not inspect.Parameter.empty:
+        if name in raw_hints:
+            resolved[name] = raw_hints[name]
+        elif param.annotation is not inspect.Parameter.empty:
             resolved[name] = _resolve_single_annotation(
                 param.annotation, globalns, localns, fn_name
             )
@@ -474,30 +443,26 @@ def _resolve_hints(
     *,
     node_name: str | None = None,
 ) -> dict[str, Any]:
-    target = _hint_target(fn)
+    unwrapped = _unwrap_callable(fn)
+    target = _hint_target(unwrapped)
     if target is None:
         return {}
-    localns = _extract_type_params(fn, target)
-    if _has_explicit_signature(target) and not (
-        isinstance(target, type) and _uses_default_basemodel_init(target)
+    localns = _extract_type_params(fn, unwrapped, target)
+    raw_hints: Mapping[str, Any] = {}
+    if not (
+        _has_explicit_signature(target)
+        and not (isinstance(target, type) and _uses_default_basemodel_init(target))
     ):
-        resolved = _resolve_signature_hints(
-            target, signature, localns=localns, node_name=node_name
-        )
-    else:
         try:
             raw_hints = get_type_hints(target, localns=localns, include_extras=True)
         except Exception:
-            resolved = _resolve_signature_hints(
-                target, signature, localns=localns, node_name=node_name
-            )
-        else:
-            resolved = _resolve_from_type_hints(
-                target, signature, raw_hints, localns=localns, node_name=node_name
-            )
-    if _uses_init_hints(fn):
+            raw_hints = {}
+    resolved = _merge_resolved_hints(
+        target, signature, raw_hints, localns=localns, node_name=node_name
+    )
+    if _uses_init_hints(unwrapped):
         resolved.pop("return", None)
-    owner_cls = _resolve_owner_class(fn, target)
+    owner_cls = _resolve_owner_class(fn, unwrapped, target)
     if owner_cls is not None:
         resolved = {
             name: _substitute_self(ann, owner_cls) for name, ann in resolved.items()

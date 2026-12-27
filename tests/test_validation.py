@@ -7,16 +7,22 @@ import sys
 import warnings
 from collections.abc import Callable, Generator, Iterable
 from dataclasses import dataclass
-from typing import Annotated, Any, TypedDict
+from typing import Annotated, Any, Literal
 
 import pytest
 from pydantic import AfterValidator, ConfigDict
 from pydantic_core import PydanticCustomError
+from typing_extensions import TypedDict as ExtTypedDict
 
 if sys.version_info >= (3, 11):
     from typing import Self as SelfType
 else:
     from typing_extensions import Self as SelfType
+
+if sys.version_info >= (3, 12):
+    from typing import TypedDict
+else:
+    from typing_extensions import TypedDict
 
 from streamlet import Flow, Node, RetryPolicy, Runtime, node
 from streamlet.exceptions import InputValidationError, OutputValidationError
@@ -64,6 +70,15 @@ class _StdDCWithCustomErr:
 
 
 class _StdTDWithCustom(TypedDict):
+    handle: _OpaqueHandle
+    count: int
+
+
+class _ExtTDPlain(ExtTypedDict):
+    count: int
+
+
+class _ExtTDWithCustom(ExtTypedDict):
     handle: _OpaqueHandle
     count: int
 
@@ -714,7 +729,13 @@ method_node = node(name="generic_method")(SubAdder(5).combine)
         rt.run(ns["method_node"], "a", "b", "not-int")
 
 
-def test_typing_self_on_classmethod_and_bound_methods() -> None:
+def test_typing_self_on_classmethod_and_bound_methods(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import typing
+
+    from streamlet.validation import _substitute_self
+
     rt = Runtime()
     w = rt.run(node(_SelfWidget.from_value), "7")
     assert isinstance(w, _SelfWidget) and w.value == 7
@@ -742,6 +763,31 @@ def test_typing_self_on_classmethod_and_bound_methods() -> None:
 
     with pytest.raises(InputValidationError):
         rt.run(node(w.merge), "not-a-widget")
+
+    # Cross-version _substitute_self coverage: UnionType, Callable[..., Self], Literal,
+    # and Python 3.14 class-based typing.Union (__class_getitem__) simulation
+    assert _substitute_self(list[SelfType] | None, _SelfWidget) == (
+        list[_SelfWidget] | None
+    )
+    assert (
+        _substitute_self(Callable[..., SelfType], _SelfWidget)
+        == Callable[..., _SelfWidget]
+    )
+    lit_ann = Literal["a", 1]
+    assert _substitute_self(lit_ann, _SelfWidget) is lit_ann
+
+    class _Py314UnionType:
+        def __class_getitem__(cls, item: Any) -> Any:
+            return ("py314-union", item)
+
+        def __getitem__(self, item: Any) -> Any:
+            raise AssertionError("must dispatch via __class_getitem__, not __getitem__")
+
+    monkeypatch.setattr(typing, "Union", _Py314UnionType)
+    assert _substitute_self(list[SelfType] | None, _SelfWidget) == (
+        "py314-union",
+        (list[_SelfWidget], type(None)),
+    )
 
 
 def test_std_dataclass_and_typeddict_with_custom_field_validation_parity() -> None:
@@ -807,6 +853,21 @@ def test_std_dataclass_and_typeddict_with_custom_field_validation_parity() -> No
     # Explicit __pydantic_config__ is respected (not bypassed by tuple proxy)
     raw = _StrictStdDC(handle=h, count="ignored")  # type: ignore[arg-type]
     assert validate_value(raw, _StrictStdDC) is raw
+
+    # typing_extensions.TypedDict (plain and custom-field) works on ALL Python 3.10-3.14
+    assert get_type_adapter(_ExtTDPlain) is not None
+    assert validate_value({"count": "19"}, _ExtTDPlain) == {"count": 19}
+    with pytest.raises(InputValidationError):
+        validate_value({"count": "bad"}, _ExtTDPlain)
+
+    assert validate_value({"handle": h, "count": "23"}, _ExtTDWithCustom) == {
+        "handle": h,
+        "count": 23,
+    }
+    with pytest.raises(InputValidationError) as ext_td_err:
+        validate_value({"handle": h, "count": "bad"}, _ExtTDWithCustom)
+    assert "count" in str(ext_td_err.value)
+    assert "0.count" not in str(ext_td_err.value)
 
 
 def test_lazy_validator_iterator_translates_errors_and_preserves_laziness() -> None:

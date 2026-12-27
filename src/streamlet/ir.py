@@ -7,26 +7,40 @@ import hashlib
 import importlib
 import inspect
 import json
-import math
 import secrets
 import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass, field, fields, is_dataclass
-from decimal import Decimal
-from enum import Enum
+from dataclasses import dataclass, field
 from typing import Any, Final, Literal, TypeAlias, cast
 from urllib.parse import quote
 
-from immutables import Map as FrozenMap
-
-from streamlet.exceptions import (
-    FlowTimeoutError,
-    InputValidationError,
-    RetryExhaustedError,
-    StreamletError,
-    SyncAwaitableError,
-    WiringError,
+from streamlet._primitives import (
+    EMPTY_MAP,
+    PASSTHROUGH_ERRORS,
+    _freeze_ir_mapping,
+    _has_blocked_node,
+    _require_non_empty,
+    _validate_exc_types,
+    bind_signature,
+    exception_group_children,
+    flatten_exception_group,
+    freeze_mapping,
+    inspect_signature,
+    is_exception_retryable,
+    normalize_tags,
+    safe_str,
+    validate_bool,
+    validate_non_negative_finite,
+    validate_positive_finite,
+    validate_positive_int,
 )
+from streamlet._route_key import (
+    canonical_route_key,
+    contains_nan,
+    format_route_key,
+    route_key_equals,
+)
+from streamlet.exceptions import WiringError
 
 __all__ = [
     "EMPTY_MAP",
@@ -95,7 +109,6 @@ __all__ = [
     "walk_expr",
 ]
 
-EMPTY_MAP: Final[FrozenMap[Any, Any]] = FrozenMap()
 StepPath: TypeAlias = tuple[str, ...]
 
 PATH_ROUTE_DECISION: Final[str] = "$route"
@@ -106,290 +119,6 @@ PATH_SAFE: Final[str] = "safe"
 PATH_SUBFLOW: Final[str] = "$sub"
 PATH_MAP_WILDCARD: Final[str] = "m*"
 PATH_LOOP_WILDCARD: Final[str] = "i*"
-
-PASSTHROUGH_ERRORS: Final[tuple[type[Exception], ...]] = (
-    WiringError,
-    FlowTimeoutError,
-)
-
-_HARD_NON_RETRYABLE: Final[tuple[type[BaseException], ...]] = (
-    WiringError,
-    InputValidationError,
-    FlowTimeoutError,
-    RetryExhaustedError,
-    SyncAwaitableError,
-)
-
-
-def safe_str(obj: Any) -> str:
-    """Convert ``obj`` to ``str``, isolating broken ``__str__`` implementations."""
-    try:
-        return str(obj)
-    except Exception as exc:
-        return f"<{type(obj).__name__}: __str__ raised {type(exc).__name__}>"
-
-
-def exception_group_children(
-    exc: BaseException,
-) -> tuple[BaseException, ...] | None:
-    """Return non-empty child exceptions of an exception group, or ``None``."""
-    sub = getattr(exc, "exceptions", None)
-    if isinstance(sub, tuple) and sub:
-        return cast(tuple[BaseException, ...], sub)
-    return None
-
-
-def flatten_exception_group(exc: BaseException) -> list[BaseException]:
-    """Flatten nested ``BaseExceptionGroup`` / ``ExceptionGroup`` into leaves."""
-    flattened: list[BaseException] = []
-    seen: set[int] = set()
-
-    def _walk(current: BaseException) -> None:
-        current_id = id(current)
-        if current_id in seen:
-            return
-        seen.add(current_id)
-        sub_exceptions = exception_group_children(current)
-        if sub_exceptions is not None:
-            for sub in sub_exceptions:
-                _walk(sub)
-            return
-        flattened.append(current)
-
-    _walk(exc)
-    return flattened
-
-
-def _freeze_nested_mappings(value: Any) -> Any:
-    if isinstance(value, FrozenMap):
-        changed = False
-        frozen_items: dict[Any, Any] = {}
-        for key, val in value.items():
-            frozen_val = _freeze_nested_mappings(val)
-            if frozen_val is not val:
-                changed = True
-            frozen_items[key] = frozen_val
-        return FrozenMap(frozen_items) if changed else value
-    if isinstance(value, Mapping):
-        return FrozenMap(
-            {key: _freeze_nested_mappings(val) for key, val in value.items()}
-        )
-    return value
-
-
-def _freeze_ir_value(value: Any) -> Any:
-    """Recursively freeze standard mutable containers inside IR config/meta."""
-    if isinstance(value, Mapping):
-        return FrozenMap({key: _freeze_ir_value(val) for key, val in value.items()})
-    if isinstance(value, (list, tuple)):
-        return tuple(_freeze_ir_value(item) for item in value)
-    if isinstance(value, (set, frozenset)):
-        return frozenset(_freeze_ir_value(item) for item in value)
-    if isinstance(value, bytearray):
-        return bytes(value)
-    return value
-
-
-def _require_mapping(mapping: Any) -> Mapping[Any, Any] | None:
-    if mapping is None:
-        return None
-    if not isinstance(mapping, Mapping):
-        raise TypeError(f"Expected a Mapping, got {type(mapping).__name__}")
-    return mapping
-
-
-def _freeze_ir_mapping(mapping: Mapping[Any, Any] | None) -> FrozenMap[Any, Any]:
-    """Deeply freeze mappings and nested lists/sets/bytearrays for IR config/meta."""
-    checked = _require_mapping(mapping)
-    if not checked:
-        return EMPTY_MAP
-    return FrozenMap({key: _freeze_ir_value(val) for key, val in checked.items()})
-
-
-def freeze_mapping(
-    mapping: Mapping[Any, Any] | None, *, recursive: bool = True
-) -> FrozenMap[Any, Any]:
-    """Return an immutable ``immutables.Map`` snapshot of ``mapping``."""
-    checked = _require_mapping(mapping)
-    if not checked:
-        return EMPTY_MAP
-    if not recursive:
-        return checked if isinstance(checked, FrozenMap) else FrozenMap(checked)
-    return cast(FrozenMap[Any, Any], _freeze_nested_mappings(checked))
-
-
-def _require_non_empty(label: str, value: Any) -> None:
-    if not isinstance(value, str) or not value.strip():
-        raise WiringError(f"{label} must be a non-empty string")
-
-
-def validate_bool(name: str, value: Any) -> bool:
-    """Validate that ``value`` is strictly a ``bool``."""
-    if not isinstance(value, bool):
-        raise TypeError(f"{name} must be a bool, got {type(value).__name__}")
-    return value
-
-
-def validate_positive_int(name: str, value: Any) -> int:
-    """Validate that ``value`` is a strict ``int >= 1`` (rejecting ``bool``)."""
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{name} must be an int, got {type(value).__name__}")
-    if value < 1:
-        raise ValueError(f"{name} must be >= 1, got {value}")
-    return value
-
-
-def _validate_finite_float(name: str, value: Any, *, positive: bool) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(f"{name} must be a real number, got {type(value).__name__}")
-    try:
-        numeric = float(value)
-    except OverflowError:
-        numeric = math.inf
-    if not math.isfinite(numeric):
-        raise ValueError(f"{name} must be finite, got {value!r}")
-    if positive and numeric <= 0.0:
-        raise ValueError(f"{name} must be > 0, got {value!r}")
-    if not positive and numeric < 0.0:
-        raise ValueError(f"{name} must be >= 0, got {value!r}")
-    return 0.0 if numeric == 0.0 else numeric
-
-
-def validate_non_negative_finite(name: str, value: Any) -> float:
-    """Validate that ``value`` is a finite real number ``>= 0``."""
-    return _validate_finite_float(name, value, positive=False)
-
-
-def validate_positive_finite(name: str, value: Any) -> float:
-    """Validate that ``value`` is a finite real number ``> 0``."""
-    return _validate_finite_float(name, value, positive=True)
-
-
-def _parse_tag(item: Any) -> str:
-    if not isinstance(item, str):
-        raise TypeError(f"each tag must be a str, got {type(item).__name__}")
-    if not item.strip():
-        raise ValueError("tag cannot be empty or whitespace-only")
-    return item
-
-
-def normalize_tags(tags: Iterable[str] | str | None) -> frozenset[str]:
-    """Normalize a tag string or iterable of strings into a ``frozenset[str]``."""
-    raw: Any = tags
-    if raw is None:
-        return frozenset()
-    if isinstance(raw, str):
-        return frozenset({_parse_tag(raw)})
-    if isinstance(raw, (bytes, bytearray)) or not isinstance(raw, Iterable):
-        raise TypeError(
-            f"tags must be str/Iterable[str]/None, got {type(raw).__name__}"
-        )
-    return frozenset(_parse_tag(tag) for tag in raw)
-
-
-def inspect_signature(
-    fn: Callable[..., Any], *, node_name: str | None = None
-) -> inspect.Signature:
-    """Inspect ``fn``'s signature safely across Python 3.10–3.14."""
-    try:
-        if sys.version_info >= (3, 14):
-            import annotationlib
-
-            return inspect.signature(
-                fn, annotation_format=annotationlib.Format.FORWARDREF
-            )
-        return inspect.signature(fn)
-    except (ValueError, TypeError) as exc:
-        label = node_name or getattr(fn, "__qualname__", type(fn).__qualname__)
-        raise WiringError(
-            f"Cannot inspect signature for {label!r}: {exc}",
-            node_name=node_name,
-        ) from exc
-
-
-def bind_signature(
-    signature: inspect.Signature,
-    args: tuple[Any, ...],
-    kwargs: Mapping[str, Any],
-    *,
-    partial: bool = False,
-) -> inspect.BoundArguments:
-    """Bind ``args``/``kwargs`` to ``signature`` with ``POSITIONAL_ONLY + **kw``."""
-    bind_fn = signature.bind_partial if partial else signature.bind
-    params = tuple(signature.parameters.values())
-    var_kw_name = next(
-        (p.name for p in params if p.kind is inspect.Parameter.VAR_KEYWORD),
-        None,
-    )
-    if var_kw_name is None or not kwargs:
-        return bind_fn(*args, **kwargs)
-    pos_only = {p.name for p in params if p.kind is inspect.Parameter.POSITIONAL_ONLY}
-    pos_only_kwargs = {k: v for k, v in kwargs.items() if k in pos_only}
-    if not pos_only_kwargs:
-        return bind_fn(*args, **kwargs)
-    rest_kwargs = {k: v for k, v in kwargs.items() if k not in pos_only}
-    bound = bind_fn(*args, **rest_kwargs)
-    existing = dict(bound.arguments.get(var_kw_name, ()))
-    bound.arguments[var_kw_name] = {
-        key: (pos_only_kwargs[key] if key in pos_only_kwargs else existing[key])
-        for key in kwargs
-        if key in pos_only_kwargs or key in existing
-    }
-    return bound
-
-
-def _validate_exc_types(
-    exc_types: Any, *, field_name: str, error_cls: type[Exception]
-) -> None:
-    if not isinstance(exc_types, tuple) or not exc_types:
-        raise error_cls(f"{field_name} must be a non-empty tuple of Exception classes")
-    for exc_type in exc_types:
-        if not (isinstance(exc_type, type) and issubclass(exc_type, Exception)):
-            raise error_cls(
-                f"{field_name} must contain Exception classes: {exc_type!r}"
-            )
-
-
-def _is_explicitly_opted_in(
-    exc: StreamletError, retry_on: tuple[type[Exception], ...]
-) -> bool:
-    return any(
-        exc_type is not StreamletError
-        and issubclass(exc_type, StreamletError)
-        and isinstance(exc, exc_type)
-        for exc_type in retry_on
-    )
-
-
-def _is_node_blocked(exc: BaseException, retry_on: tuple[type[Exception], ...]) -> bool:
-    if not isinstance(exc, Exception) or isinstance(exc, _HARD_NON_RETRYABLE):
-        return True
-    if isinstance(exc, StreamletError) and not exc.retryable:
-        return not _is_explicitly_opted_in(exc, retry_on)
-    return getattr(exc, "retryable", None) is False
-
-
-def _has_blocked_node(
-    exc: BaseException,
-    retry_on: tuple[type[Exception], ...],
-    seen: set[int] | None = None,
-) -> bool:
-    visited = set() if seen is None else seen
-    exc_id = id(exc)
-    if exc_id in visited:
-        return False
-    visited.add(exc_id)
-    if _is_node_blocked(exc, retry_on):
-        return True
-    sub_exceptions = exception_group_children(exc)
-    if sub_exceptions is None:
-        return False
-    return any(_has_blocked_node(sub, retry_on, visited) for sub in sub_exceptions)
-
-
-def is_exception_retryable(exc: BaseException) -> bool:
-    """Return ``True`` when ``exc`` is retryable under default policy rules."""
-    return not _has_blocked_node(exc, (Exception,))
 
 
 @dataclass(frozen=True, slots=True)
@@ -737,150 +466,6 @@ class Map:
             object.__setattr__(self, "concurrency", validated)
 
 
-def _is_nan_scalar(value: Any) -> bool:
-    if isinstance(value, float):
-        return math.isnan(value)
-    if isinstance(value, complex):
-        return math.isnan(value.real) or math.isnan(value.imag)
-    return isinstance(value, Decimal) and value.is_nan()
-
-
-def _contains_nan(value: Any, active: frozenset[int] = frozenset()) -> bool:
-    if _is_nan_scalar(value):
-        return True
-    obj_id = id(value)
-    if obj_id in active:
-        return False
-    next_active = active | {obj_id}
-    if isinstance(value, (tuple, list, frozenset, set)):
-        return any(_contains_nan(item, next_active) for item in value)
-    if isinstance(value, Mapping):
-        return any(
-            _contains_nan(k, next_active) or _contains_nan(v, next_active)
-            for k, v in value.items()
-        )
-    if is_dataclass(value) and not isinstance(value, type):
-        return any(
-            _contains_nan(getattr(value, dc_field.name), next_active)
-            for dc_field in fields(value)
-        )
-    return False
-
-
-def _route_seq_equals(
-    left: tuple[Any, ...] | list[Any],
-    right: tuple[Any, ...] | list[Any],
-    active: frozenset[tuple[int, int]],
-) -> bool:
-    return len(left) == len(right) and all(
-        _route_key_equals(lhs, rhs, active)
-        for lhs, rhs in zip(left, right, strict=True)
-    )
-
-
-def _route_set_equals(
-    left: frozenset[Any] | set[Any],
-    right: frozenset[Any] | set[Any],
-    active: frozenset[tuple[int, int]],
-) -> bool:
-    if len(left) != len(right):
-        return False
-    remaining = list(right)
-    for lhs in left:
-        match_idx = next(
-            (
-                idx
-                for idx, rhs in enumerate(remaining)
-                if _route_key_equals(lhs, rhs, active)
-            ),
-            None,
-        )
-        if match_idx is None:
-            return False
-        remaining.pop(match_idx)
-    return True
-
-
-def _route_mapping_equals(
-    left: Mapping[Any, Any],
-    right: Mapping[Any, Any],
-    active: frozenset[tuple[int, int]],
-) -> bool:
-    if len(left) != len(right):
-        return False
-    remaining = list(right.items())
-    for lk, lv in left.items():
-        match_idx = next(
-            (
-                idx
-                for idx, (rk, rv) in enumerate(remaining)
-                if _route_key_equals(lk, rk, active)
-                and _route_key_equals(lv, rv, active)
-            ),
-            None,
-        )
-        if match_idx is None:
-            return False
-        remaining.pop(match_idx)
-    return True
-
-
-def _route_dataclass_equals(
-    left: Any,
-    right: Any,
-    active: frozenset[tuple[int, int]],
-) -> bool:
-    return type(left) is type(right) and all(
-        _route_key_equals(getattr(left, f.name), getattr(right, f.name), active)
-        for f in fields(left)
-        if f.compare
-    )
-
-
-def _route_compound_equals(
-    left: Any,
-    right: Any,
-    active: frozenset[tuple[int, int]],
-) -> bool | None:
-    if (isinstance(left, tuple) and isinstance(right, tuple)) or (
-        isinstance(left, list) and isinstance(right, list)
-    ):
-        return _route_seq_equals(left, right, active)
-    if isinstance(left, (frozenset, set)) and isinstance(right, (frozenset, set)):
-        return _route_set_equals(left, right, active)
-    if isinstance(left, Mapping) and isinstance(right, Mapping):
-        return _route_mapping_equals(left, right, active)
-    if (
-        is_dataclass(left)
-        and not isinstance(left, type)
-        and is_dataclass(right)
-        and not isinstance(right, type)
-    ):
-        return _route_dataclass_equals(left, right, active)
-    return None
-
-
-def _route_key_equals(
-    left: Any,
-    right: Any,
-    active: frozenset[tuple[int, int]],
-) -> bool:
-    if isinstance(left, bool) != isinstance(right, bool):
-        return False
-    pair = (id(left), id(right))
-    if pair in active:
-        return True
-    compound = _route_compound_equals(left, right, active | {pair})
-    if compound is not None:
-        return compound
-    return bool(left == right)
-
-
-def route_key_equals(left: Any, right: Any) -> bool:
-    """Compare ``Route`` keys while distinguishing ``bool`` from ``int`` recursively."""
-    return _route_key_equals(left, right, frozenset())
-
-
 @dataclass(frozen=True, slots=True)
 class Route:
     """AST conditional branch table keyed by upstream output."""
@@ -893,7 +478,7 @@ class Route:
         if not branches and self.default is None:
             raise WiringError("Route requires at least one branch or a default")
         for key, _ in branches:
-            if _contains_nan(key):
+            if contains_nan(key):
                 raise WiringError("Route key cannot contain NaN")
         object.__setattr__(self, "branches", branches)
 
@@ -1263,135 +848,6 @@ def _slot_tag(value: Any, ref_index: Mapping[int, list[str]]) -> Any:
 
 def _encode_digest(payload: Any) -> str:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-
-
-def _encode_route_scalar(key: Any) -> tuple[Any, str] | None:
-    if key is None:
-        return ["None", None], "None"
-    key_type = type(key)
-    if key_type is bool:
-        return ["bool", key], repr(key)
-    if key_type is int:
-        return ["int", key], repr(key)
-    if key_type is float:
-        return ["float", repr(key)], repr(key)
-    if key_type is str:
-        return ["str", key], repr(key)
-    if key_type is bytes:
-        return ["bytes", key.hex()], repr(key)
-    return None
-
-
-def _encode_route_enum(key: Enum, active: frozenset[int]) -> tuple[Any, str]:
-    val_canon, val_label = _encode_route_key(key.value, active)
-    canon = ["Enum", _qualified_name(type(key)), key.name, val_canon]
-    label = (
-        f"{type(key).__name__}.{key.name}"
-        if key.name
-        else f"{type(key).__name__}({val_label})"
-    )
-    return canon, label
-
-
-def _encode_route_sequence(
-    key: tuple[Any, ...] | list[Any], active: frozenset[int]
-) -> tuple[Any, str]:
-    pairs = [_encode_route_key(item, active) for item in key]
-    canon = [_qualified_name(type(key)), [c for c, _ in pairs]]
-    labels = [lbl for _, lbl in pairs]
-    if isinstance(key, tuple):
-        label = f"({labels[0]},)" if len(labels) == 1 else f"({', '.join(labels)})"
-    else:
-        label = f"[{', '.join(labels)}]"
-    return canon, label
-
-
-def _encode_route_set(
-    key: set[Any] | frozenset[Any], active: frozenset[int]
-) -> tuple[Any, str]:
-    encoded = [
-        (_encode_digest(c), c, lbl)
-        for c, lbl in (_encode_route_key(item, active) for item in key)
-    ]
-    encoded.sort(key=lambda item: item[0])
-    canon = [_qualified_name(type(key)), [c for _, c, _ in encoded]]
-    body = ", ".join(lbl for _, _, lbl in encoded)
-    if isinstance(key, frozenset):
-        label = f"frozenset({{{body}}})" if body else "frozenset()"
-    else:
-        label = f"{{{body}}}" if body else "set()"
-    return canon, label
-
-
-def _encode_route_mapping(
-    key: Mapping[Any, Any], active: frozenset[int]
-) -> tuple[Any, str]:
-    entries: list[tuple[tuple[str, str], list[Any], str]] = []
-    for k, v in key.items():
-        kc, kl = _encode_route_key(k, active)
-        vc, vl = _encode_route_key(v, active)
-        entries.append(
-            ((_encode_digest(kc), _encode_digest(vc)), [kc, vc], f"{kl}: {vl}")
-        )
-    entries.sort(key=lambda item: item[0])
-    canon = [_qualified_name(type(key)), [pair for _, pair, _ in entries]]
-    body = ", ".join(lbl for _, _, lbl in entries)
-    label = f"{{{body}}}" if type(key) is dict else f"{type(key).__name__}({{{body}}})"
-    return canon, label
-
-
-def _encode_route_dataclass(key: Any, active: frozenset[int]) -> tuple[Any, str]:
-    field_items = [
-        (dc_field.name, _encode_route_key(getattr(key, dc_field.name), active))
-        for dc_field in fields(key)
-    ]
-    canon = [
-        "dataclass",
-        _qualified_name(type(key)),
-        [[name, c] for name, (c, _) in field_items],
-    ]
-    body = ", ".join(f"{name}={lbl}" for name, (_, lbl) in field_items)
-    return canon, f"{type(key).__name__}({body})"
-
-
-def _encode_route_compound(key: Any, active: frozenset[int]) -> tuple[Any, str] | None:
-    if isinstance(key, (tuple, list)):
-        return _encode_route_sequence(key, active)
-    if isinstance(key, (frozenset, set)):
-        return _encode_route_set(key, active)
-    if isinstance(key, Mapping):
-        return _encode_route_mapping(key, active)
-    if is_dataclass(key) and not isinstance(key, type):
-        return _encode_route_dataclass(key, active)
-    return None
-
-
-def _encode_route_key(key: Any, active: frozenset[int]) -> tuple[Any, str]:
-    if isinstance(key, Enum):
-        return _encode_route_enum(key, active)
-    scalar = _encode_route_scalar(key)
-    if scalar is not None:
-        return scalar
-    if inspect.isfunction(key) or inspect.ismethod(key) or isinstance(key, type):
-        qname = _qualified_name(key)
-        return ["callable", _qualified_name(type(key)), qname], qname
-    obj_id = id(key)
-    if obj_id in active:
-        return ["cycle", _qualified_name(type(key))], "<cycle>"
-    compound = _encode_route_compound(key, active | {obj_id})
-    if compound is not None:
-        return compound
-    return [_qualified_name(type(key)), repr(key)], repr(key)
-
-
-def canonical_route_key(key: Any) -> Any:
-    """Return a hash-seed-independent canonical JSON representation of a route key."""
-    return _encode_route_key(key, frozenset())[0]
-
-
-def format_route_key(key: Any) -> str:
-    """Return a deterministic human-readable label for a route key."""
-    return _encode_route_key(key, frozenset())[1]
 
 
 def _digest_bind(expr: Bind, ref_index: Mapping[int, list[str]]) -> list[Any]:

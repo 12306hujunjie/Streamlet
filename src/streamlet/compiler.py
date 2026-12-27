@@ -9,6 +9,12 @@ from enum import Enum
 from typing import Any, Final, Literal, TypeAlias
 
 from streamlet import ir
+from streamlet._primitives import (
+    EMPTY_MAP,
+    bind_signature,
+    freeze_mapping,
+    inspect_signature,
+)
 from streamlet.exceptions import WiringError
 from streamlet.ir import Expr, NodeSpec, StepPath
 
@@ -80,7 +86,7 @@ _PIPE_MAYBE_SINGLE: Final[_PipeShape] = _PipeShape(
 @dataclass(frozen=True, slots=True)
 class _PendingBind:
     args: tuple[Any, ...] = ()
-    kwargs: Mapping[str, Any] = ir.EMPTY_MAP
+    kwargs: Mapping[str, Any] = EMPTY_MAP
 
     @property
     def is_empty(self) -> bool:
@@ -198,7 +204,7 @@ def _validate_partial_bind(
     signature: inspect.Signature, spec: NodeSpec, bind: _PendingBind
 ) -> None:
     try:
-        ir.bind_signature(signature, bind.args, bind.kwargs, partial=True)
+        bind_signature(signature, bind.args, bind.kwargs, partial=True)
     except TypeError as exc:
         raise WiringError(
             f"Invalid binding for {spec.id!r}: {exc}", node_name=spec.name
@@ -368,7 +374,7 @@ def _merge_bind(outer: _PendingBind, inner: ir.Bind) -> _PendingBind:
         raise WiringError(f"Duplicate keyword in nested Bind: {', '.join(overlap)}")
     return _PendingBind(
         args=(*inner.args, *outer.args),
-        kwargs=ir.freeze_mapping({**inner.kwargs, **outer.kwargs}, recursive=False),
+        kwargs=freeze_mapping({**inner.kwargs, **outer.kwargs}, recursive=False),
     )
 
 
@@ -392,7 +398,7 @@ def _export_binding(
     expr: Expr,
     output: _PipeShape,
     binding: _Binding,
-    inherited: Mapping[int, _VisibleEntry] = ir.EMPTY_MAP,
+    inherited: Mapping[int, _VisibleEntry] = EMPTY_MAP,
 ) -> _CompileResult:
     if output.kind == "empty":
         return _CompileResult(output=output, exported=inherited)
@@ -407,7 +413,7 @@ def _compile_node(
     segment = ir.node_segment(spec.name)
     leaf_static = (*ctx.static_path, segment)
     leaf_rel = (*ctx.rel_path, segment)
-    signature = ir.inspect_signature(spec.fn, node_name=spec.name)
+    signature = inspect_signature(spec.fn, node_name=spec.name)
     if ctx.is_entry:
         _validate_partial_bind(signature, spec, ctx.pending_bind)
         mode = (
@@ -593,7 +599,7 @@ def _repeat_entry_node(
     spec = expr.spec
     leaf_static = (*static_path, ir.node_segment(spec.name))
     min_pos, max_pos, pure_varargs = _remaining_arity(
-        ir.inspect_signature(spec.fn, node_name=spec.name), spec, pending_bind
+        inspect_signature(spec.fn, node_name=spec.name), spec, pending_bind
     )
     out_modes[(loop_path, leaf_static)] = _select_pipe_mode(
         spec, pipe, min_pos, max_pos, pure_varargs
@@ -853,10 +859,10 @@ def compile_flow(expr: Expr) -> CompiledFlow:
     return CompiledFlow(
         expr=expr,
         topology_digest=ir.topology_digest(expr),
-        node_specs=ir.freeze_mapping(state.node_specs),
-        pipe_modes=ir.freeze_mapping(state.pipe_modes),
-        loop_repeat_modes=ir.freeze_mapping(state.loop_repeat_modes),
-        resolved_refs=ir.freeze_mapping(state.resolved_refs),
+        node_specs=freeze_mapping(state.node_specs),
+        pipe_modes=freeze_mapping(state.pipe_modes),
+        loop_repeat_modes=freeze_mapping(state.loop_repeat_modes),
+        resolved_refs=freeze_mapping(state.resolved_refs),
         retained_paths=retained_paths,
         ext_kinds=frozenset(state.ext_kinds),
     )

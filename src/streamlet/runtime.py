@@ -13,15 +13,17 @@ from typing import Any, Protocol, TypeAlias, TypeVar, overload
 import anyio
 
 from streamlet import ir, spi
+from streamlet._middlewares import _toggle_validation_middleware, default_middlewares
+from streamlet._primitives import (
+    EMPTY_MAP,
+    freeze_mapping,
+    validate_bool,
+    validate_positive_finite,
+)
 from streamlet.compiler import CompiledFlow, compile_flow
 from streamlet.exceptions import WiringError
-from streamlet.ir import EMPTY_MAP, Expr
-from streamlet.local import (
-    LocalExecutor,
-    LocalRunner,
-    default_middlewares,
-    toggle_validation_middleware,
-)
+from streamlet.ir import Expr
+from streamlet.local import LocalExecutor, LocalRunner
 
 __all__ = ["Runtime", "current_runtime"]
 
@@ -100,8 +102,8 @@ def _resolve_middleware_override(
             raise WiringError("Cannot specify both middlewares and validate in with_()")
         return tuple(middlewares)
     if not isinstance(validate, EllipsisType):
-        return toggle_validation_middleware(
-            current, ir.validate_bool("validate", validate)
+        return _toggle_validation_middleware(
+            current, validate_bool("validate", validate)
         )
     return None
 
@@ -131,7 +133,7 @@ def _collect_local_updates(
     if not isinstance(concurrency, EllipsisType):
         updates["concurrency"] = concurrency
     if not isinstance(strict_tags, EllipsisType):
-        updates["strict_tags"] = ir.validate_bool("strict_tags", strict_tags)
+        updates["strict_tags"] = validate_bool("strict_tags", strict_tags)
     if not isinstance(executors, EllipsisType):
         updates["executors"] = tuple(executors)
     if not isinstance(resources, EllipsisType):
@@ -186,7 +188,7 @@ class Runtime:
         strict_tags: bool = False,
         validate: bool | None = None,
     ) -> None:
-        validated_strict = ir.validate_bool("strict_tags", strict_tags)
+        validated_strict = validate_bool("strict_tags", strict_tags)
         if runner is not None:
             if _has_local_init_options(
                 default_executor=default_executor,
@@ -210,7 +212,7 @@ class Runtime:
                 "Cannot specify both middlewares and validate in Runtime()"
             )
         effective_validate = (
-            True if validate is None else ir.validate_bool("validate", validate)
+            True if validate is None else validate_bool("validate", validate)
         )
         effective_middlewares = (
             default_middlewares(validate=effective_validate)
@@ -411,12 +413,12 @@ class Runtime:
     ) -> Any:
         """Compile and execute ``flow`` asynchronously with explicit options."""
         if flow_timeout is not None:
-            flow_timeout = ir.validate_positive_finite("flow_timeout", flow_timeout)
+            flow_timeout = validate_positive_finite("flow_timeout", flow_timeout)
         compiled = _compile_target(flow)
         effective_run_id = run_id or uuid.uuid4().hex
         effective_flow_name = flow_name or ir.default_flow_name(compiled.expr)
-        call_kwargs = ir.freeze_mapping(kwargs, recursive=False)
-        call_metadata = ir.freeze_mapping(metadata)
+        call_kwargs = freeze_mapping(kwargs, recursive=False)
+        call_metadata = freeze_mapping(metadata)
         return await self._runner.arun(
             compiled,
             tuple(args),

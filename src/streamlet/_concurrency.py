@@ -1,0 +1,248 @@
+"""Internal AnyIO concurrency, cancellation, and structured task-group primitives."""
+
+from __future__ import annotations
+
+import math
+import sys
+import threading
+import time
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, Final, TypeVar
+
+import anyio
+import anyio.lowlevel
+
+from streamlet._primitives import PASSTHROUGH_ERRORS, flatten_exception_group
+from streamlet.exceptions import (
+    FlowControlSignal,
+    FlowTimeoutError,
+    StreamletError,
+    WiringError,
+)
+from streamlet.spi import NodeCall
+
+_T = TypeVar("_T")
+_UNSET: Final[object] = object()
+_ACTIVE_CANCEL_SCOPES: ContextVar[tuple[anyio.CancelScope, ...]] = ContextVar(
+    "streamlet_active_cancel_scopes", default=()
+)
+_BOUNDED_RUNNERS: ContextVar[frozenset[int]] = ContextVar(
+    "streamlet_bounded_runners", default=frozenset()
+)
+
+
+@contextmanager
+def _with_cancel_scope(scope: anyio.CancelScope) -> Iterator[None]:
+    token = _ACTIVE_CANCEL_SCOPES.set((*_ACTIVE_CANCEL_SCOPES.get(), scope))
+    try:
+        yield
+    finally:
+        _ACTIVE_CANCEL_SCOPES.reset(token)
+
+
+@contextmanager
+def _guard_bounded_runner(runner_id: int, concurrency: int | None) -> Iterator[None]:
+    if concurrency is None:
+        yield
+        return
+    active = _BOUNDED_RUNNERS.get()
+    if runner_id in active:
+        raise WiringError(
+            f"Cannot re-enter bounded Runtime/LocalRunner (concurrency={concurrency})"
+        )
+    token = _BOUNDED_RUNNERS.set(active | {runner_id})
+    try:
+        yield
+    finally:
+        _BOUNDED_RUNNERS.reset(token)
+
+
+def _current_asyncio_cancelling() -> int:
+    # AnyIO only balances Task.cancel() with Task.uncancel() on Python 3.11+,
+    # so backported Task.cancelling() on Python 3.10 (e.g. backports.asyncio.runner)
+    # stays permanently > 0 after any cancelled CancelScope exits.
+    if sys.version_info >= (3, 11):
+        asyncio_mod = sys.modules.get("asyncio")
+        if asyncio_mod is not None:
+            try:
+                task = asyncio_mod.current_task()
+            except RuntimeError:
+                task = None
+            cancelling = getattr(task, "cancelling", None)
+            if callable(cancelling):
+                return int(cancelling())
+    return 0
+
+
+def _is_current_task_cancelled(cancelling_baseline: int = 0) -> bool:
+    try:
+        if anyio.current_effective_deadline() == -math.inf:
+            return True
+    except RuntimeError:
+        return False
+    return _current_asyncio_cancelling() > cancelling_baseline
+
+
+class _AttemptCancelEvent(threading.Event):
+    """Attempt-local cancel event isolated from outer events and post-return state."""
+
+    def __init__(
+        self,
+        parent: threading.Event | None = None,
+        scopes: tuple[anyio.CancelScope, ...] = (),
+        deadline_mono: float | None = None,
+    ) -> None:
+        super().__init__()
+        self._parent = parent
+        self._scopes = scopes
+        self._deadline_mono = deadline_mono
+        self._owner_thread = threading.get_ident()
+        self._cancelling_at_enter = _current_asyncio_cancelling()
+        self._finished = False
+
+    def mark_finished(self) -> None:
+        self._finished = True
+
+    def attach_scope(self, scope: anyio.CancelScope) -> None:
+        self._scopes = (*self._scopes, scope)
+
+    def _poll_cancelled(self) -> bool:
+        if self._parent is not None and self._parent.is_set():
+            return True
+        if any(scope.cancel_called for scope in self._scopes):
+            return True
+        if self._deadline_mono is not None and time.monotonic() >= self._deadline_mono:
+            return True
+        return threading.get_ident() == self._owner_thread and (
+            _is_current_task_cancelled(self._cancelling_at_enter)
+        )
+
+    def is_set(self) -> bool:
+        if super().is_set():
+            return True
+        if self._finished:
+            return False
+        if self._poll_cancelled():
+            super().set()
+            return True
+        return False
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self.is_set():
+            return True
+        if self._parent is None and not self._scopes and self._deadline_mono is None:
+            return super().wait(timeout)
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        while True:
+            if self.is_set():
+                return True
+            if deadline is None:
+                slice_s = 0.02
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return self.is_set()
+                slice_s = min(0.02, remaining)
+            if super().wait(slice_s):
+                return True
+
+
+async def _check_not_cancelled(
+    call: NodeCall,
+    cancel_event: threading.Event | None = None,
+) -> None:
+    await anyio.lowlevel.checkpoint()
+    effective_event = call.cancel_event if cancel_event is None else cancel_event
+    if effective_event is not None and effective_event.is_set():
+        raise StreamletError(
+            f"Task {call.step_path!r} cancelled",
+            node_name=call.spec.name,
+            retryable=False,
+        )
+
+
+def _build_flow_timeout_error(
+    run_id: str,
+    timeout_seconds: float | None,
+    *,
+    detail: str,
+    node_name: str | None,
+) -> FlowTimeoutError:
+    return FlowTimeoutError(
+        f"Flow {run_id!r} exceeded flow_timeout {detail}",
+        timeout_seconds=timeout_seconds,
+        node_name=node_name,
+    )
+
+
+def _unwrap_task_group_error(exc: BaseException) -> BaseException:
+    flattened = flatten_exception_group(exc)
+    if any(not isinstance(item, (Exception, FlowControlSignal)) for item in flattened):
+        return exc
+    for item in flattened:
+        if isinstance(item, FlowControlSignal):
+            return item
+    for item in flattened:
+        if isinstance(item, PASSTHROUGH_ERRORS):
+            return item
+    if len(flattened) == 1:
+        return flattened[0]
+    return exc
+
+
+async def _run_parallel_branch(
+    branch: Callable[[], Awaitable[_T]],
+    index: int,
+    results: list[Any],
+    limiter: anyio.CapacityLimiter | None,
+    cancel_scope: anyio.CancelScope,
+) -> None:
+    try:
+        if limiter is None:
+            results[index] = await branch()
+        else:
+            async with limiter:
+                results[index] = await branch()
+    except anyio.get_cancelled_exc_class():
+        cancel_scope.cancel()
+        raise
+
+
+async def _run_parallel(
+    branches: Sequence[Callable[[], Awaitable[_T]]], *, concurrency: int | None
+) -> list[_T]:
+    total = len(branches)
+    if total == 1:
+        return [await branches[0]()]
+
+    results: list[Any] = [_UNSET] * total
+    limiter = anyio.CapacityLimiter(concurrency) if concurrency is not None else None
+    pending_exc: BaseException | None = None
+    try:
+        async with anyio.create_task_group() as task_group:
+            with _with_cancel_scope(task_group.cancel_scope):
+                for index in range(total):
+                    task_group.start_soon(
+                        _run_parallel_branch,
+                        branches[index],
+                        index,
+                        results,
+                        limiter,
+                        task_group.cancel_scope,
+                    )
+    except BaseException as exc:
+        unwrapped = _unwrap_task_group_error(exc)
+        if unwrapped is exc:
+            raise
+        pending_exc = unwrapped
+    if pending_exc is not None:
+        raise pending_exc
+    if any(item is _UNSET for item in results):
+        await anyio.lowlevel.checkpoint()
+        raise StreamletError(
+            "Parallel branch cancelled unexpectedly",
+            retryable=False,
+        )
+    return results

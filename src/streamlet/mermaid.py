@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, Final, Literal, TypeAlias, cast, get_args
 
 from streamlet import ir
+from streamlet._route_key import format_route_key
 from streamlet.compiler import CompiledFlow
 from streamlet.exceptions import WiringError
 from streamlet.ir import Expr
@@ -127,7 +128,7 @@ def _render_route(expr: ir.Route, builder: _DiagramBuilder) -> _Endpoints:
     exits: list[str] = []
     for key, branch in expr.branches:
         entry, branch_exits = _render_expr(branch, builder)
-        builder.edge(decision_id, entry, label=ir.format_route_key(key))
+        builder.edge(decision_id, entry, label=format_route_key(key))
         exits.extend(branch_exits)
     if expr.default is not None:
         entry, branch_exits = _render_expr(expr.default, builder)

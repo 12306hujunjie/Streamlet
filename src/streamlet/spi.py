@@ -22,13 +22,8 @@ from typing import (
 
 import cloudpickle
 
-from streamlet.compiler import CompiledFlow
-from streamlet.exceptions import StreamletError, SyncAwaitableError
-from streamlet.ir import (
+from streamlet._primitives import (
     EMPTY_MAP,
-    ExtExpr,
-    NodeSpec,
-    RetryPolicy,
     exception_group_children,
     flatten_exception_group,
     freeze_mapping,
@@ -36,6 +31,9 @@ from streamlet.ir import (
     safe_str,
     validate_bool,
 )
+from streamlet.compiler import CompiledFlow
+from streamlet.exceptions import StreamletError, SyncAwaitableError
+from streamlet.ir import ExtExpr, NodeSpec, RetryPolicy
 
 __all__ = [
     "NO_PIPE",

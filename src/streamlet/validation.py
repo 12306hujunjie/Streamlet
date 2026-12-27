@@ -36,13 +36,9 @@ from pydantic import (
 )
 from pydantic_core import InitErrorDetails, PydanticCustomError
 
+from streamlet._primitives import bind_signature, inspect_signature, validate_bool
 from streamlet.exceptions import InputValidationError, OutputValidationError
-from streamlet.ir import (
-    bind_signature,
-    extract_subflow_expr,
-    inspect_signature,
-    validate_bool,
-)
+from streamlet.ir import extract_subflow_expr
 from streamlet.spi import NextCall, NodeCall
 
 __all__ = [

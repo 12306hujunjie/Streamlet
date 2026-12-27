@@ -18,9 +18,15 @@ from typing import (
 )
 
 from streamlet import ir
+from streamlet._primitives import (
+    EMPTY_MAP,
+    inspect_signature,
+    normalize_tags,
+    validate_positive_int,
+)
 from streamlet.compiler import CompiledFlow, compile_flow
 from streamlet.exceptions import WiringError
-from streamlet.ir import EMPTY_MAP, Expr, NodeSpec, OutputRef, RetryPolicy
+from streamlet.ir import Expr, NodeSpec, OutputRef, RetryPolicy
 from streamlet.mermaid import MermaidDirection, render_mermaid
 from streamlet.runtime import current_runtime
 from streamlet.spi import Result
@@ -117,7 +123,7 @@ def _coerce_catch(primary: Expr, other: Any) -> ir.Catch:
 
 def _validate_repeat_count(count: Any) -> int:
     try:
-        return ir.validate_positive_int("repeat count", count)
+        return validate_positive_int("repeat count", count)
     except (TypeError, ValueError) as exc:
         raise WiringError(str(exc)) from exc
 
@@ -459,7 +465,7 @@ def node(
         qualname = getattr(target, "__qualname__", None) or type(target).__qualname__
         target_name = getattr(target, "__name__", None) or type(target).__name__
         resolved_name = target_name if name is None else name
-        ir.inspect_signature(target, node_name=resolved_name)
+        inspect_signature(target, node_name=resolved_name)
         is_async = inspect.iscoroutinefunction(target) or inspect.iscoroutinefunction(
             type(target).__call__
         )
@@ -467,14 +473,14 @@ def node(
             retry_policy = retry
         else:
             retry_policy = RetryPolicy(
-                max_attempts=ir.validate_positive_int("retry", retry)
+                max_attempts=validate_positive_int("retry", retry)
             )
         spec = NodeSpec(
             id=f"{module}.{qualname}" if id is None else id,
             name=resolved_name,
             fn=target,
             is_async=is_async,
-            tags=ir.normalize_tags(tags),
+            tags=normalize_tags(tags),
             retry=retry_policy,
             timeout_s=timeout,
             void=void,

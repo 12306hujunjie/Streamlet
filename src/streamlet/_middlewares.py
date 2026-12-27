@@ -1,0 +1,282 @@
+"""Built-in general-purpose middlewares and default middleware stack assembly."""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Sequence
+from dataclasses import replace
+from typing import Any
+
+import anyio
+import anyio.lowlevel
+
+from streamlet import spi
+from streamlet._concurrency import (
+    _AttemptCancelEvent,
+    _build_flow_timeout_error,
+    _check_not_cancelled,
+)
+from streamlet._primitives import safe_str, validate_bool, validate_positive_finite
+from streamlet.exceptions import (
+    FlowControlSignal,
+    NodeTimeoutError,
+    RetryExhaustedError,
+)
+from streamlet.ir import RetryPolicy
+from streamlet.validation import PydanticValidationMiddleware
+
+
+def _build_timeout_error(call: spi.NodeCall, timeout_s: float) -> Exception:
+    flow_deadline = call.flow_deadline_mono
+    node_name = call.spec.name
+    if flow_deadline is not None and (
+        (call.deadline_mono is not None and call.deadline_mono >= flow_deadline)
+        or time.monotonic() >= flow_deadline
+    ):
+        flow_timeout = (
+            call.flow_timeout_s if call.flow_timeout_s is not None else timeout_s
+        )
+        return _build_flow_timeout_error(
+            call.run_id,
+            flow_timeout,
+            detail=f"at {call.step_path!r}",
+            node_name=node_name,
+        )
+    return NodeTimeoutError(
+        f"Node {node_name!r} timed out ({timeout_s}s, attempt {call.attempt})",
+        timeout_seconds=timeout_s,
+        node_name=node_name,
+    )
+
+
+class TimeoutMiddleware:
+    """Built-in :class:`~streamlet.spi.Middleware` enforcing per-attempt timeout."""
+
+    async def __call__(self, call: spi.NodeCall, call_next: spi.NextCall) -> Any:
+        """Apply ``call.timeout_s`` via ``anyio.fail_after`` and ``cancel_event``."""
+        if call.timeout_s is None:
+            return await call_next(call)
+        timeout_s = validate_positive_finite("timeout_s", call.timeout_s)
+        attempt_event = _AttemptCancelEvent(parent=call.cancel_event)
+        attempt_call = replace(
+            call,
+            cancel_event=attempt_event,
+            deadline_mono=time.monotonic() + timeout_s,
+        )
+        try:
+            with anyio.fail_after(timeout_s) as scope:
+                attempt_event.attach_scope(scope)
+                result = await call_next(attempt_call)
+        except TimeoutError as exc:
+            if not scope.cancelled_caught and not scope.cancel_called:
+                raise
+            attempt_event.set()
+            await anyio.lowlevel.checkpoint()
+            raise _build_timeout_error(attempt_call, timeout_s) from exc
+        except anyio.get_cancelled_exc_class():
+            attempt_event.set()
+            raise
+        finally:
+            attempt_event.mark_finished()
+        if scope.cancel_called:
+            attempt_event.set()
+            await anyio.lowlevel.checkpoint()
+            raise _build_timeout_error(attempt_call, timeout_s)
+        return result
+
+
+def _reclamp_attempt_timeout(call: spi.NodeCall) -> spi.NodeCall:
+    if call.flow_deadline_mono is None:
+        return call
+    remaining = call.flow_deadline_mono - time.monotonic()
+    if remaining <= 0.0:
+        raise _build_flow_timeout_error(
+            call.run_id,
+            call.flow_timeout_s,
+            detail="before retry",
+            node_name=call.spec.name,
+        )
+    effective_timeout = (
+        remaining if call.timeout_s is None else min(call.timeout_s, remaining)
+    )
+    return replace(call, timeout_s=effective_timeout)
+
+
+def _check_retry_budgets(
+    call: spi.NodeCall,
+    policy: RetryPolicy,
+    attempt: int,
+    start_mono: float,
+    exc: Exception,
+) -> float:
+    node_name = call.spec.name
+    if attempt >= policy.max_attempts:
+        if policy.max_attempts == 1:
+            raise exc
+        raise RetryExhaustedError(
+            f"Node {node_name!r} exhausted {policy.max_attempts} attempts: "
+            f"{safe_str(exc)}",
+            attempts=policy.max_attempts,
+            last_exception=exc,
+            node_name=node_name,
+        ) from exc
+    delay_s = policy.compute_delay(attempt)
+    if (
+        policy.max_duration is not None
+        and (time.monotonic() - start_mono) + delay_s >= policy.max_duration
+    ):
+        raise RetryExhaustedError(
+            f"Node {node_name!r} exceeded max_duration ({policy.max_duration}s)",
+            attempts=attempt,
+            last_exception=exc,
+            node_name=node_name,
+        ) from exc
+    if (
+        call.flow_deadline_mono is not None
+        and time.monotonic() + delay_s >= call.flow_deadline_mono
+    ):
+        raise _build_flow_timeout_error(
+            call.run_id,
+            call.flow_timeout_s,
+            detail="during retry backoff",
+            node_name=node_name,
+        ) from exc
+    return delay_s
+
+
+class RetryMiddleware:
+    """Built-in :class:`~streamlet.spi.Middleware` enforcing ``RetryPolicy``."""
+
+    async def __call__(self, call: spi.NodeCall, call_next: spi.NextCall) -> Any:
+        """Retry failing attempts with capped exponential backoff and budget checks."""
+        await _check_not_cancelled(call)
+        policy = call.retry
+        if policy is None:
+            return await call_next(call)
+        start_mono = time.monotonic()
+        attempt = 1
+        while True:
+            await _check_not_cancelled(call)
+            try:
+                attempt_call = _reclamp_attempt_timeout(replace(call, attempt=attempt))
+                return await call_next(attempt_call)
+            except Exception as exc:
+                if not policy.should_retry(exc):
+                    raise
+                delay_s = _check_retry_budgets(call, policy, attempt, start_mono, exc)
+                if delay_s > 0.0:
+                    await anyio.sleep(delay_s)
+                attempt += 1
+
+
+class LoggingMiddleware:
+    """Built-in :class:`~streamlet.spi.Middleware` logging node lifecycle events."""
+
+    def __init__(
+        self, logger_name: str = "streamlet", level: int = logging.INFO
+    ) -> None:
+        self._logger = logging.getLogger(logger_name)
+        self._level = level
+
+    async def __call__(self, call: spi.NodeCall, call_next: spi.NextCall) -> Any:
+        """Log node start, completion duration, suspension, cancellation, or failure."""
+        start_ns = time.perf_counter_ns()
+        self._logger.log(
+            self._level,
+            "Node started: run_id=%s path=%s node=%s attempt=%d",
+            call.run_id,
+            call.step_path,
+            call.spec.name,
+            call.attempt,
+        )
+        try:
+            result = await call_next(call)
+        except FlowControlSignal:
+            duration_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
+            self._logger.log(
+                self._level,
+                "Node suspended: run_id=%s path=%s node=%s attempt=%d ms=%.2f",
+                call.run_id,
+                call.step_path,
+                call.spec.name,
+                call.attempt,
+                duration_ms,
+            )
+            raise
+        except anyio.get_cancelled_exc_class():
+            duration_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
+            self._logger.log(
+                self._level,
+                "Node cancelled: run_id=%s path=%s node=%s attempt=%d ms=%.2f",
+                call.run_id,
+                call.step_path,
+                call.spec.name,
+                call.attempt,
+                duration_ms,
+            )
+            raise
+        except Exception as exc:
+            duration_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
+            self._logger.log(
+                self._level,
+                "Node failed: run_id=%s path=%s node=%s attempt=%d ms=%.2f error=%s",
+                call.run_id,
+                call.step_path,
+                call.spec.name,
+                call.attempt,
+                duration_ms,
+                f"{type(exc).__name__}: {safe_str(exc)}",
+            )
+            raise
+        duration_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
+        self._logger.log(
+            self._level,
+            "Node finished: run_id=%s path=%s node=%s attempt=%d ms=%.2f",
+            call.run_id,
+            call.step_path,
+            call.spec.name,
+            call.attempt,
+            duration_ms,
+        )
+        return result
+
+
+def default_middlewares(
+    outer: Sequence[spi.Middleware] = (),
+    attempt: Sequence[spi.Middleware] = (),
+    *,
+    validate: bool = True,
+) -> tuple[spi.Middleware, ...]:
+    """Build the default explicit onion middleware stack in outer-to-inner order.
+
+    Default order:
+    ``(*outer, RetryMiddleware(), *attempt, [PydanticValidationMiddleware()],
+    TimeoutMiddleware())``.
+    """
+    stack: list[spi.Middleware] = [*outer, RetryMiddleware(), *attempt]
+    if validate_bool("validate", validate):
+        stack.append(PydanticValidationMiddleware())
+    stack.append(TimeoutMiddleware())
+    return tuple(stack)
+
+
+def _toggle_validation_middleware(
+    current: tuple[spi.Middleware, ...], validate: bool
+) -> tuple[spi.Middleware, ...]:
+    """Return ``current`` with :class:`PydanticValidationMiddleware` toggled."""
+    if not validate_bool("validate", validate):
+        return tuple(
+            mw for mw in current if not isinstance(mw, PydanticValidationMiddleware)
+        )
+    if any(isinstance(mw, PydanticValidationMiddleware) for mw in current):
+        return current
+    items = list(current)
+    timeout_indices = [
+        idx for idx, mw in enumerate(items) if isinstance(mw, TimeoutMiddleware)
+    ]
+    if timeout_indices:
+        items.insert(timeout_indices[0], PydanticValidationMiddleware())
+        return tuple(items)
+    items.append(PydanticValidationMiddleware())
+    return tuple(items)

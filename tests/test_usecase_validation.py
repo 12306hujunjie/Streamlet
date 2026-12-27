@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import functools
+import gc
 import inspect
 import sys
 import threading
 import warnings
+import weakref
 from collections.abc import Callable, Generator, Iterable
 from dataclasses import dataclass
 from typing import Annotated, Any, ForwardRef, Literal, Optional
@@ -159,6 +161,67 @@ def test_default_runtime_validates_inputs_outputs_and_varargs() -> None:
     assert validate_value({"tag": "ok"}, DictSchema) == {"tag": "ok"}
     assert get_type_adapter(Any) is None
     assert get_type_adapter(object) is None
+    assert get_type_adapter(_StdDCWithCustom) is None
+
+
+def test_reflection_cache_has_zero_gc_leak_for_dynamic_callables() -> None:
+    clear_adapter_cache()
+    rt = Runtime()
+
+    def _run_dynamic() -> tuple[
+        weakref.ref[Any],
+        weakref.ref[Any],
+        weakref.ref[Any],
+        weakref.ref[Any],
+    ]:
+        offset = 10
+
+        @node
+        def local_closure(x: int) -> int:
+            return x + offset
+
+        class LocalClass:
+            def __init__(self, x: int) -> None:
+                self.x = x
+
+        class LocalCallable:
+            def __call__(self, x: int) -> int:
+                return x * 2
+
+        class SelfRefClass:
+            def __init__(self, other: SelfType) -> None:
+                self.other = other
+
+        class SlottedCallable:
+            __slots__ = ()
+
+            def __call__(self, x: int) -> int:
+                return x + 5
+
+        inst = LocalCallable()
+        slotted = SlottedCallable()
+        seed_self = object.__new__(SelfRefClass)
+        assert rt.run(local_closure, "1") == 11
+        assert rt.run(local_closure, "2") == 12
+        assert isinstance(rt.run(node(LocalClass), "3"), LocalClass)
+        assert rt.run(node(name="lc")(inst), "4") == 8
+        assert isinstance(rt.run(node(SelfRefClass), seed_self), SelfRefClass)
+        assert rt.run(node(name="slotted")(slotted), "5") == 10
+        return (
+            weakref.ref(local_closure.fn),
+            weakref.ref(LocalClass),
+            weakref.ref(inst),
+            weakref.ref(SelfRefClass),
+        )
+
+    closure_ref, cls_ref, inst_ref, self_cls_ref = _run_dynamic()
+    gc.collect()
+    assert closure_ref() is None
+    assert cls_ref() is None
+    assert inst_ref() is None
+    clear_adapter_cache()
+    gc.collect()
+    assert self_cls_ref() is None
 
 
 def test_default_self_healing_output_retry_and_hard_input_error() -> None:

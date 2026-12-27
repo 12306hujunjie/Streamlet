@@ -7,6 +7,7 @@ import asyncio
 import concurrent.futures
 import contextvars
 import copy
+import inspect
 import logging
 import multiprocessing
 import pickle
@@ -26,6 +27,8 @@ import pytest
 from immutables import Map as FrozenMap
 
 import streamlet
+import streamlet.ir as ir_mod
+import streamlet.local as local_mod
 from streamlet import (
     Error,
     ErrorRecord,
@@ -1676,6 +1679,103 @@ def test_top_level_exports_exact_19() -> None:
         assert hasattr(streamlet, name)
 
 
+def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
+    expected_ir_all = {
+        "EMPTY_MAP",
+        "Bind",
+        "Catch",
+        "Error",
+        "ErrorSentinel",
+        "Expr",
+        "ExtExpr",
+        "Loop",
+        "Map",
+        "Named",
+        "NodeExpr",
+        "NodeSpec",
+        "OutputRef",
+        "Par",
+        "RetryPolicy",
+        "Route",
+        "Safe",
+        "Seq",
+        "StepPath",
+        "default_flow_name",
+        "extract_subflow_expr",
+        "format_step_path",
+        "freeze_mapping",
+        "iter_children_with_segments",
+        "parse_step_path",
+        "topology_digest",
+        "walk_expr",
+    }
+    assert set(ir_mod.__all__) == expected_ir_all
+    assert len(ir_mod.__all__) == 27
+
+    expected_local_all = {
+        "LocalExecutor",
+        "LocalRunner",
+        "LoggingMiddleware",
+        "RetryMiddleware",
+        "TimeoutMiddleware",
+        "default_middlewares",
+    }
+    assert set(local_mod.__all__) == expected_local_all
+    assert not hasattr(local_mod, "toggle_validation_middleware")
+
+    assert "ChildEvaluator" in spi.__all__
+    assert "_seen" not in inspect.signature(ErrorRecord.from_exception).parameters
+    assert list(inspect.signature(Runtime.__init__).parameters)[2:] == [
+        "concurrency",
+        "resources",
+        "validate",
+        "middlewares",
+        "executors",
+        "default_executor",
+        "strict_tags",
+        "extensions",
+    ]
+
+    with pytest.raises(WiringError, match="Flow expects an IR Expr"):
+        Flow("bad")  # type: ignore[arg-type]
+
+    @node
+    def identity(x: int) -> int:
+        return x
+
+    plain_call = NodeCall("r", "f", "/@id", identity.spec, args=(1,))
+    assert plain_call.remaining_timeout() is None
+    assert plain_call.is_cancelled() is False
+
+    ev = threading.Event()
+    timed_call = NodeCall(
+        "r", "f", "/@id", identity.spec, args=(1,), timeout_s=3.5, cancel_event=ev
+    )
+    assert timed_call.remaining_timeout() == 3.5
+    assert timed_call.is_cancelled() is False
+    ev.set()
+    assert timed_call.is_cancelled() is True
+
+
+async def test_node_call_remaining_timeout_inside_timeout_middleware() -> None:
+    seen_inside: list[tuple[float | None, bool]] = []
+
+    class ProbeInsideTimeoutMW:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            seen_inside.append((call.remaining_timeout(), call.is_cancelled()))
+            return await call_next(call)
+
+    @node(timeout=2.0)
+    async def fast(x: int) -> int:
+        return x + 1
+
+    rt = Runtime(middlewares=[TimeoutMiddleware(), ProbeInsideTimeoutMW()])
+    assert await rt.aexecute(fast, args=(4,), flow_timeout=5.0) == 5
+    rem, cancelled = seen_inside[0]
+    assert rem is not None and 0.0 < rem <= 2.0
+    assert cancelled is False
+
+
 def test_architecture_invariants_dag_layers_and_runtime_hygiene() -> None:
     pkg_dir = Path(__file__).resolve().parents[1] / "src" / "streamlet"
     py_files = sorted(pkg_dir.rglob("*.py"))
@@ -1749,6 +1849,15 @@ def test_architecture_invariants_dag_layers_and_runtime_hygiene() -> None:
     facades = {"dsl", "runtime", "streamlet"}
     assert graph.get("exceptions", set()) == set(), (
         f"exceptions must not depend on internal modules: {graph.get('exceptions')}"
+    )
+    assert graph.get("_route_key", set()) == set(), (
+        f"_route_key must not depend on internal modules: {graph.get('_route_key')}"
+    )
+    assert graph.get("_primitives", set()) <= {"exceptions"}, (
+        f"_primitives may only depend on exceptions: {graph.get('_primitives')}"
+    )
+    assert "local" not in graph.get("_middlewares", set()), (
+        f"_middlewares must not depend on local: {graph.get('_middlewares')}"
     )
     assert not (graph.get("runtime", set()) & {"dsl", "streamlet"})
     assert "streamlet" not in graph.get("dsl", set())

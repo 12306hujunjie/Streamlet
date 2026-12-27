@@ -42,6 +42,7 @@ from streamlet.local import (
 from streamlet.mermaid import MermaidCompiler, MermaidDirection, render_mermaid
 from streamlet.spi import (
     NO_PIPE,
+    ChildEvaluator,
     Executor,
     ExtensionContext,
     ExtensionHandler,
@@ -198,7 +199,7 @@ async def check_dsl_inference() -> None:
     _ = ext("hitl", "wait", pipe_out="single", child_pipe="inherit")
     _ = Error
     _ = ErrorRecord
-    _ = RetryPolicy()
+    _ = RetryPolicy(max_duration_s=5.0)
     _ = OutputValidationError("o")
     _ = RoutingError("r")
     _ = StreamletError("x")
@@ -208,6 +209,8 @@ async def check_dsl_inference() -> None:
 
 class _MyMiddleware:
     async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+        assert_type(call.remaining_timeout(), float | None)
+        assert_type(call.is_cancelled(), bool)
         return await call_next(call)
 
 
@@ -216,8 +219,9 @@ class _MyExtHandler:
         assert_type(ctx.active_error, ErrorRecord | None)
         assert_type(ctx.remaining_timeout(), float | None)
         assert_type(ctx.is_cancelled(), bool)
+        evaluator: ChildEvaluator = ctx.eval_child
         _ = NO_PIPE
-        return await ctx.eval_child(0)
+        return await evaluator(0)
 
 
 class _WrappedRunner:
@@ -289,3 +293,6 @@ def check_negative_type_guards() -> None:
     render_mermaid(inc, direction="BAD")  # type: ignore[arg-type]
     MermaidCompiler(direction="NOPE")  # type: ignore[arg-type]
     loop(inc, until=lambda v: v.upper())  # type: ignore[attr-defined]
+    RetryPolicy(max_duration=1.0)  # type: ignore[call-arg]
+    ctx: ExtensionContext = Any  # type: ignore[assignment]
+    _ = ctx.flow_deadline_mono  # type: ignore[attr-defined]

@@ -56,7 +56,7 @@ assert asyncio.run(pipeline.arun("  Fast & Clean  ")) == {"chars": 12, "words": 
 
 ### 1. 串联、并行扇出与批量并发限流
 
-用 `par(a, b)` / `[a, b]` 同时跑多个分支（结果按精确必填元数自动解包传给多参下游），用 `each(item_fn, concurrency=...)`（或简写 `[item_fn, ...]`）对列表元素并发批处理，并可按单步 `concurrency` 或 `Runtime(concurrency=...)` 控制最大并发数：
+用 `par(a, b)` / `[a, b]` 同时跑多个分支（结果按精确必填元数自动解包传给多参下游），用 `each(item_fn, concurrency=...)`（或简写 `[item_fn, ...]`）对列表元素并发批处理，并可按单步 `concurrency` 或 `Runtime(concurrency=...)` 控制最大并发数。强类型或需要独立配置（如步骤级 `concurrency`、入口绑参、独立运行）时优先使用 `par` / `each` / `route`；简单内联管道可使用 `[...]` / `>> {...}` 简写，且路由字典 `{...}` 仅支持放在 `>>` 右侧：
 
 ```python
 from streamlet import Runtime, each, node

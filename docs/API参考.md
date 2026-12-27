@@ -171,6 +171,7 @@ assert (ten >> sub(b=3)).run() == 7
   - 否则若下游允许接收 1 个位置参数（例如 `def summarize(pair, title="default")` 或 `def f(a, *rest)`），则把整个元组 `(res_a, res_b)` 作为单个参数传入，完整保留可选默认参数不被覆盖；
   - 否则若下游不接收任何位置参数，则丢弃上游值；其余不匹配场景在编译期抛出 `WiringError`。
 - `par(a, b)` 本身就是 `Flow`，适合直接作为入口执行、绑定参数 `par(a, b)(k=v)` 或配合 `|` 做兜底；`[a, b]` 是语法糖，适合放在 `>>` 管道中间。
+- **选用建议**：需要完整静态类型推断或独立配置（如入口绑参、步骤级 `concurrency`、`default=`、独立运行）时优先使用 `par()` / `each()` / `route()`；简单内联管道可使用 `[...]` / `>> {...}` 简写，且路由字典 `{...}` 仅支持放在 `>>` 右侧。
 
 ```python
 from streamlet import node, par
@@ -273,7 +274,7 @@ def route(
 ) -> Flow[OutT | _AltT]: ...
 ```
 
-- `route({k1: b1, k2: b2}, default=default_branch)` 是强类型一等组合子（返回 `Flow[OutT]`），支持独立 `.run()`/`.arun()` 及任意组合；`upstream >> {k1: b1, k2: b2, ...: default_branch}` 是等价的字典简写语法糖。
+- `route({k1: b1, k2: b2}, default=default_branch)` 是强类型一等组合子（返回 `Flow[OutT]`），支持独立 `.run()`/`.arun()` 及任意组合；`upstream >> {k1: b1, k2: b2, ...: default_branch}` 是等价的字典简写语法糖（注意 `{...}` 仅支持放在 `>>` 右侧，不能直接作为管道左侧起点）。
 - **精确键匹配**：严格区分 `bool` 与 `int`（`True` 不会误命中 `1`，`False` 不会误命中 `0`），支持 `None` 作为键。
 - **默认分支**：可在 `route()` 中通过 `default=` 参数或在字典中用 `...` 指定默认分支，但不可同时指定二者（否则抛出 `WiringError`）。
 - **未命中行为（运行期可隔离）**：若没有默认分支且运行期键未命中任何分支，抛出 **`RoutingError`**（携带 `step_path`；默认不可重试，但可被 `safe()` 与 `Catch` 捕获，也可通过 `RetryPolicy(retry_on=(RoutingError,))` 显式允许重试）。
@@ -644,7 +645,7 @@ class RetryPolicy:
     backoff_s: float = 0.1
     backoff_factor: float = 2.0
     max_backoff_s: float = 30.0
-    max_duration: float | None = None
+    max_duration_s: float | None = None
     retry_on: tuple[type[Exception], ...] = (Exception,)
     jitter: float = 0.0
 ```
@@ -655,7 +656,7 @@ class RetryPolicy:
 | `backoff_s` | `float` | `0.1` | 首次失败后的基础等待秒数（`>= 0`）。 |
 | `backoff_factor` | `float` | `2.0` | 指数退避倍率（`>= 1.0`），第 `k` 次失败等待 `min(backoff_s * backoff_factor**(k-1), max_backoff_s)`。 |
 | `max_backoff_s` | `float` | `30.0` | 单次退避等待上限秒数（`>= 0`）。 |
-| `max_duration` | `float \| None` | `None` | 整个重试过程允许消耗的总时长上限秒数；超过后立即抛 `RetryExhaustedError`。 |
+| `max_duration_s` | `float \| None` | `None` | 整个重试过程允许消耗的总时长上限秒数；超过后立即抛 `RetryExhaustedError`。 |
 | `retry_on` | `tuple[type[Exception], ...]` | `(Exception,)` | 允许重试的异常类型元组（仅接受 `Exception` 子类）。注意非硬禁用的框架异常（如 `OutputValidationError`、`RoutingError`）需**显式写入**此元组才会重试；而硬不可重试异常（`WiringError`、`InputValidationError`、`FlowTimeoutError`、`RetryExhaustedError`、`SyncAwaitableError`）即使写入 `retry_on` 也绝不重试。 |
 | `jitter` | `float` | `0.0` | 随机抖动比例（`[0.0, 1.0]`），在基准延迟上下浮动 `±jitter`，缓解并发雪崩。 |
 
@@ -739,7 +740,7 @@ assert Runtime(validate=False).run(structured_call, "300") == {"code": "300"}  #
 | `OutputValidationError` | `StreamletError` | 节点返回值 Pydantic 校验失败 | 是 | 仅当显式写入 `retry_on` 时 |
 | `NodeTimeoutError` | `StreamletError, TimeoutError` | 单次节点尝试超出 `@node(timeout=...)` | 是 | **是（默认 `retryable=True`）** |
 | `FlowTimeoutError` | `StreamletError, TimeoutError` | 整条流超出 `execute(..., flow_timeout=...)` | **否（直接穿透）** | **否（硬不可重试）** |
-| `RetryExhaustedError` | `StreamletError` | 节点耗尽 `max_attempts` 或 `max_duration`（`.last_exception` 保留末次异常） | 是（且自动匹配根因类型） | **否（硬不可重试）** |
+| `RetryExhaustedError` | `StreamletError` | 节点耗尽 `max_attempts` 或 `max_duration_s`（`.last_exception` 保留末次异常） | 是（且自动匹配根因类型） | **否（硬不可重试）** |
 | `SyncAwaitableError` | `StreamletError, TypeError` | 同步 `@node` 错误地返回了协程/awaitable 对象 | 是 | **否（硬不可重试）** |
 | `FlowControlSignal` | `BaseException` | 自定义扩展发出的非故障控制流信号（如人工审批暂停挂起） | **否（直接穿透）** | **否（绕过重试环）** |
 
@@ -787,12 +788,12 @@ else:
 
 | 模块 | 主要公开导出 | 典型用途 |
 |---|---|---|
-| `streamlet.spi` | `Middleware`、`Executor`、`FlowRunner`、`FlowCompiler`、`ExtensionHandler`、`NextCall`、`NodeCall`、`ExtensionContext`、`NO_PIPE`、`run_node_callable`、`run_node_callable_sync`、`dumps`、`loads`、`use_flow_context` | 编写各类插件与跨进程序列化 |
-| `streamlet.local` | `LocalRunner`、`LocalExecutor`、`default_middlewares`、`RetryMiddleware`、`TimeoutMiddleware`、`LoggingMiddleware` | 定制本地运行器、编排中间件栈 |
+| `streamlet.spi` | `Middleware`、`Executor`、`FlowRunner`、`FlowCompiler`、`ExtensionHandler`、`NextCall`、`ChildEvaluator`、`NodeCall`（含 `remaining_timeout()` / `is_cancelled()`）、`ExtensionContext`（含 `remaining_timeout()` / `is_cancelled()`）、`FlowContext`、`NodeContext`、`Result`、`ErrorRecord`、`NO_PIPE`、`current_flow`、`run_node_callable`、`run_node_callable_sync`、`dumps`、`loads`、`use_flow_context` | 编写各类插件与跨进程序列化 |
+| `streamlet.local` | `LocalRunner`、`LocalExecutor`、`default_middlewares`、`RetryMiddleware`、`TimeoutMiddleware`、`LoggingMiddleware`（共 6 项） | 定制本地运行器、编排中间件栈 |
 | `streamlet.validation` | `PydanticValidationMiddleware`、`validate_value`、`get_type_adapter`、`clear_adapter_cache` | 定制校验开关或复用 Pydantic 校验器 |
 | `streamlet.dsl` | `ext`（以及顶层已导出的 `node`、`Flow`、`Node`、`par`、`each`、`route`、`named`、`safe`、`loop`） | 构造自定义扩展原语 |
 | `streamlet.compiler` | `CompiledFlow`、`PipeMode`、`ResolvedRef`、`compile_flow`、`to_static_path` | 编写整图运行器或静态编译导出器 |
-| `streamlet.ir` | `EMPTY_MAP`、`Expr`（11 种 IR 节点）、`NodeSpec`、`walk_expr`、`iter_children_with_segments`、`topology_digest`、`default_flow_name`、`format_step_path`、`parse_step_path` | 遍历流程语法树、计算拓扑指纹与规范路径 |
-| `streamlet.mermaid` | `MermaidCompiler`、`render_mermaid` | 复用或参考内置 Mermaid 导出器 |
+| `streamlet.ir` | `EMPTY_MAP`、`freeze_mapping`、`Expr`（11 种 IR 节点：`NodeExpr`/`Bind`/`Seq`/`Par`/`Map`/`Route`/`Catch`/`Safe`/`Loop`/`Named`/`ExtExpr`）、`NodeSpec`、`RetryPolicy`、`OutputRef`、`Error`、`ErrorSentinel`、`StepPath`、`format_step_path`、`parse_step_path`、`iter_children_with_segments`、`walk_expr`、`topology_digest`、`extract_subflow_expr`、`default_flow_name`（共 27 项） | 遍历流程语法树、计算拓扑指纹与规范路径 |
+| `streamlet.mermaid` | `MermaidCompiler`、`MermaidDirection`、`render_mermaid` | 复用或参考内置 Mermaid 导出器 |
 | `streamlet.runtime` | `Runtime`、`current_runtime` | 读取或管理当前上下文运行时 |
 | `streamlet.exceptions` | 全部 9 个框架异常 + `FlowControlSignal` | 精确捕获异常或编写挂起控制流插件 |

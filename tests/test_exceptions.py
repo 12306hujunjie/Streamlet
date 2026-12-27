@@ -46,6 +46,18 @@ class _CustomSlottedSignal(FlowControlSignal):
         super().__init__(f"ticket:{ticket}", step_path="/x[hitl:wait]")
 
 
+class ___(StreamletError):
+    __slots__ = ("__token",)
+
+    def __init__(self, token: str) -> None:
+        self.__token = token
+        super().__init__(f"underscore:{token}")
+
+    @property
+    def token(self) -> str:
+        return self.__token
+
+
 def test_top_level_exports_exact_19() -> None:
     expected = {
         "Error",
@@ -284,3 +296,70 @@ def test_error_record_unified_retryable_sub_errors_and_unwrap() -> None:
     )
     restored_call = loads(dumps(call))
     assert restored_call.flow_timeout_s is None
+
+
+def test_cyclic_exceptions_signals_and_all_underscore_slot_serialization() -> None:
+    # 1. Direct & indirect self-reference in StreamletError.context
+    self_err = StreamletError("self-ref", node_name="n1")
+    self_err.context["self"] = self_err
+
+    # 2. Mutual reference between two StreamletErrors
+    peer_a = NodeTimeoutError("peer-a", timeout_seconds=1.5, node_name="a")
+    peer_b = FlowTimeoutError("peer-b", timeout_seconds=3.0, node_name="b")
+    peer_a.context["peer"] = peer_b
+    peer_b.context["peer"] = peer_a
+
+    # 3. RetryExhaustedError with cyclic last_exception back-reference
+    cause_err = StreamletError("root-cause")
+    retry_err = RetryExhaustedError(
+        "exhausted", attempts=2, last_exception=cause_err, node_name="r"
+    )
+    cause_err.context["parent"] = retry_err
+
+    # 4. FlowControlSignal cyclic payload
+    sig = FlowControlSignal("pause", step_path="/x[hitl:wait]")
+    sig.payload = {"self": sig}
+
+    # 5. All-underscore class name with private __slot (not mangled per Python rules)
+    under_err = ___("secret-val")
+
+    for clone in (
+        lambda obj: pickle.loads(pickle.dumps(obj)),
+        lambda obj: loads(dumps(obj)),
+        copy.deepcopy,
+    ):
+        c_self = clone(self_err)
+        assert isinstance(c_self, StreamletError)
+        assert c_self is not self_err
+        assert c_self.context["self"] is c_self
+        assert c_self.node_name == "n1"
+
+        c_a = clone(peer_a)
+        assert isinstance(c_a, NodeTimeoutError)
+        c_b = c_a.context["peer"]
+        assert isinstance(c_b, FlowTimeoutError)
+        assert c_b.context["peer"] is c_a
+        assert c_a.timeout_seconds == 1.5 and c_b.timeout_seconds == 3.0
+
+        c_retry = clone(retry_err)
+        assert isinstance(c_retry, RetryExhaustedError)
+        assert isinstance(c_retry.last_exception, StreamletError)
+        assert c_retry.__cause__ is c_retry.last_exception
+        assert c_retry.last_exception.context["parent"] is c_retry
+
+        c_sig = clone(sig)
+        assert isinstance(c_sig, FlowControlSignal)
+        assert c_sig.payload["self"] is c_sig
+        assert c_sig.step_path == "/x[hitl:wait]"
+
+        c_under = clone(under_err)
+        assert isinstance(c_under, ___)
+        assert c_under.token == "secret-val"
+        assert hasattr(c_under, "__token")
+
+    # Standard dict state compatibility in __setstate__ & invalid state guard
+    plain = StreamletError("base")
+    plain.__setstate__({"node_name": "restored", "retryable": True})
+    assert plain.node_name == "restored" and plain.retryable is True
+    with pytest.raises(TypeError, match="Unsupported exception state"):
+        plain.__setstate__("invalid-state")

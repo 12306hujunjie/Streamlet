@@ -25,12 +25,13 @@ def _collect_slots(cls: type[BaseException]) -> tuple[str, ...]:
     for base in cls.__mro__:
         raw_slots = base.__dict__.get("__slots__", ())
         slot_iter = (raw_slots,) if isinstance(raw_slots, str) else raw_slots
+        stripped = base.__name__.lstrip("_")
         for slot in slot_iter:
             if slot in ("__dict__", "__weakref__"):
                 continue
             attr_name = (
-                f"_{base.__name__.lstrip('_')}{slot}"
-                if slot.startswith("__") and not slot.endswith("__")
+                f"_{stripped}{slot}"
+                if stripped and slot.startswith("__") and not slot.endswith("__")
                 else slot
             )
             if attr_name not in seen:
@@ -51,22 +52,29 @@ def _extract_error_state(
     return dict_state, slot_state
 
 
-def _allocate_exception(cls: type[BaseException]) -> BaseException:
+def _allocate_exception(
+    cls: type[BaseException], args: tuple[Any, ...]
+) -> BaseException:
     for base in cls.__mro__:
         if base.__module__ == "builtins" and issubclass(base, BaseException):
             inst: BaseException = base.__new__(cls)
+            BaseException.__init__(inst, *args)
             return inst
-    return BaseException.__new__(cls)
-
-
-def _reconstruct_error(
-    cls: type[BaseException],
-    args: tuple[Any, ...],
-    dict_state: dict[str, Any],
-    slot_state: dict[str, Any],
-) -> BaseException:
-    inst = _allocate_exception(cls)
+    inst = BaseException.__new__(cls)
     BaseException.__init__(inst, *args)
+    return inst
+
+
+def _restore_error_state(inst: BaseException, state: Any) -> None:
+    if isinstance(state, dict):
+        dict_state: Mapping[str, Any] = state
+        slot_state: Mapping[str, Any] = {}
+    elif isinstance(state, tuple) and len(state) == 2:
+        raw_dict, raw_slot = state
+        dict_state = raw_dict or {}
+        slot_state = raw_slot or {}
+    else:
+        raise TypeError(f"Unsupported exception state: {type(state).__name__}")
     if dict_state:
         inst.__dict__.update(dict_state)
     for slot, value in slot_state.items():
@@ -77,7 +85,6 @@ def _reconstruct_error(
         and inst.__cause__ is None
     ):
         inst.__cause__ = inst.last_exception
-    return inst
 
 
 class FlowControlSignal(BaseException):
@@ -91,8 +98,14 @@ class FlowControlSignal(BaseException):
         super().__init__(message)
 
     def __reduce__(self) -> tuple[Any, ...]:
-        dict_state, slot_state = _extract_error_state(self)
-        return (_reconstruct_error, (type(self), self.args, dict_state, slot_state))
+        return (
+            _allocate_exception,
+            (type(self), self.args),
+            _extract_error_state(self),
+        )
+
+    def __setstate__(self, state: Any) -> None:
+        _restore_error_state(self, state)
 
 
 class StreamletError(Exception):
@@ -115,8 +128,14 @@ class StreamletError(Exception):
         super().__init__(message)
 
     def __reduce__(self) -> tuple[Any, ...]:
-        dict_state, slot_state = _extract_error_state(self)
-        return (_reconstruct_error, (type(self), self.args, dict_state, slot_state))
+        return (
+            _allocate_exception,
+            (type(self), self.args),
+            _extract_error_state(self),
+        )
+
+    def __setstate__(self, state: Any) -> None:
+        _restore_error_state(self, state)
 
 
 class WiringError(StreamletError):

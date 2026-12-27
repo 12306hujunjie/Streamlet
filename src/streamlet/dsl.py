@@ -25,7 +25,18 @@ from streamlet.mermaid import render_mermaid
 from streamlet.runtime import current_runtime
 from streamlet.spi import Result
 
-__all__ = ["Flow", "Node", "ext", "loop", "named", "node", "par", "safe"]
+__all__ = [
+    "Flow",
+    "Node",
+    "each",
+    "ext",
+    "loop",
+    "named",
+    "node",
+    "par",
+    "route",
+    "safe",
+]
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -52,19 +63,37 @@ def _coerce_list(items: list[Any]) -> Expr:
     return ir.Par(branches=tuple(_coerce_expr(item) for item in items))
 
 
+def _coerce_route(branches: Mapping[Any, Any], *, default: Any = None) -> ir.Route:
+    if not isinstance(branches, Mapping):
+        raise WiringError(
+            f"route() expects a Mapping of branches, got {type(branches).__name__!r}"
+        )
+    branch_items: list[tuple[Any, Expr]] = []
+    ellipsis_default: Expr | None = None
+    for key, branch in branches.items():
+        if key is Ellipsis:
+            if default is not None:
+                raise WiringError(
+                    "Cannot specify both '...' branch and default= in route()"
+                )
+            ellipsis_default = _coerce_expr(branch)
+        else:
+            branch_items.append((key, _coerce_expr(branch)))
+    default_expr = (
+        ellipsis_default
+        if ellipsis_default is not None
+        else (_coerce_expr(default) if default is not None else None)
+    )
+    return ir.Route(branches=tuple(branch_items), default=default_expr)
+
+
 def _coerce_expr(obj: Any, *, allow_route: bool = False) -> Expr:
     if isinstance(obj, Flow):
         return obj.expr
     if isinstance(obj, list):
         return _coerce_list(obj)
     if allow_route and isinstance(obj, Mapping):
-        branches = tuple(
-            (key, _coerce_expr(branch))
-            for key, branch in obj.items()
-            if key is not Ellipsis
-        )
-        default = _coerce_expr(obj[...]) if ... in obj else None
-        return ir.Route(branches=branches, default=default)
+        return _coerce_route(obj)
     expected = "Flow, list, or route dict" if allow_route else "Flow or list"
     raise WiringError(f"Expected {expected}, got {type(obj).__name__!r}")
 
@@ -475,6 +504,46 @@ def par(*branches: Flow[Any] | list[Any]) -> Flow[tuple[Any, ...]]:
     if not branches:
         raise WiringError("par() requires at least one branch")
     return Flow(ir.Par(branches=tuple(_coerce_expr(branch) for branch in branches)))
+
+
+@overload
+def each(body: Flow[OutT], *, concurrency: int | None = None) -> Flow[list[OutT]]: ...
+
+
+@overload
+def each(body: list[Any], *, concurrency: int | None = None) -> Flow[list[Any]]: ...
+
+
+def each(
+    body: Flow[Any] | list[Any], *, concurrency: int | None = None
+) -> Flow[list[Any]]:
+    """Apply ``body`` concurrently to each element of an upstream iterable."""
+    return Flow(ir.Map(body=_coerce_expr(body), concurrency=concurrency))
+
+
+@overload
+def route(
+    branches: Mapping[Any, Flow[OutT]],
+    *,
+    default: Flow[OutT] | None = None,
+) -> Flow[OutT]: ...
+
+
+@overload
+def route(
+    branches: Mapping[Any, Flow[Any] | list[Any]],
+    *,
+    default: Flow[Any] | list[Any] | None = None,
+) -> Flow[Any]: ...
+
+
+def route(
+    branches: Mapping[Any, Flow[Any] | list[Any]],
+    *,
+    default: Flow[Any] | list[Any] | None = None,
+) -> Flow[Any]:
+    """Construct a conditional routing :class:`Flow` keyed by upstream output."""
+    return Flow(_coerce_route(branches, default=default))
 
 
 @overload

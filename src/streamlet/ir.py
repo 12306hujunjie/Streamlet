@@ -644,7 +644,10 @@ class Map:
 
     def __post_init__(self) -> None:
         if self.concurrency is not None:
-            validated = validate_positive_int("concurrency", self.concurrency)
+            try:
+                validated = validate_positive_int("concurrency", self.concurrency)
+            except (TypeError, ValueError) as exc:
+                raise WiringError(str(exc)) from exc
             object.__setattr__(self, "concurrency", validated)
 
 

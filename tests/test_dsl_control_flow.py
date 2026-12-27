@@ -18,9 +18,12 @@ from streamlet import (
     RetryPolicy,
     Runtime,
     WiringError,
+    each,
     loop,
+    named,
     node,
     par,
+    route,
     safe,
 )
 from streamlet.dsl import ext
@@ -785,3 +788,118 @@ def test_routing_error_and_map_input_validation_isolated_while_wiring_passthroug
 
     with pytest.raises(WiringError, match="Cannot re-enter bounded Runtime"):
         bounded_rt.run(safe(reenter_node), 1)
+
+
+async def test_each_concurrency_peak_and_async_combinators() -> None:
+    active = 0
+    peak = 0
+    at_cap = anyio.Event()
+    release = anyio.Event()
+
+    @node
+    async def work(x: int) -> int:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        if active == 2:
+            at_cap.set()
+            release.set()
+        await release.wait()
+        await anyio.lowlevel.checkpoint()
+        active -= 1
+        return x * 10
+
+    @node
+    def emit(label: str) -> str:
+        return label
+
+    bounded_each = each(work, concurrency=2)
+    assert await bounded_each.arun([1, 2, 3, 4]) == [10, 20, 30, 40]
+    assert at_cap.is_set() and peak == 2
+    assert await bounded_each.arun([]) == []
+
+    r_default = route({"a": emit("A"), "b": emit("B")}, default=emit("DEF"))
+    assert await r_default.arun("a") == "A"
+    assert await r_default.arun("z") == "DEF"
+
+
+def test_each_and_route_first_class_combinators() -> None:
+    @node
+    def inc(x: int) -> int:
+        return x + 1
+
+    @node
+    def sum_list(xs: list[int]) -> int:
+        return sum(xs)
+
+    @node
+    def fallback_zero(_val: Any) -> int:
+        return 0
+
+    # 1. each(): .run(), >>, |, safe(), named(), loop(), to_mermaid(), compile()
+    mapped = named("mapped", each(inc, concurrency=2))
+    assert (mapped >> sum_list).run([1, 2, 3]) == 9
+    assert loop(each(inc), max_steps=2).run([1, 2]) == [3, 4]
+    assert each([inc, inc]).run([1, 2]) == [(2, 2), (3, 3)]
+    assert (each(inc) | fallback_zero).run("not-a-list") == 0
+    safe_bad = safe(each(inc)).run("not-a-list")
+    assert not safe_bad.ok and safe_bad.error is not None
+    assert safe_bad.error.matches(InputValidationError)
+    assert "map [...]" in each(inc).to_mermaid()
+    assert each(inc, concurrency=2).compile()
+
+    # Reject invalid concurrency values with WiringError
+    with pytest.raises(WiringError, match="concurrency"):
+        each(inc, concurrency=0)
+    with pytest.raises(WiringError, match="concurrency"):
+        each(inc, concurrency=True)
+
+    # 2. route(): explicit default=, ..., bool/int distinction, composition, errors
+    @node
+    def emit(label: str) -> str:
+        return label
+
+    @node
+    def pick(x: Any) -> Any:
+        return x
+
+    @node
+    def on_route_err(key: Any, err: ErrorRecord) -> str:
+        return f"missed:{key}:{err.matches(RoutingError)}"
+
+    r_default = route({"a": emit("A"), "b": emit("B")}, default=emit("DEF"))
+    assert r_default.run("a") == "A"
+    assert r_default.run("z") == "DEF"
+    assert (pick >> r_default).run("b") == "B"
+
+    # Supports '...' default when default= is omitted, and empty branches with default=
+    r_ellipsis = route({1: emit("one"), ...: emit("other")})
+    assert r_ellipsis.run(1) == "one"
+    assert r_ellipsis.run(True) == "other"  # bool != int
+    assert route({}, default=emit("only-def")).run("anything") == "only-def"
+
+    # Composition with safe(), Catch, named(), loop(), to_mermaid(), compile()
+    strict_route = named("router", route({"vip": emit("VIP")}))
+    assert strict_route.run("vip") == "VIP"
+    assert loop(route({"go": emit("go")}), max_steps=2).run("go") == "go"
+    with pytest.raises(RoutingError, match="no branch matching"):
+        strict_route.run("guest")
+    safe_miss = safe(strict_route).run("guest")
+    assert not safe_miss.ok and safe_miss.error is not None
+    assert safe_miss.error.matches(RoutingError)
+    assert (strict_route | {RoutingError: on_route_err(err=Error)}).run(
+        "guest"
+    ) == "missed:guest:True"
+    assert "route" in strict_route.to_mermaid()
+    assert strict_route.compile()
+
+    # Reject conflicting '...' + default=, empty route without default, non-mapping
+    with pytest.raises(
+        WiringError,
+        match=r"Cannot specify both '\.\.\.' branch and default= in route\(\)",
+    ):
+        route({"a": emit("A"), ...: emit("E")}, default=emit("D"))
+    with pytest.raises(WiringError, match="at least one branch or a default"):
+        route({})
+    with pytest.raises(WiringError, match="expects a Mapping"):
+        route(123)  # type: ignore[arg-type]

@@ -46,26 +46,33 @@ class _CustomSlottedSignal(FlowControlSignal):
         super().__init__(f"ticket:{ticket}", step_path="/x[hitl:wait]")
 
 
-def test_top_level_exports_exact_15() -> None:
+def test_top_level_exports_exact_19() -> None:
     expected = {
         "Error",
         "ErrorRecord",
         "Flow",
         "Node",
+        "OutputValidationError",
         "Result",
         "RetryPolicy",
+        "RoutingError",
         "Runtime",
         "StreamletError",
         "WiringError",
         "current_flow",
+        "each",
         "loop",
         "named",
         "node",
         "par",
+        "route",
         "safe",
     }
-    assert len(streamlet.__all__) == 15
+    assert len(streamlet.__all__) == 19
     assert set(streamlet.__all__) == expected
+    assert streamlet.__all__ == sorted(
+        streamlet.__all__, key=lambda s: (s.islower(), s)
+    )
     for name in expected:
         assert hasattr(streamlet, name)
 

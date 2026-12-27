@@ -12,16 +12,20 @@ from streamlet import (
     ErrorRecord,
     Flow,
     Node,
+    OutputValidationError,
     Result,
     RetryPolicy,
+    RoutingError,
     Runtime,
     StreamletError,
     WiringError,
     current_flow,
+    each,
     loop,
     named,
     node,
     par,
+    route,
     safe,
 )
 from streamlet.compiler import CompiledFlow
@@ -144,6 +148,24 @@ async def check_dsl_inference() -> None:
     assert_type(f_par5, Flow[tuple[Any, ...]])
     assert_type(f_par2.run(1), tuple[int, str])
 
+    f_each = each(inc, concurrency=2)
+    assert_type(f_each, Flow[list[int]])
+    assert_type(f_each.run([1, 2]), list[int])
+    assert_type(await f_each.arun([1, 2]), list[int])
+    f_each_list = each([inc, to_str], concurrency=2)
+    assert_type(f_each_list, Flow[list[Any]])
+
+    f_route = route({"a": inc, "b": inc}, default=inc)
+    assert_type(f_route, Flow[int])
+    assert_type(f_route.run("a"), int)
+    f_route_no_def = route({"a": inc, "b": inc})
+    assert_type(f_route_no_def, Flow[int])
+    mixed_branches: dict[str, Flow[int | str]] = {"a": inc, "b": to_str}
+    f_route_union = route(mixed_branches)
+    assert_type(f_route_union, Flow[int | str])
+    f_route_list = route({"a": [inc, to_str]})
+    assert_type(f_route_list, Flow[Any])
+
     # Node.run / Node.arun bind ParamSpec P (A-07)
     @node
     def kw_node(a: int, *, flag: bool = False) -> str:
@@ -166,6 +188,8 @@ async def check_dsl_inference() -> None:
     _ = Error
     _ = ErrorRecord
     _ = RetryPolicy()
+    _ = OutputValidationError("o")
+    _ = RoutingError("r")
     _ = StreamletError("x")
     _ = WiringError("w")
     _ = current_flow

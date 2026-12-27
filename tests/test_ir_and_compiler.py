@@ -1024,3 +1024,190 @@ def test_par_strict_unpacking_preserves_optional_defaults() -> None:
     c_zero = (par(inc, dbl) >> zero_arg).compile()
     assert PipeMode.DISCARD in c_zero.pipe_modes.values()
     assert rt.run(par(inc, dbl) >> zero_arg, 3) == "discarded"
+
+
+def test_route_key_ssot_empty_out_invariants_and_nodespec_guards() -> None:
+    from streamlet import route
+    from streamlet.ir import _importable_node_ref, _resolve_node_fn, route_key_equals
+
+    # 1. Route key equality SSOT: bool vs int at top level and nested tuples
+    assert route_key_equals(True, 1) is False
+    assert route_key_equals(False, 0) is False
+    assert route_key_equals(True, True) is True
+    assert route_key_equals(1, 1.0) is True
+    assert route_key_equals((True, "a"), (1, "a")) is False
+    assert route_key_equals(((False,), "x"), ((0,), "x")) is False
+    assert route_key_equals((True, ("b", 0)), (True, ("b", 0))) is True
+    assert route_key_equals((True, ("b", 0)), (True, ("b", False))) is False
+
+    @node
+    def leaf(x: int = 1) -> int:
+        return x
+
+    r_true = route({True: leaf})
+    r_one = route({1: leaf})
+    assert r_true != r_one
+    assert r_true.expr != r_one.expr
+    assert (r_true.expr == "not-a-route") is False
+
+    r_tup_true = route({(True, "a"): leaf})
+    r_tup_one = route({(1, "a"): leaf})
+    assert r_tup_true != r_tup_one
+    assert r_tup_true == route({(True, "a"): leaf})
+    assert hash(r_tup_true) == hash(route({(True, "a"): leaf}))
+
+    # 2. Empty-output .out rejected through Bind/Named at AST creation AND in compiler
+    @node(void=True)
+    def void_fn(x: int = 0) -> None:
+        del x
+
+    @node
+    def step_a(x: int = 1) -> int:
+        return x + 1
+
+    @node
+    def consumer(x: Any = None) -> Any:
+        return x
+
+    with pytest.raises(WiringError, match="void node"):
+        _ = void_fn(1).out
+    with pytest.raises(WiringError, match="void node"):
+        _ = named("nv", void_fn).out
+    with pytest.raises(WiringError, match="void node"):
+        _ = named("nv_bind", void_fn(1)).out
+    with pytest.raises(WiringError, match="void node"):
+        _ = named("outer", named("inner", void_fn(1))).out
+    with pytest.raises(WiringError, match="pipe_out='empty'"):
+        _ = named("ne", ext("k", "e", pipe_out="empty")).out
+
+    # Composite empty-output expressions (Seq/Route/Loop ending in void) cannot be
+    # referenced via .out after compilation
+    empty_seq = named("empty_seq", step_a >> void_fn)
+    with pytest.raises(WiringError, match="outside current lexical scope"):
+        (empty_seq >> consumer(x=empty_seq.out)).compile()
+
+    empty_route = named("empty_route", step_a >> {1: void_fn, 2: void_fn})
+    with pytest.raises(WiringError, match="outside current lexical scope"):
+        (empty_route >> consumer(x=empty_route.out)).compile()
+
+    empty_loop = named("empty_loop", loop(void_fn, max_steps=2))
+    with pytest.raises(WiringError, match="outside current lexical scope"):
+        (empty_loop >> consumer(x=empty_loop.out)).compile()
+
+    bound_empty_seq = (step_a >> void_fn)(1)
+    with pytest.raises(WiringError, match="outside current lexical scope"):
+        (bound_empty_seq >> consumer(x=bound_empty_seq.out)).compile()
+
+    # Non-void inner node inside a Bind(Seq((step_a, void_fn))) remains visible
+    assert Runtime().run(bound_empty_seq >> consumer(x=step_a.out)) == 2
+
+    # 3. NodeSpec callable invariant, _resolve_node_fn guard, and _importable_node_ref
+    with pytest.raises(WiringError, match="must be callable") as ns_exc:
+        NodeSpec(id="bad.fn", name="bad_node", fn=None, is_async=False)  # type: ignore[arg-type]
+    assert ns_exc.value.node_name == "bad_node"
+
+    bad_mod = types.ModuleType("_streamlet_broken_ref_mod")
+    bad_mod.__spec__ = types.SimpleNamespace(name=bad_mod.__name__)  # type: ignore[assignment]
+
+    class _ExplodingHolder:
+        @property
+        def spec(self) -> Any:
+            raise RuntimeError("descriptor boom")
+
+    bad_mod.exploding = _ExplodingHolder()  # type: ignore[attr-defined]
+    bad_mod.not_a_node = types.SimpleNamespace(spec=types.SimpleNamespace(fn=123))  # type: ignore[attr-defined]
+    sys.modules[bad_mod.__name__] = bad_mod
+    try:
+        with pytest.raises(AttributeError, match=r"callable \.spec\.fn"):
+            _resolve_node_fn(bad_mod.__name__, "not_a_node")
+
+        def probe_fn(x: int) -> int:
+            return x + 5
+
+        probe_fn.__module__ = bad_mod.__name__
+        probe_fn.__qualname__ = "exploding"
+        assert _importable_node_ref(probe_fn) is None
+        probe_node = node(probe_fn)
+        assert loads(dumps(probe_node)).run(7) == 12
+    finally:
+        sys.modules.pop(bad_mod.__name__, None)
+
+
+def test_route_catch_par_merging_and_loop_edge_branches() -> None:
+    @node
+    def pick(k: str) -> str:
+        return k
+
+    @node
+    def inc(x: int = 1) -> int:
+        return x + 1
+
+    @node
+    def dbl(x: int = 1) -> int:
+        return x * 2
+
+    @node
+    def sqr(x: int = 1) -> int:
+        return x * x
+
+    @node
+    def merge_two(a: int, b: int) -> int:
+        return a * 10 + b
+
+    @node
+    def accept_tuple(t: tuple[int, ...]) -> tuple[int, ...]:
+        return t
+
+    @node
+    def maybe_fail(x: int) -> int:
+        if x < 0:
+            raise ValueError("neg")
+        return x
+
+    rt = Runtime()
+
+    # Route: same-arity Par preserved as UNPACK_PAR; hetero-arity downgrades to SINGLE
+    same_par_route = (
+        pick >> {"a": par(inc, dbl), "b": par(dbl, inc)} >> merge_two
+    ).compile()
+    assert PipeMode.UNPACK_PAR in same_par_route.pipe_modes.values()
+    assert rt.run(same_par_route, "a") == 22
+    assert rt.run(same_par_route, "b") == 22
+
+    hetero_route = pick >> {"a": par(inc, dbl), "b": par(inc, dbl, sqr)}
+    with pytest.raises(WiringError, match="single pipe"):
+        (hetero_route >> merge_two).compile()
+    c_hetero = (hetero_route >> accept_tuple).compile()
+    assert PipeMode.SINGLE in c_hetero.pipe_modes.values()
+    assert rt.run(c_hetero, "a") == (2, 2)
+    assert rt.run(c_hetero, "b") == (2, 2, 1)
+
+    # Catch: same-arity Par preserved; hetero-arity downgrades to SINGLE
+    same_par_catch = ((par(maybe_fail, dbl) | par(dbl, inc)) >> merge_two).compile()
+    assert PipeMode.UNPACK_PAR in same_par_catch.pipe_modes.values()
+    assert rt.run(same_par_catch, 2) == 24
+    assert rt.run(same_par_catch, -1) == -20
+
+    hetero_catch = par(maybe_fail, dbl) | par(inc, dbl, sqr)
+    with pytest.raises(WiringError, match="single pipe"):
+        (hetero_catch >> merge_two).compile()
+    assert rt.run(hetero_catch >> accept_tuple, -1) == (0, -2, 1)
+
+    # loop(..., max_steps=1): does not check repeat-entry wiring and runs once
+    @node
+    def to_str(x: int) -> str:
+        return f"v={x}"
+
+    @node
+    def require_two(a: int, b: int) -> str:
+        return f"{a}+{b}"
+
+    one_step_compiled = loop(require_two, max_steps=1).compile()
+    assert not one_step_compiled.loop_repeat_modes
+    assert rt.run(one_step_compiled, 2, 3) == "2+3"
+    assert rt.run(loop(to_str, max_steps=1), 7) == "v=7"
+
+    # Loop repeat entry with Catch lacking default
+    loop_no_default_catch = loop(maybe_fail | {ValueError: dbl}, max_steps=2).compile()
+    assert loop_no_default_catch.loop_repeat_modes
+    assert rt.run(loop_no_default_catch, -3) == -12

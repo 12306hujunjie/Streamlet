@@ -356,6 +356,18 @@ def _register_spec(spec: NodeSpec, state: _CompileState) -> None:
     state.node_specs[spec.id] = spec
 
 
+def _export_binding(
+    expr: Expr,
+    output: _PipeShape,
+    binding: _Binding,
+    inherited: Mapping[int, _VisibleEntry] = ir.EMPTY_MAP,
+) -> _CompileResult:
+    if output.kind == "empty":
+        return _CompileResult(output=output, exported=inherited)
+    exported = {**inherited, id(expr): binding} if inherited else {id(expr): binding}
+    return _CompileResult(output=output, exported=exported)
+
+
 def _compile_node(
     expr: ir.NodeExpr, ctx: _CompileContext, state: _CompileState
 ) -> _CompileResult:
@@ -380,7 +392,7 @@ def _compile_node(
         scope_depth=ctx.scope_depth,
         rel_path=leaf_rel,
     )
-    return _CompileResult(output=output_shape, exported={id(expr): binding})
+    return _export_binding(expr, output_shape, binding)
 
 
 def _compile_bind(
@@ -405,10 +417,7 @@ def _compile_bind(
         scope_depth=ctx.scope_depth,
         rel_path=ctx.rel_path,
     )
-    return _CompileResult(
-        output=result.output,
-        exported={**result.exported, id(expr): binding},
-    )
+    return _export_binding(expr, result.output, binding, result.exported)
 
 
 def _compile_seq(
@@ -725,10 +734,7 @@ def _compile_named(
         scope_depth=ctx.scope_depth,
         rel_path=(*ctx.rel_path, segment),
     )
-    return _CompileResult(
-        output=result.output,
-        exported={id(expr): binding},
-    )
+    return _export_binding(expr, result.output, binding)
 
 
 def _compile_ext(
@@ -759,7 +765,7 @@ def _compile_ext(
         scope_depth=ctx.scope_depth,
         rel_path=(*ctx.rel_path, segment),
     )
-    return _CompileResult(output=output_shape, exported={id(expr): binding})
+    return _export_binding(expr, output_shape, binding)
 
 
 _CompilerFn: TypeAlias = Callable[[Any, _CompileContext, _CompileState], _CompileResult]

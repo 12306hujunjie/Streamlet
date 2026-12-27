@@ -595,13 +595,9 @@ async def _run_parallel(
     return results
 
 
-def _route_key_equals(left: Any, right: Any) -> bool:
-    return (isinstance(left, bool) == isinstance(right, bool)) and bool(left == right)
-
-
 def _match_route(expr: ir.Route, key: Any, decision_path: str) -> tuple[str, Expr]:
     for index, (branch_key, branch_expr) in enumerate(expr.branches):
-        if _route_key_equals(branch_key, key):
+        if ir.route_key_equals(branch_key, key):
             return ir.route_branch_segment(index), branch_expr
     if expr.default is not None:
         return ir.PATH_ROUTE_DEFAULT, expr.default

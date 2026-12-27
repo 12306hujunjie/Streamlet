@@ -79,6 +79,7 @@ __all__ = [
     "par_segment",
     "parse_step_path",
     "route_branch_segment",
+    "route_key_equals",
     "safe_str",
     "seq_segment",
     "topology_digest",
@@ -432,6 +433,10 @@ def _resolve_node_fn(module: str, qualname: str) -> Callable[..., Any]:
     attr = _lookup_qualname(mod, qualname)
     spec = getattr(attr, "spec", None)
     fn = getattr(spec, "fn", None)
+    if not callable(fn):
+        raise AttributeError(
+            f"Resolved target {module}.{qualname} does not expose a callable .spec.fn"
+        )
     return cast(Callable[..., Any], fn)
 
 
@@ -479,9 +484,10 @@ def _importable_node_ref(fn: Callable[..., Any]) -> tuple[str, str] | None:
         return None
     try:
         attr = _lookup_qualname(mod, qualname)
-    except AttributeError:
+        target_fn = getattr(getattr(attr, "spec", None), "fn", None)
+    except Exception:
         return None
-    if getattr(getattr(attr, "spec", None), "fn", None) is fn:
+    if target_fn is fn:
         return (module, qualname)
     return None
 
@@ -503,6 +509,11 @@ class NodeSpec:
     def __post_init__(self) -> None:
         _require_non_empty("NodeSpec id", self.id)
         _require_non_empty("NodeSpec name", self.name)
+        if not callable(self.fn):
+            raise WiringError(
+                f"NodeSpec fn must be callable, got {type(self.fn).__name__!r}",
+                node_name=self.name,
+            )
         if self.timeout_s is not None:
             validated_timeout = validate_positive_finite("timeout_s", self.timeout_s)
             object.__setattr__(self, "timeout_s", validated_timeout)
@@ -651,6 +662,17 @@ class Map:
             object.__setattr__(self, "concurrency", validated)
 
 
+def route_key_equals(left: Any, right: Any) -> bool:
+    """Compare ``Route`` keys while distinguishing ``bool`` from ``int`` recursively."""
+    if isinstance(left, bool) != isinstance(right, bool):
+        return False
+    if isinstance(left, tuple) and isinstance(right, tuple):
+        return len(left) == len(right) and all(
+            route_key_equals(lhs, rhs) for lhs, rhs in zip(left, right, strict=True)
+        )
+    return bool(left == right)
+
+
 @dataclass(frozen=True, slots=True)
 class Route:
     """AST conditional branch table keyed by upstream output."""
@@ -666,6 +688,20 @@ class Route:
             if isinstance(key, float) and math.isnan(key):
                 raise WiringError("Route key cannot be NaN")
         object.__setattr__(self, "branches", branches)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Route):
+            return NotImplemented
+        return (
+            self.default == other.default
+            and len(self.branches) == len(other.branches)
+            and all(
+                route_key_equals(k1, k2) and b1 == b2
+                for (k1, b1), (k2, b2) in zip(
+                    self.branches, other.branches, strict=True
+                )
+            )
+        )
 
     def __hash__(self) -> int:
         return hash((tuple(branch for _, branch in self.branches), self.default))
@@ -791,6 +827,13 @@ def default_flow_name(expr: Expr) -> str:
     return "flow"
 
 
+def _unwrap_output_target(expr: Expr) -> Expr:
+    current = expr
+    while isinstance(current, (Bind, Named)):
+        current = current.expr
+    return current
+
+
 @dataclass(frozen=True, slots=True)
 class OutputRef:
     """Lexical output reference to a NodeExpr, Bind, Named, or ExtExpr."""
@@ -803,14 +846,15 @@ class OutputRef:
                 f"Invalid OutputRef target {type(self.target).__name__!r}; "
                 "wrap with named('alias', flow)"
             )
-        if isinstance(self.target, NodeExpr) and self.target.spec.void:
+        underlying = _unwrap_output_target(self.target)
+        if isinstance(underlying, NodeExpr) and underlying.spec.void:
             raise WiringError(
-                f"Cannot reference .out of void node {self.target.spec.name!r}"
+                f"Cannot reference .out of void node {underlying.spec.name!r}"
             )
-        if isinstance(self.target, ExtExpr) and self.target.pipe_out == "empty":
+        if isinstance(underlying, ExtExpr) and underlying.pipe_out == "empty":
             raise WiringError(
                 "Cannot reference .out of pipe_out='empty' extension "
-                f"{self.target.kind}:{self.target.name!r}"
+                f"{underlying.kind}:{underlying.name!r}"
             )
 
 

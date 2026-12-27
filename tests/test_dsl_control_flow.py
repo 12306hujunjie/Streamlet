@@ -217,14 +217,31 @@ def test_route_bool_int_none_and_default() -> None:
     def on_default() -> str:
         return "default"
 
+    from streamlet.ir import Route
+
     flow_int = identity >> {1: on_one, None: on_none, ...: on_default}
     flow_bool = identity >> {True: on_true, ...: on_default}
+    flow_tuple_bool = identity >> {(True, "a"): on_true, ...: on_default}
+    flow_tuple_int = identity >> {(1, "a"): on_one, ...: on_default}
+    flow_tuple_both = identity >> Flow(
+        Route(
+            branches=(((True, "a"), on_true.expr), ((1, "a"), on_one.expr)),
+            default=on_default.expr,
+        )
+    )
     rt = Runtime()
     assert rt.run(flow_int, 1) == "one"
     assert rt.run(flow_int, True) == "default"
     assert rt.run(flow_int, None) == "none"
     assert rt.run(flow_bool, True) == "true"
     assert rt.run(flow_bool, 1) == "default"
+    assert rt.run(flow_tuple_bool, (True, "a")) == "true"
+    assert rt.run(flow_tuple_bool, (1, "a")) == "default"
+    assert rt.run(flow_tuple_int, (1, "a")) == "one"
+    assert rt.run(flow_tuple_int, (True, "a")) == "default"
+    assert rt.run(flow_tuple_both, (True, "a")) == "true"
+    assert rt.run(flow_tuple_both, (1, "a")) == "one"
+    assert rt.run(flow_tuple_both, (False, "a")) == "default"
 
     # Unmatched route without default raises RoutingError with step_path
     with pytest.raises(RoutingError, match="no branch matching") as route_err:

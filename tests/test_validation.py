@@ -369,3 +369,62 @@ def test_full_callable_reflection_matrix_and_error_attribution() -> None:
         rt.run(secret_node, 1)
     assert out_exc.value.node_name == "secret_call"
     assert "sk-top-secret-999" not in str(out_exc.value)
+
+
+def test_posonly_optional_with_var_kwargs_validation_parity() -> None:
+    @node
+    def f(
+        x: int, y: int = 1, /, z: int = 2, **kw: Any
+    ) -> tuple[int, int, int, dict[str, Any]]:
+        return x, y, z, kw
+
+    @node
+    def g(x: int = 0, /, **kw: int) -> tuple[int, dict[str, int]]:
+        return x, kw
+
+    @node
+    def no_var_kw(x: int = 0, /) -> int:
+        return x
+
+    @node
+    def src(v: int) -> int:
+        return v
+
+    @node(void=True)
+    def void_src() -> None:
+        return None
+
+    rt_val = Runtime(validate=True)
+    rt_raw = Runtime(validate=False)
+
+    # Direct entry calls: validate=True matches validate=False exactly
+    expected_f = (10, 1, 2, {"x": 99, "y": 88})
+    assert rt_val.run(f, 10, x=99, y=88) == expected_f
+    assert rt_raw.run(f, 10, x=99, y=88) == expected_f
+    assert rt_val.run(f, "10", z="5", x=99, y=88, extra="ok") == (
+        10,
+        1,
+        5,
+        {"x": 99, "y": 88, "extra": "ok"},
+    )
+
+    # Omitted optional pos-only + **kw: int coercion and validation
+    assert rt_val.run(g, x=99) == (0, {"x": 99})
+    assert rt_raw.run(g, x=99) == (0, {"x": 99})
+    assert rt_val.run(g, x="99") == (0, {"x": 99})
+    with pytest.raises(InputValidationError) as bad_kw:
+        rt_val.run(g, x="bad")
+    assert bad_kw.value.node_name == "g"
+
+    # Piped and void-upstream bound flows: validate=True matches validate=False
+    flow_piped = src >> f(x=99, y=88)
+    assert rt_val.run(flow_piped, 10) == expected_f
+    assert rt_raw.run(flow_piped, 10) == expected_f
+
+    flow_void = void_src >> g(x=99)
+    assert rt_val.run(flow_void) == (0, {"x": 99})
+    assert rt_raw.run(flow_void) == (0, {"x": 99})
+
+    # Without **kw, pos-only passed by keyword still raises InputValidationError
+    with pytest.raises(InputValidationError, match="Binding failed"):
+        rt_val.run(no_var_kw, x=99)

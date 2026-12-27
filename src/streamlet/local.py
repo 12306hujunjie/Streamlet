@@ -112,18 +112,17 @@ class LocalExecutor:
         effective_call = replace(call, cancel_event=cancel_event)
         try:
             if call.spec.is_async:
-                result = await spi.run_node_callable(effective_call)
-            else:
-                result = await anyio.to_thread.run_sync(
-                    spi.run_node_callable_sync,
-                    effective_call,
-                    abandon_on_cancel=True,
-                )
+                return await spi.run_node_callable(effective_call)
+            return await anyio.to_thread.run_sync(
+                spi.run_node_callable_sync,
+                effective_call,
+                abandon_on_cancel=True,
+            )
         except anyio.get_cancelled_exc_class():
             cancel_event.set()
             raise
-        cancel_event.mark_finished()
-        return result
+        finally:
+            cancel_event.mark_finished()
 
 
 def _build_timeout_error(call: spi.NodeCall, timeout_s: float) -> Exception:
@@ -162,9 +161,7 @@ class TimeoutMiddleware:
         try:
             with anyio.fail_after(timeout_s) as scope:
                 attempt_event.attach_scope(scope)
-                result = await call_next(attempt_call)
-                attempt_event.mark_finished()
-                return result
+                return await call_next(attempt_call)
         except TimeoutError as exc:
             if not scope.cancelled_caught:
                 raise
@@ -173,6 +170,8 @@ class TimeoutMiddleware:
         except anyio.get_cancelled_exc_class():
             attempt_event.set()
             raise
+        finally:
+            attempt_event.mark_finished()
 
 
 def _check_not_cancelled(call: spi.NodeCall) -> None:

@@ -261,6 +261,33 @@ def _validate_param(
     return _validate_one(raw_value, f"{fn_name}({param.name})")
 
 
+def _bind_inputs(
+    signature: inspect.Signature,
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any],
+) -> inspect.BoundArguments:
+    params = tuple(signature.parameters.values())
+    var_kw_name = next(
+        (p.name for p in params if p.kind is inspect.Parameter.VAR_KEYWORD),
+        None,
+    )
+    if var_kw_name is None or not kwargs:
+        return signature.bind(*args, **kwargs)
+    pos_only = {p.name for p in params if p.kind is inspect.Parameter.POSITIONAL_ONLY}
+    pos_only_kwargs = {k: v for k, v in kwargs.items() if k in pos_only}
+    if not pos_only_kwargs:
+        return signature.bind(*args, **kwargs)
+    rest_kwargs = {k: v for k, v in kwargs.items() if k not in pos_only}
+    bound = signature.bind(*args, **rest_kwargs)
+    existing = dict(bound.arguments.get(var_kw_name, ()))
+    bound.arguments[var_kw_name] = {
+        key: (pos_only_kwargs[key] if key in pos_only_kwargs else existing[key])
+        for key in kwargs
+        if key in pos_only_kwargs or key in existing
+    }
+    return bound
+
+
 def _validate_inputs(
     fn: Callable[..., Any],
     args: tuple[Any, ...],
@@ -272,7 +299,7 @@ def _validate_inputs(
     signature = inspect_signature(fn, node_name=node_name)
     fn_name = _callable_label(fn, node_name)
     try:
-        bound = signature.bind(*args, **kwargs)
+        bound = _bind_inputs(signature, args, kwargs)
     except TypeError as exc:
         raise InputValidationError(
             f"Binding failed for {fn_name}: {exc}", node_name=node_name

@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
+import anyio
 import pytest
 
 from streamlet import (
@@ -478,6 +479,68 @@ async def test_cancel_event_isolation_and_async_is_cancelled_symmetry() -> None:
         await Runtime().aexecute(slow_no_timeout, flow_timeout=0.03)
     assert ft_in_except == [True]
     assert ft_ctx_holder[0].node.is_cancelled() is True
+
+    # Non-cancellation exit freezes is_cancelled() == False even after fail-fast
+    sync_started = threading.Event()
+    async_started = asyncio.Event()
+    sync_cancelled = threading.Event()
+    sync_ctx_holder: list[Any] = []
+    async_ctx_holder: list[Any] = []
+    boom_ctx_holder: list[Any] = []
+
+    @node
+    def slow_sync_branch() -> int:
+        ctx = current_flow()
+        sync_ctx_holder.append(ctx)
+        sync_started.set()
+        for _ in range(200):
+            if ctx.node.is_cancelled():
+                sync_cancelled.set()
+                return -1
+            time.sleep(0.01)
+        return 0
+
+    @node
+    async def slow_async_branch() -> int:
+        ctx = current_flow()
+        async_ctx_holder.append(ctx)
+        async_started.set()
+        await asyncio.sleep(5.0)
+        return 0
+
+    @node(timeout=2.0)
+    async def boom_branch() -> int:
+        ctx = current_flow()
+        boom_ctx_holder.append(ctx)
+        await async_started.wait()
+        await anyio.to_thread.run_sync(sync_started.wait)
+        raise RuntimeError("business-boom")
+
+    with pytest.raises(RuntimeError, match="business-boom"):
+        await Runtime().arun(par(par(slow_sync_branch, slow_async_branch), boom_branch))
+    assert sync_cancelled.wait(timeout=1.0)
+    assert boom_ctx_holder[0].node.is_cancelled() is False
+    assert sync_ctx_holder[0].node.is_cancelled() is True
+    assert async_ctx_holder[0].node.is_cancelled() is True
+
+    # TimeoutMiddleware non-cancellation exception also freezes is_cancelled() == False
+    post_err_cancel = threading.Event()
+    err_ctx_holder: list[Any] = []
+
+    class InjectPostErrCancelMW:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            return await call_next(replace(call, cancel_event=post_err_cancel))
+
+    @node(timeout=2.0)
+    async def biz_err_node() -> int:
+        err_ctx_holder.append(current_flow())
+        raise ValueError("plain-biz-err")
+
+    rt_post = Runtime(middlewares=default_middlewares(outer=[InjectPostErrCancelMW()]))
+    with pytest.raises(ValueError, match="plain-biz-err"):
+        await rt_post.arun(biz_err_node)
+    post_err_cancel.set()
+    assert err_ctx_holder[0].node.is_cancelled() is False
 
 
 async def test_flow_timeout_sets_cancel_event_without_middlewares() -> None:

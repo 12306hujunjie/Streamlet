@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Final, TypeAlias
+from typing import Any, Final, Protocol, TypeAlias
 
 from streamlet import ir
 from streamlet.compiler import CompiledFlow
@@ -12,6 +12,12 @@ from streamlet.exceptions import WiringError
 from streamlet.ir import Expr
 
 __all__ = ["MermaidCompiler", "render_mermaid"]
+
+
+class _HasExpr(Protocol):
+    @property
+    def expr(self) -> Expr: ...
+
 
 _VALID_DIRECTIONS: Final[frozenset[str]] = frozenset({"LR", "RL", "TB", "TD", "BT"})
 
@@ -27,7 +33,14 @@ def _validate_direction(direction: str) -> str:
 
 def _escape_label(text: str) -> str:
     escaped = text
-    for old, new in (('"', "'"), ("\r", " "), ("\n", " "), ("|", "#124;")):
+    for old, new in (
+        ('"', "#quot;"),
+        ("<", "#lt;"),
+        (">", "#gt;"),
+        ("\r", " "),
+        ("\n", " "),
+        ("|", "#124;"),
+    ):
         escaped = escaped.replace(old, new)
     return escaped
 
@@ -190,10 +203,20 @@ def _render_expr(expr: Expr, builder: _DiagramBuilder) -> _Endpoints:
     return _RENDERERS[type(expr)](expr, builder)
 
 
-def render_mermaid(target: Expr | CompiledFlow, *, direction: str = "LR") -> str:
-    """Render an AST :data:`Expr` or :class:`CompiledFlow` into Mermaid syntax."""
+def render_mermaid(
+    target: Expr | CompiledFlow | _HasExpr, *, direction: str = "LR"
+) -> str:
+    """Render a Flow, AST :data:`Expr`, or :class:`CompiledFlow` into Mermaid."""
     valid_direction = _validate_direction(direction)
-    expr = target.expr if isinstance(target, CompiledFlow) else target
+    expr = (
+        target.expr
+        if isinstance(target, CompiledFlow)
+        else ir.extract_subflow_expr(target)
+    )
+    if expr is None:
+        raise WiringError(
+            f"Expected Flow/CompiledFlow/Expr for Mermaid; got {type(target).__name__}"
+        )
     builder = _DiagramBuilder(lines=[f"flowchart {valid_direction}"])
     _render_expr(expr, builder)
     return "\n".join(builder.lines)

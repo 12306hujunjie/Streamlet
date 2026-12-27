@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import inspect
+import json
 import math
 import secrets
 import sys
@@ -18,6 +19,7 @@ from immutables import Map as FrozenMap
 from streamlet.exceptions import (
     FlowTimeoutError,
     InputValidationError,
+    RetryExhaustedError,
     StreamletError,
     SyncAwaitableError,
     WiringError,
@@ -55,6 +57,7 @@ __all__ = [
     "catch_handler_segment",
     "ext_segment",
     "extract_subflow_expr",
+    "flatten_exception_group",
     "flatten_seq",
     "format_step_path",
     "freeze_mapping",
@@ -88,12 +91,29 @@ PATH_SUBFLOW: Final[str] = "$sub"
 PATH_MAP_WILDCARD: Final[str] = "m*"
 PATH_LOOP_WILDCARD: Final[str] = "i*"
 
+_PASSTHROUGH_ERRORS: Final[tuple[type[Exception], ...]] = (
+    WiringError,
+    FlowTimeoutError,
+)
+
 _HARD_NON_RETRYABLE: Final[tuple[type[BaseException], ...]] = (
     WiringError,
     InputValidationError,
     FlowTimeoutError,
+    RetryExhaustedError,
     SyncAwaitableError,
 )
+
+
+def flatten_exception_group(exc: BaseException) -> list[BaseException]:
+    """Flatten nested ``BaseExceptionGroup`` / ``ExceptionGroup`` into leaves."""
+    sub_exceptions = getattr(exc, "exceptions", None)
+    if not isinstance(sub_exceptions, tuple):
+        return [exc]
+    flattened: list[BaseException] = []
+    for sub in sub_exceptions:
+        flattened.extend(flatten_exception_group(sub))
+    return flattened
 
 
 def _freeze_nested_mappings(value: Any) -> Any:
@@ -206,13 +226,24 @@ def normalize_tags(tags: Iterable[str] | str | None) -> frozenset[str]:
     return frozenset(_parse_tag(tag) for tag in raw)
 
 
-def inspect_signature(fn: Callable[..., Any]) -> inspect.Signature:
+def inspect_signature(
+    fn: Callable[..., Any], *, node_name: str | None = None
+) -> inspect.Signature:
     """Inspect ``fn``'s signature safely across Python 3.10–3.14."""
-    if sys.version_info >= (3, 14):
-        import annotationlib
+    try:
+        if sys.version_info >= (3, 14):
+            import annotationlib
 
-        return inspect.signature(fn, annotation_format=annotationlib.Format.FORWARDREF)
-    return inspect.signature(fn)
+            return inspect.signature(
+                fn, annotation_format=annotationlib.Format.FORWARDREF
+            )
+        return inspect.signature(fn)
+    except (ValueError, TypeError) as exc:
+        label = node_name or getattr(fn, "__qualname__", type(fn).__qualname__)
+        raise WiringError(
+            f"Cannot inspect signature for {label!r}: {exc}",
+            node_name=node_name,
+        ) from exc
 
 
 def _validate_exc_types(
@@ -266,7 +297,13 @@ class RetryPolicy:
 
     def should_retry(self, exc: BaseException) -> bool:
         """Return ``True`` when ``exc`` is eligible for another attempt."""
-        if not isinstance(exc, Exception) or isinstance(exc, _HARD_NON_RETRYABLE):
+        if not isinstance(exc, Exception):
+            return False
+        leaves = flatten_exception_group(exc)
+        if any(
+            not isinstance(leaf, Exception) or isinstance(leaf, _HARD_NON_RETRYABLE)
+            for leaf in leaves
+        ):
             return False
         if isinstance(exc, StreamletError) and not exc.retryable:
             return any(
@@ -372,6 +409,7 @@ class Bind:
     kwargs: Mapping[str, Any] = field(default=EMPTY_MAP, hash=False)
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "args", tuple(self.args))
         object.__setattr__(self, "kwargs", freeze_mapping(self.kwargs, recursive=False))
 
 
@@ -403,8 +441,10 @@ class Par:
     branches: tuple[Expr, ...]
 
     def __post_init__(self) -> None:
-        if not self.branches:
+        branches = tuple(self.branches)
+        if not branches:
             raise WiringError("Par requires at least one branch")
+        object.__setattr__(self, "branches", branches)
 
 
 @dataclass(frozen=True, slots=True)
@@ -428,8 +468,10 @@ class Route:
     default: Expr | None = None
 
     def __post_init__(self) -> None:
-        if not self.branches and self.default is None:
+        branches = tuple((key, branch) for key, branch in self.branches)
+        if not branches and self.default is None:
             raise WiringError("Route requires at least one branch or a default")
+        object.__setattr__(self, "branches", branches)
 
 
 @dataclass(frozen=True, slots=True)
@@ -447,6 +489,11 @@ class Catch:
         for exc_spec, handler in self.handlers:
             exc_types: Any = exc_spec if isinstance(exc_spec, tuple) else (exc_spec,)
             _validate_exc_types(exc_types, field_name="Catch", error_cls=WiringError)
+            for exc_type in exc_types:
+                if issubclass(exc_type, _PASSTHROUGH_ERRORS):
+                    raise WiringError(
+                        f"Catch cannot handle passthrough error {exc_type.__name__}"
+                    )
             normalized.append((exc_types, handler))
         object.__setattr__(self, "handlers", tuple(normalized))
 
@@ -506,6 +553,7 @@ class ExtExpr:
         if self.child_pipe not in ("inherit", "single", "empty"):
             raise WiringError(f"Invalid ExtExpr child_pipe: {self.child_pipe!r}")
         object.__setattr__(self, "config", _freeze_ir_mapping(self.config))
+        object.__setattr__(self, "children", tuple(self.children))
 
 
 Expr: TypeAlias = (
@@ -711,56 +759,79 @@ def _qualified_name(obj: Any) -> str:
     return f"{module}.{qualname}"
 
 
-def _slot_tag(value: Any, ref_index: Mapping[int, list[str]]) -> str:
+def _slot_tag(value: Any, ref_index: Mapping[int, list[str]]) -> Any:
     if value is Error:
         return "E"
     if isinstance(value, OutputRef):
         paths = ref_index.get(id(value.target))
         if paths:
-            return f"R:{','.join(paths)}"
-        return f"R:{type(value.target).__name__}"
+            return ["R", paths]
+        return ["R?", type(value.target).__name__]
     return "V"
 
 
-def _digest_header(expr: Any, ref_index: Mapping[int, list[str]]) -> str:
-    if isinstance(expr, NodeExpr):
-        return f"Node({expr.spec.id},{expr.spec.name},{expr.spec.void})"
-    if isinstance(expr, Bind):
-        arg_tags = [_slot_tag(arg, ref_index) for arg in expr.args]
-        kw_tags = [
-            f"{key}={_slot_tag(expr.kwargs[key], ref_index)}"
-            for key in sorted(expr.kwargs)
-        ]
-        return f"Bind({arg_tags},{kw_tags})"
-    if isinstance(expr, Route):
-        keys = [f"{type(key).__qualname__}:{key!r}" for key, _ in expr.branches]
-        return f"Route({keys},{expr.default is not None})"
-    if isinstance(expr, Catch):
-        handlers = [
-            ",".join(_qualified_name(exc_type) for exc_type in exc_types)
-            for exc_types, _ in expr.handlers
-        ]
-        return f"Catch({handlers},{expr.default is not None})"
-    if isinstance(expr, Loop):
-        until_name = _qualified_name(expr.until) if expr.until else "none"
-        return f"Loop({expr.max_steps},{until_name})"
-    if isinstance(expr, Named):
-        return f"Named({expr.alias})"
-    if isinstance(expr, ExtExpr):
-        return (
-            f"Ext({expr.kind},{expr.name},{expr.pipe_out},"
-            f"{expr.child_pipe},{len(expr.children)})"
-        )
-    return type(expr).__name__
+def _encode_digest(payload: Any) -> str:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _digest_bind(expr: Bind, ref_index: Mapping[int, list[str]]) -> list[Any]:
+    arg_tags = [_slot_tag(arg, ref_index) for arg in expr.args]
+    kw_tags = [
+        [key, _slot_tag(expr.kwargs[key], ref_index)] for key in sorted(expr.kwargs)
+    ]
+    return ["Bind", arg_tags, kw_tags]
+
+
+def _digest_route(expr: Route, _ref_index: Mapping[int, list[str]]) -> list[Any]:
+    keys = [[type(key).__qualname__, repr(key)] for key, _ in expr.branches]
+    return ["Route", len(expr.branches), keys, expr.default is not None]
+
+
+def _digest_catch(expr: Catch, _ref_index: Mapping[int, list[str]]) -> list[Any]:
+    handlers = [
+        [_qualified_name(exc_type) for exc_type in exc_types]
+        for exc_types, _ in expr.handlers
+    ]
+    return ["Catch", len(expr.handlers), handlers, expr.default is not None]
+
+
+_DIGEST_BUILDERS: Final[
+    dict[type[Any], Callable[[Any, Mapping[int, list[str]]], list[Any]]]
+] = {
+    NodeExpr: lambda expr, _: ["Node", expr.spec.id, expr.spec.name, expr.spec.void],
+    Bind: _digest_bind,
+    Seq: lambda expr, _: ["Seq", len(expr.steps)],
+    Par: lambda expr, _: ["Par", len(expr.branches)],
+    Map: lambda _expr, _: ["Map"],
+    Route: _digest_route,
+    Catch: _digest_catch,
+    Safe: lambda _expr, _: ["Safe"],
+    Loop: lambda expr, _: [
+        "Loop",
+        expr.max_steps,
+        _qualified_name(expr.until) if expr.until else None,
+    ],
+    Named: lambda expr, _: ["Named", expr.alias],
+    ExtExpr: lambda expr, _: [
+        "Ext",
+        expr.kind,
+        expr.name,
+        expr.pipe_out,
+        expr.child_pipe,
+        len(expr.children),
+    ],
+}
 
 
 def _append_digest_tokens(
     expr: Expr, tokens: list[str], ref_index: Mapping[int, list[str]]
 ) -> None:
-    tokens.append(_digest_header(expr, ref_index))
+    tokens.append("(")
+    tokens.append(_encode_digest(_DIGEST_BUILDERS[type(expr)](expr, ref_index)))
     for segments, child in iter_children_with_segments(expr):
-        tokens.append("/".join(segments))
+        tokens.append(_encode_digest(list(segments)))
         _append_digest_tokens(child, tokens, ref_index)
+    tokens.append(")")
 
 
 def topology_digest(expr: Expr) -> str:

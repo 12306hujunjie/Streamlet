@@ -28,14 +28,14 @@ from streamlet.validation import PydanticValidationMiddleware
 
 
 def _build_timeout_error(call: spi.NodeCall, timeout_s: float) -> Exception:
-    flow_deadline = call.flow_deadline_mono
+    flow_deadline = call._flow_deadline_mono
     node_name = call.spec.name
     if flow_deadline is not None and (
-        (call.deadline_mono is not None and call.deadline_mono >= flow_deadline)
+        (call._deadline_mono is not None and call._deadline_mono >= flow_deadline)
         or time.monotonic() >= flow_deadline
     ):
         flow_timeout = (
-            call.flow_timeout_s if call.flow_timeout_s is not None else timeout_s
+            call._flow_timeout_s if call._flow_timeout_s is not None else timeout_s
         )
         return _build_flow_timeout_error(
             call.run_id,
@@ -62,7 +62,7 @@ class TimeoutMiddleware:
         attempt_call = replace(
             call,
             cancel_event=attempt_event,
-            deadline_mono=time.monotonic() + timeout_s,
+            _deadline_mono=time.monotonic() + timeout_s,
         )
         try:
             with anyio.fail_after(timeout_s) as scope:
@@ -87,13 +87,13 @@ class TimeoutMiddleware:
 
 
 def _reclamp_attempt_timeout(call: spi.NodeCall) -> spi.NodeCall:
-    if call.flow_deadline_mono is None:
+    if call._flow_deadline_mono is None:
         return call
-    remaining = call.flow_deadline_mono - time.monotonic()
+    remaining = call._flow_deadline_mono - time.monotonic()
     if remaining <= 0.0:
         raise _build_flow_timeout_error(
             call.run_id,
-            call.flow_timeout_s,
+            call._flow_timeout_s,
             detail="before retry",
             node_name=call.spec.name,
         )
@@ -123,22 +123,22 @@ def _check_retry_budgets(
         ) from exc
     delay_s = policy.compute_delay(attempt)
     if (
-        policy.max_duration is not None
-        and (time.monotonic() - start_mono) + delay_s >= policy.max_duration
+        policy.max_duration_s is not None
+        and (time.monotonic() - start_mono) + delay_s >= policy.max_duration_s
     ):
         raise RetryExhaustedError(
-            f"Node {node_name!r} exceeded max_duration ({policy.max_duration}s)",
+            f"Node {node_name!r} exceeded max_duration_s ({policy.max_duration_s}s)",
             attempts=attempt,
             last_exception=exc,
             node_name=node_name,
         ) from exc
     if (
-        call.flow_deadline_mono is not None
-        and time.monotonic() + delay_s >= call.flow_deadline_mono
+        call._flow_deadline_mono is not None
+        and time.monotonic() + delay_s >= call._flow_deadline_mono
     ):
         raise _build_flow_timeout_error(
             call.run_id,
-            call.flow_timeout_s,
+            call._flow_timeout_s,
             detail="during retry backoff",
             node_name=node_name,
         ) from exc

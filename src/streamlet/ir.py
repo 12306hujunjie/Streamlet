@@ -21,14 +21,9 @@ from streamlet._primitives import (
     _has_blocked_node,
     _require_non_empty,
     _validate_exc_types,
-    bind_signature,
-    exception_group_children,
     flatten_exception_group,
     freeze_mapping,
-    inspect_signature,
-    is_exception_retryable,
     normalize_tags,
-    safe_str,
     validate_bool,
     validate_non_negative_finite,
     validate_positive_finite,
@@ -37,23 +32,12 @@ from streamlet._primitives import (
 from streamlet._route_key import (
     canonical_route_key,
     contains_nan,
-    format_route_key,
     route_key_equals,
 )
 from streamlet.exceptions import WiringError
 
 __all__ = [
     "EMPTY_MAP",
-    "EXPR_TYPES",
-    "PASSTHROUGH_ERRORS",
-    "PATH_CATCH_DEFAULT",
-    "PATH_CATCH_TRY",
-    "PATH_LOOP_WILDCARD",
-    "PATH_MAP_WILDCARD",
-    "PATH_ROUTE_DECISION",
-    "PATH_ROUTE_DEFAULT",
-    "PATH_SAFE",
-    "PATH_SUBFLOW",
     "Bind",
     "Catch",
     "Error",
@@ -72,40 +56,13 @@ __all__ = [
     "Safe",
     "Seq",
     "StepPath",
-    "bind_arg_site",
-    "bind_kw_site",
-    "bind_signature",
-    "canonical_route_key",
-    "catch_handler_segment",
     "default_flow_name",
-    "exception_group_children",
-    "ext_child_segment",
-    "ext_segment",
     "extract_subflow_expr",
-    "flatten_exception_group",
-    "flatten_seq",
-    "format_route_key",
     "format_step_path",
     "freeze_mapping",
-    "inspect_signature",
-    "is_exception_retryable",
     "iter_children_with_segments",
-    "loop_segment",
-    "map_segment",
-    "named_segment",
-    "node_segment",
-    "normalize_tags",
-    "par_segment",
     "parse_step_path",
-    "route_branch_segment",
-    "route_key_equals",
-    "safe_str",
-    "seq_segment",
     "topology_digest",
-    "validate_bool",
-    "validate_non_negative_finite",
-    "validate_positive_finite",
-    "validate_positive_int",
     "walk_expr",
 ]
 
@@ -129,7 +86,7 @@ class RetryPolicy:
     backoff_s: float = 0.1
     backoff_factor: float = 2.0
     max_backoff_s: float = 30.0
-    max_duration: float | None = None
+    max_duration_s: float | None = None
     retry_on: tuple[type[Exception], ...] = (Exception,)
     jitter: float = 0.0
 
@@ -142,9 +99,9 @@ class RetryPolicy:
         max_backoff_s = validate_non_negative_finite(
             "max_backoff_s", self.max_backoff_s
         )
-        max_duration = (
-            validate_positive_finite("max_duration", self.max_duration)
-            if self.max_duration is not None
+        max_duration_s = (
+            validate_positive_finite("max_duration_s", self.max_duration_s)
+            if self.max_duration_s is not None
             else None
         )
         jitter = validate_non_negative_finite("jitter", self.jitter)
@@ -155,7 +112,7 @@ class RetryPolicy:
         object.__setattr__(self, "backoff_s", backoff_s)
         object.__setattr__(self, "backoff_factor", backoff_factor)
         object.__setattr__(self, "max_backoff_s", max_backoff_s)
-        object.__setattr__(self, "max_duration", max_duration)
+        object.__setattr__(self, "max_duration_s", max_duration_s)
         object.__setattr__(self, "jitter", jitter)
 
     def should_retry(self, exc: BaseException) -> bool:

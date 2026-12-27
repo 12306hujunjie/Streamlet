@@ -165,28 +165,28 @@ class Runtime:
     def __init__(
         self,
         *,
-        default_executor: spi.Executor | None = None,
-        executors: Sequence[spi.Executor] = (),
-        middlewares: Sequence[spi.Middleware] | None = None,
-        resources: Mapping[str, Any] | None = None,
-        extensions: Mapping[str, spi.ExtensionHandler] | None = None,
         concurrency: int | None = None,
-        strict_tags: bool = False,
+        resources: Mapping[str, Any] | None = None,
         validate: bool | None = None,
+        middlewares: Sequence[spi.Middleware] | None = None,
+        executors: Sequence[spi.Executor] = (),
+        default_executor: spi.Executor | None = None,
+        strict_tags: bool = False,
+        extensions: Mapping[str, spi.ExtensionHandler] | None = None,
     ) -> None: ...
 
     def __init__(
         self,
         runner: spi.FlowRunner | None = None,
         *,
-        default_executor: spi.Executor | None = None,
-        executors: Sequence[spi.Executor] = (),
-        middlewares: Sequence[spi.Middleware] | None = None,
-        resources: Mapping[str, Any] | None = None,
-        extensions: Mapping[str, spi.ExtensionHandler] | None = None,
         concurrency: int | None = None,
-        strict_tags: bool = False,
+        resources: Mapping[str, Any] | None = None,
         validate: bool | None = None,
+        middlewares: Sequence[spi.Middleware] | None = None,
+        executors: Sequence[spi.Executor] = (),
+        default_executor: spi.Executor | None = None,
+        strict_tags: bool = False,
+        extensions: Mapping[str, spi.ExtensionHandler] | None = None,
     ) -> None:
         validated_strict = validate_bool("strict_tags", strict_tags)
         if runner is not None:

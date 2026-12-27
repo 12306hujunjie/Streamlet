@@ -37,6 +37,7 @@ from streamlet.ir import ExtExpr, NodeSpec, RetryPolicy
 
 __all__ = [
     "NO_PIPE",
+    "ChildEvaluator",
     "ErrorRecord",
     "Executor",
     "ExtensionContext",
@@ -78,9 +79,9 @@ _TRANSIENT_CALL_FIELDS: Final[frozenset[str]] = frozenset(
     {
         "resources",
         "cancel_event",
-        "deadline_mono",
-        "flow_deadline_mono",
-        "flow_timeout_s",
+        "_deadline_mono",
+        "_flow_deadline_mono",
+        "_flow_timeout_s",
     }
 )
 
@@ -201,6 +202,51 @@ def _format_exception_message(exc: BaseException) -> str:
     return f"{base_msg} [{summary}]" if base_msg else f"[{summary}]"
 
 
+def _error_record_from_exception(
+    cls: type[ErrorRecord],
+    exc: BaseException,
+    *,
+    retryable: bool | None,
+    seen: frozenset[int],
+) -> ErrorRecord:
+    exc_type = type(exc)
+    mro = tuple(
+        _exception_qualname(base)
+        for base in exc_type.__mro__
+        if issubclass(base, BaseException)
+    )
+    resolved_retryable = is_exception_retryable(exc) if retryable is None else retryable
+    next_seen = seen | {id(exc)}
+    raw_cause = _extract_cause(exc)
+    cause_record = (
+        _error_record_from_exception(cls, raw_cause, retryable=None, seen=next_seen)
+        if raw_cause is not None and id(raw_cause) not in next_seen
+        else None
+    )
+    raw_node_name = getattr(exc, "node_name", None)
+    node_name = raw_node_name if isinstance(raw_node_name, str) else None
+    raw_step_path = getattr(exc, "step_path", None)
+    step_path = raw_step_path if isinstance(raw_step_path, str) else None
+    if exception_group_children(exc) is not None:
+        sub_errors = tuple(
+            _error_record_from_exception(cls, leaf, retryable=None, seen=next_seen)
+            for leaf in flatten_exception_group(exc)
+            if id(leaf) not in next_seen
+        )
+    else:
+        sub_errors = ()
+    return cls(
+        type_name=_exception_qualname(exc_type),
+        type_mro=mro,
+        message=_format_exception_message(exc),
+        retryable=resolved_retryable,
+        cause=cause_record,
+        node_name=node_name,
+        step_path=step_path,
+        sub_errors=sub_errors,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ErrorRecord:
     """Immutable, serializable error snapshot shared across local and remote runs."""
@@ -241,46 +287,10 @@ class ErrorRecord:
         exc: BaseException,
         *,
         retryable: bool | None = None,
-        _seen: frozenset[int] = frozenset(),
     ) -> ErrorRecord:
         """Capture a live exception and its cause chain into an :class:`ErrorRecord`."""
-        exc_type = type(exc)
-        mro = tuple(
-            _exception_qualname(base)
-            for base in exc_type.__mro__
-            if issubclass(base, BaseException)
-        )
-        resolved_retryable = (
-            is_exception_retryable(exc) if retryable is None else retryable
-        )
-        next_seen = _seen | {id(exc)}
-        raw_cause = _extract_cause(exc)
-        cause_record = (
-            cls.from_exception(raw_cause, _seen=next_seen)
-            if raw_cause is not None and id(raw_cause) not in next_seen
-            else None
-        )
-        raw_node_name = getattr(exc, "node_name", None)
-        node_name = raw_node_name if isinstance(raw_node_name, str) else None
-        raw_step_path = getattr(exc, "step_path", None)
-        step_path = raw_step_path if isinstance(raw_step_path, str) else None
-        if exception_group_children(exc) is not None:
-            sub_errors = tuple(
-                cls.from_exception(leaf, _seen=next_seen)
-                for leaf in flatten_exception_group(exc)
-                if id(leaf) not in next_seen
-            )
-        else:
-            sub_errors = ()
-        return cls(
-            type_name=_exception_qualname(exc_type),
-            type_mro=mro,
-            message=_format_exception_message(exc),
-            retryable=resolved_retryable,
-            cause=cause_record,
-            node_name=node_name,
-            step_path=step_path,
-            sub_errors=sub_errors,
+        return _error_record_from_exception(
+            cls, exc, retryable=retryable, seen=frozenset()
         )
 
 
@@ -351,9 +361,9 @@ class NodeCall:
     resources: Mapping[str, Any] = EMPTY_MAP
     topology_digest: str = ""
     cancel_event: threading.Event | None = None
-    deadline_mono: float | None = None
-    flow_deadline_mono: float | None = None
-    flow_timeout_s: float | None = None
+    _deadline_mono: float | None = field(default=None, repr=False, compare=False)
+    _flow_deadline_mono: float | None = field(default=None, repr=False, compare=False)
+    _flow_timeout_s: float | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "args", tuple(self.args))
@@ -362,6 +372,21 @@ class NodeCall:
         object.__setattr__(
             self, "resources", freeze_mapping(self.resources, recursive=False)
         )
+
+    def remaining_timeout(self) -> float | None:
+        """Return remaining seconds for this attempt, or ``None`` if unbounded."""
+        if self._deadline_mono is not None:
+            return max(0.0, self._deadline_mono - time.monotonic())
+        if self._flow_deadline_mono is not None:
+            remaining = max(0.0, self._flow_deadline_mono - time.monotonic())
+            return (
+                remaining if self.timeout_s is None else min(self.timeout_s, remaining)
+            )
+        return self.timeout_s
+
+    def is_cancelled(self) -> bool:
+        """Return ``True`` when cancellation or timeout has been signaled."""
+        return self.cancel_event is not None and self.cancel_event.is_set()
 
     def __reduce__(self) -> tuple[Any, ...]:
         state = {
@@ -375,8 +400,11 @@ class NodeCall:
 NextCall: TypeAlias = Callable[[NodeCall], Awaitable[Any]]
 
 
-class _EvalChildFn(Protocol):
-    async def __call__(self, index: int, pipe_override: Any = NO_PIPE) -> Any: ...
+class ChildEvaluator(Protocol):
+    """Protocol for ``ExtensionContext.eval_child`` child-flow evaluation callback."""
+
+    async def __call__(self, index: int, pipe_override: Any = NO_PIPE) -> Any:
+        """Evaluate child ``index`` with optional ``pipe_override``."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -393,9 +421,8 @@ class ExtensionContext:
     entry_kwargs: Mapping[str, Any]
     metadata: Mapping[str, Any]
     resources: Mapping[str, Any]
-    eval_child: _EvalChildFn = field(repr=False, compare=False)
+    eval_child: ChildEvaluator = field(repr=False, compare=False)
     topology_digest: str = ""
-    flow_deadline_mono: float | None = None
     active_error: ErrorRecord | None = None
     _remaining_timeout: Callable[[], float | None] = field(
         default=_no_timeout, repr=False, compare=False
@@ -489,9 +516,13 @@ def loads(data: bytes) -> Any:
 
 def _build_flow_context(call: NodeCall) -> FlowContext:
     cancel_event = call.cancel_event
-    deadline_mono = call.deadline_mono
+    deadline_mono = call._deadline_mono
     if deadline_mono is None and call.timeout_s is not None:
         deadline_mono = time.monotonic() + call.timeout_s
+        if call._flow_deadline_mono is not None:
+            deadline_mono = min(deadline_mono, call._flow_deadline_mono)
+    elif deadline_mono is None:
+        deadline_mono = call._flow_deadline_mono
 
     def _remaining_timeout() -> float | None:
         if deadline_mono is None:

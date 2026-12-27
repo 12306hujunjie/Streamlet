@@ -406,7 +406,7 @@ def test_retry_policy_validation_should_retry_and_delay() -> None:
         {"backoff_s": float("inf")},
         {"backoff_s": 10**400},
         {"backoff_s": False},
-        {"max_duration": 0.0},
+        {"max_duration_s": 0.0},
         {"backoff_factor": 0.5},
         {"jitter": 1.5},
         {"retry_on": ()},
@@ -426,11 +426,11 @@ async def test_retry_budgets_backoff_and_single_attempt_passthrough() -> None:
         await Runtime().arun(slow_async)
     assert isinstance(exc_info.value.__cause__, NodeTimeoutError)
 
-    @node(retry=RetryPolicy(max_attempts=5, backoff_s=0.05, max_duration=0.02))
+    @node(retry=RetryPolicy(max_attempts=5, backoff_s=0.05, max_duration_s=0.02))
     def slow_backoff() -> int:
         raise RuntimeError("boom")
 
-    with pytest.raises(RetryExhaustedError, match="max_duration"):
+    with pytest.raises(RetryExhaustedError, match="max_duration_s"):
         await Runtime().arun(slow_backoff)
 
     @node(retry=RetryPolicy(max_attempts=5, backoff_s=1.0))

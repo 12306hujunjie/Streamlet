@@ -30,7 +30,7 @@ from streamlet.exceptions import (
     NodeTimeoutError,
     RetryExhaustedError,
 )
-from streamlet.ir import EMPTY_MAP, flatten_exception_group
+from streamlet.ir import EMPTY_MAP
 from streamlet.local import (
     LocalExecutor,
     LocalRunner,
@@ -433,10 +433,8 @@ async def test_parallel_timeout_retry_chaos_no_silent_none() -> None:
         try:
             res = await rt.arun(flow)
         except Exception as exc:
-            leaves = flatten_exception_group(exc)
-            assert leaves and all(
-                isinstance(leaf, (RetryExhaustedError, NodeTimeoutError))
-                for leaf in leaves
+            assert ErrorRecord.from_exception(exc).matches(
+                RetryExhaustedError, NodeTimeoutError
             )
             timeouts += 1
         else:

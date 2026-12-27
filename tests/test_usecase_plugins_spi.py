@@ -52,7 +52,6 @@ from streamlet.exceptions import (
 )
 from streamlet.ir import (
     EMPTY_MAP,
-    PASSTHROUGH_ERRORS,
     Bind,
     Catch,
     ExtExpr,
@@ -68,7 +67,6 @@ from streamlet.ir import (
     Seq,
     extract_subflow_expr,
     format_step_path,
-    node_segment,
     parse_step_path,
     topology_digest,
     walk_expr,
@@ -286,7 +284,7 @@ async def test_logging_middleware_lifecycle_contextvars_and_callable_helpers(
 
     class SpanAndTimeoutMW:
         async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
-            seen_flow_timeouts.append(call.flow_timeout_s)
+            seen_flow_timeouts.append(call.remaining_timeout())
             token = span_var.set(f"span:{call.step_path}")
             try:
                 return await call_next(call)
@@ -332,7 +330,8 @@ async def test_logging_middleware_lifecycle_contextvars_and_callable_helpers(
             await rt_log.arun(par(slow_sibling, fast_fail))
 
     assert seen_spans == ["span:/@ok_step"]
-    assert isinstance(seen_flow_timeouts[0], float) and seen_flow_timeouts[0] == 5.0
+    assert isinstance(seen_flow_timeouts[0], float)
+    assert 0.0 < seen_flow_timeouts[0] <= 5.0
     for marker in (
         "Node started:",
         "Node finished:",
@@ -494,7 +493,8 @@ async def test_extension_hitl_control_signal_digests_and_no_pipe_singleton() -> 
 
     async def wait_handler(ctx: ExtensionContext) -> Any:
         seen_ext["digest"] = ctx.topology_digest
-        seen_ext["deadline"] = ctx.flow_deadline_mono
+        seen_ext["remaining"] = ctx.remaining_timeout()
+        assert not hasattr(ctx, "flow_deadline_mono")
         raise FlowControlSignal(f"wait:{ctx.expr.name}", step_path=ctx.step_path)
 
     class CaptureDigestMW:
@@ -519,7 +519,7 @@ async def test_extension_hitl_control_signal_digests_and_no_pipe_singleton() -> 
     with pytest.raises(FlowControlSignal, match="wait:a"):
         await rt.aexecute(compiled, args=(1,), flow_timeout=5.0)
     assert seen_ext["digest"] == compiled.topology_digest
-    assert seen_ext["deadline"] is not None
+    assert seen_ext["remaining"] is not None and 0.0 < seen_ext["remaining"] <= 5.0
     assert seen_call_digests[-1] == compiled.topology_digest
 
     with pytest.raises(FlowControlSignal, match="wait:a"):
@@ -1174,7 +1174,6 @@ async def test_tier1_flow_runner_composition_tracing_and_isolation_guards() -> N
 def test_public_ir_deep_freezing_tuple_normalization_and_walk() -> None:
     assert repr(Error) == "Error"
     assert pickle.loads(pickle.dumps(Error)) is Error
-    assert WiringError in PASSTHROUGH_ERRORS
 
     raw_meta: dict[str, Any] = {
         "items": [1, 2],
@@ -1338,10 +1337,20 @@ def test_public_ir_and_spi_construction_boundary_guards() -> None:
 def test_step_path_bijection_and_static_path_normalization() -> None:
     assert format_step_path(()) == "/"
     assert parse_step_path("/") == ()
-    seg = node_segment("my step/v1 100%")
-    rendered = format_step_path(("s0", seg))
-    assert rendered == "/s0/@my%20step%2Fv1%20100%25"
-    assert parse_step_path(rendered) == ("s0", seg)
+
+    @node(name="my step/v1 100%")
+    def escaped_step() -> str:
+        return current_flow().node.path
+
+    @node
+    def seed() -> int:
+        return 1
+
+    rendered = Runtime().run(seed >> escaped_step)
+    assert rendered == "/s1/@my%20step%2Fv1%20100%25"
+    parsed = parse_step_path(rendered)
+    assert parsed == ("s1", "@my%20step%2Fv1%20100%25")
+    assert format_step_path(parsed) == rendered
     assert to_static_path(
         ("m²", "i٣", "c0#²", "c²#1", "c0#bad", "cx#2", "m12", "i3", "c0#2")
     ) == (

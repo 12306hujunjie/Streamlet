@@ -136,6 +136,8 @@ class Flow(Generic[OutT_co]):
     _is_streamlet_flow: Final[bool] = True
 
     def __init__(self, expr: Expr) -> None:
+        if not isinstance(expr, ir.EXPR_TYPES):
+            raise WiringError(f"Flow expects an IR Expr, got {type(expr).__name__!r}")
         object.__setattr__(self, "_expr", expr)
 
     def __setattr__(self, name: str, value: Any) -> None:

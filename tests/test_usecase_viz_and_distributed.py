@@ -12,7 +12,6 @@ import pickle
 import subprocess
 import sys
 import threading
-import time
 import types
 from typing import Any
 
@@ -307,19 +306,23 @@ def test_compiled_flow_context_and_transient_field_serialization() -> None:
     assert restored_nctx.remaining_timeout() is None
     assert restored_nctx.is_cancelled() is False
 
-    # NodeCall strips unserializable resources and transient flow_timeout_s
+    # NodeCall strips unserializable resources & cancel_event, preserving timeout_s
     call_transient = NodeCall(
         run_id="r-lock",
         flow_name="f-lock",
         step_path="/@double_value",
         spec=wf.double_value.spec,
         args=(21,),
+        timeout_s=12.5,
         resources={"lock": threading.Lock()},
-        flow_timeout_s=12.5,
+        cancel_event=threading.Event(),
     )
     restored_call = loads(dumps(call_transient))
     assert restored_call.resources == EMPTY_MAP
-    assert restored_call.flow_timeout_s is None
+    assert restored_call.cancel_event is None
+    assert restored_call.timeout_s == 12.5
+    assert restored_call.remaining_timeout() == 12.5
+    assert restored_call.is_cancelled() is False
 
 
 def test_real_spawn_process_pool_cloudpickle_execution() -> None:
@@ -341,7 +344,7 @@ def test_real_spawn_process_pool_cloudpickle_execution() -> None:
             spec=wf.double_value.spec,
             args=(21,),
             cancel_event=threading.Event(),
-            deadline_mono=time.monotonic() + 10.0,
+            timeout_s=10.0,
         )
         assert (
             pool.submit(wf.worker_run_serialized_call, dumps(call1)).result(timeout=20)

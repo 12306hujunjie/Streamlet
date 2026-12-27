@@ -28,7 +28,6 @@ from streamlet._middlewares import (
     LoggingMiddleware,
     RetryMiddleware,
     TimeoutMiddleware,
-    _toggle_validation_middleware,
     default_middlewares,
 )
 from streamlet._primitives import (
@@ -59,10 +58,8 @@ __all__ = [
     "RetryMiddleware",
     "TimeoutMiddleware",
     "default_middlewares",
-    "toggle_validation_middleware",
 ]
 
-toggle_validation_middleware = _toggle_validation_middleware
 _Outputs: TypeAlias = dict[StepPath, Any]
 _MAX_SUBFLOW_DEPTH: Final[int] = 64
 
@@ -619,8 +616,8 @@ class LocalRunner:
             metadata=state.metadata,
             resources=self.resources,
             topology_digest=state.topology_digest,
-            flow_deadline_mono=state.flow_deadline_mono,
-            flow_timeout_s=state.flow_timeout_s,
+            _flow_deadline_mono=state.flow_deadline_mono,
+            _flow_timeout_s=state.flow_timeout_s,
         )
         raw = await state.chain(call)
         subflow_expr = ir.extract_subflow_expr(raw)
@@ -885,7 +882,6 @@ class LocalRunner:
             resources=self.resources,
             eval_child=_eval_child,
             topology_digest=state.topology_digest,
-            flow_deadline_mono=flow_deadline,
             active_error=frame.active_error,
             _remaining_timeout=functools.partial(_ext_remaining_timeout, flow_deadline),
             _is_cancelled=cancel_event.is_set,

@@ -31,6 +31,7 @@ from streamlet.exceptions import (
     InputValidationError,
     OutputValidationError,
     RetryExhaustedError,
+    RoutingError,
     SyncAwaitableError,
 )
 from streamlet.ir import (
@@ -212,6 +213,7 @@ def test_retry_policy_validation_should_retry_and_delay() -> None:
     assert p.should_retry(WiringError("w")) is False
     assert p.should_retry(InputValidationError("i")) is False
     assert p.should_retry(OutputValidationError("o")) is False
+    assert p.should_retry(RoutingError("rt")) is False
     assert p.should_retry(KeyboardInterrupt()) is False
 
     class NonRetryErr(Exception):
@@ -244,6 +246,13 @@ def test_retry_policy_validation_should_retry_and_delay() -> None:
     assert p_out.should_retry(OutputValidationError("o")) is True
     assert p_out.should_retry(StreamletError("s")) is False
     assert p_out.should_retry(ExcGroup("eg", [OutputValidationError("o")])) is True
+
+    p_route = RetryPolicy(retry_on=(RoutingError,))
+    assert p_route.should_retry(RoutingError("r")) is True
+    assert p_route.should_retry(StreamletError("s")) is False
+    assert (
+        RetryPolicy(retry_on=(StreamletError,)).should_retry(RoutingError("r")) is False
+    )
 
     p_val = RetryPolicy(retry_on=(ValueError,))
     assert (
@@ -598,6 +607,10 @@ def test_catch_rejects_passthrough_and_retry_policy_hard_non_retryable() -> None
             Catch(primary=ne, handlers=(((bad_exc,), ne),))
         with pytest.raises(WiringError, match="passthrough"):
             Catch(primary=ne, handlers=(((ValueError, bad_exc), ne),))
+
+    # RoutingError and InputValidationError are allowed in Catch
+    assert Catch(primary=ne, handlers=(((RoutingError,), ne),))
+    assert Catch(primary=ne, handlers=(((InputValidationError,), ne),))
 
     # RetryExhaustedError is hard non-retryable even when listed in retry_on
     p_all = RetryPolicy(retry_on=(RetryExhaustedError, Exception))

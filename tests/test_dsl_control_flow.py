@@ -27,7 +27,9 @@ from streamlet.dsl import ext
 from streamlet.exceptions import (
     FlowControlSignal,
     FlowTimeoutError,
+    InputValidationError,
     RetryExhaustedError,
+    RoutingError,
     SyncAwaitableError,
 )
 from streamlet.ir import Map
@@ -221,9 +223,10 @@ def test_route_bool_int_none_and_default() -> None:
     assert rt.run(flow_bool, True) == "true"
     assert rt.run(flow_bool, 1) == "default"
 
-    # Unmatched route without default raises WiringError
-    with pytest.raises(WiringError, match="no branch matching"):
+    # Unmatched route without default raises RoutingError with step_path
+    with pytest.raises(RoutingError, match="no branch matching") as route_err:
         (identity >> {"a": on_one}).run("z")
+    assert route_err.value.step_path == "/s1/$route"
 
 
 async def test_map_concurrency_empty_and_type_rejection() -> None:
@@ -253,8 +256,8 @@ async def test_map_concurrency_empty_and_type_rejection() -> None:
     assert at_cap.is_set() and peak == 2
     assert await flow.arun([]) == []
 
-    for invalid in ("abc", b"bytes", {"a": 1}, 42):
-        with pytest.raises(WiringError, match="iterable"):
+    for invalid in (None, "abc", b"bytes", bytearray(b"x"), {"a": 1}, 42):
+        with pytest.raises(InputValidationError, match="iterable"):
             await flow.arun(invalid)
 
     # Entry Map with wrong entry arity
@@ -714,3 +717,71 @@ def test_bind_out_discard_mode_and_duplicate_entry_kwarg() -> None:
     # Entry duplicate kwarg raises WiringError
     with pytest.raises(WiringError, match="Duplicate entry keyword"):
         add(a=1).run(a=2, b=3)
+
+
+def test_routing_error_and_map_input_validation_isolated_while_wiring_passthrough() -> (
+    None
+):
+    @node
+    def llm_classify(text: str) -> str:
+        return text
+
+    @node
+    def ok_vip() -> str:
+        return "vip-ok"
+
+    @node
+    def fb_route(text: str, err: ErrorRecord) -> str:
+        return f"fallback:{text}:{err.matches(RoutingError)}:{err.step_path}"
+
+    @node
+    def bad_src(val: Any) -> Any:
+        return val
+
+    @node
+    def inc(x: int) -> int:
+        return x + 1
+
+    @node
+    def fb_map(val: Any, err: ErrorRecord) -> str:
+        return f"map-err:{type(val).__name__}:{err.matches(InputValidationError)}"
+
+    rt = Runtime()
+
+    # Route miss is isolated by safe() and Catch({RoutingError: ...})
+    route_flow = llm_classify >> {"vip": ok_vip}
+    safe_route = rt.run(safe(route_flow), "unknown")
+    assert not safe_route.ok and safe_route.error is not None
+    assert safe_route.error.matches(RoutingError)
+    assert safe_route.error.step_path == "/safe/s1/$route"
+
+    caught_route = rt.run(
+        route_flow | {RoutingError: fb_route(err=Error)},
+        "unknown",
+    )
+    assert caught_route == "fallback:unknown:True:/try/s1/$route"
+
+    # Map runtime non-iterable raises InputValidationError; isolated by safe()/Catch
+    map_flow = bad_src >> [inc, ...]
+    for invalid in (None, 42, "str", b"bytes", bytearray(b"b"), {"k": 1}):
+        safe_map = rt.run(safe(map_flow), invalid)
+        assert not safe_map.ok and safe_map.error is not None
+        assert safe_map.error.matches(InputValidationError)
+        caught_map = rt.run(
+            map_flow | {InputValidationError: fb_map(err=Error)},
+            invalid,
+        )
+        assert caught_map == f"map-err:{type(invalid).__name__}:True"
+
+    # WiringError (missing ExtensionHandler, bounded Runtime re-entry) penetrates safe()
+    with pytest.raises(WiringError, match="ExtensionHandler"):
+        rt.run(safe(ext("unregistered", "x")))
+
+    bounded_rt = Runtime(concurrency=2)
+
+    @node
+    def reenter_node(x: int) -> int:
+        return bounded_rt.run(inc, x)
+
+    with pytest.raises(WiringError, match="Cannot re-enter bounded Runtime"):
+        bounded_rt.run(safe(reenter_node), 1)

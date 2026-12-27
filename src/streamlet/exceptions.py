@@ -12,6 +12,7 @@ __all__ = [
     "NodeTimeoutError",
     "OutputValidationError",
     "RetryExhaustedError",
+    "RoutingError",
     "StreamletError",
     "SyncAwaitableError",
     "WiringError",
@@ -119,7 +120,25 @@ class StreamletError(Exception):
 
 
 class WiringError(StreamletError):
-    """Static compilation, binding, scoping, or routing wiring error."""
+    """Static compilation, binding, scoping, configuration, or wiring error."""
+
+
+class RoutingError(StreamletError):
+    """Runtime route key matched no branch and no default branch was defined."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        step_path: str | None = None,
+        node_name: str | None = None,
+        retryable: bool | None = None,
+        context: Mapping[str, Any] | None = None,
+    ) -> None:
+        self.step_path = step_path
+        super().__init__(
+            message, node_name=node_name, retryable=retryable, context=context
+        )
 
 
 class InputValidationError(StreamletError):

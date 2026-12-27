@@ -16,6 +16,7 @@ from streamlet.exceptions import (
     NodeTimeoutError,
     OutputValidationError,
     RetryExhaustedError,
+    RoutingError,
     SyncAwaitableError,
 )
 from streamlet.spi import NodeCall, dumps, loads
@@ -75,6 +76,9 @@ def test_exception_hierarchy_and_retryable_defaults() -> None:
     assert WiringError("w").retryable is False
     assert InputValidationError("i").retryable is False
     assert OutputValidationError("o").retryable is False
+    assert RoutingError("rt").retryable is False
+    assert RoutingError("rt", step_path="/s1/$route").step_path == "/s1/$route"
+    assert isinstance(RoutingError("rt"), StreamletError)
     assert NodeTimeoutError("t", timeout_seconds=1.5).retryable is True
     assert isinstance(NodeTimeoutError("t"), TimeoutError)
     assert FlowTimeoutError("ft", timeout_seconds=5.0).retryable is False
@@ -93,6 +97,7 @@ def test_exception_hierarchy_and_retryable_defaults() -> None:
         WiringError("wire", node_name="n2"),
         InputValidationError("in"),
         OutputValidationError("out"),
+        RoutingError("miss", step_path="/s1/$route"),
         NodeTimeoutError("nt", timeout_seconds=2.5, node_name="n3"),
         FlowTimeoutError("ft", timeout_seconds=9.0),
         RetryExhaustedError(
@@ -117,6 +122,11 @@ def test_exceptions_and_signals_serialize_and_deepcopy(exc: BaseException) -> No
         assert unpickled.attempts == 3
         assert isinstance(unpickled.last_exception, ValueError)
         assert isinstance(unpickled.__cause__, ValueError)
+    if isinstance(exc, RoutingError):
+        assert isinstance(unpickled, RoutingError)
+        assert isinstance(cloud_unpickled, RoutingError)
+        assert unpickled.step_path == "/s1/$route"
+        assert cloud_unpickled.step_path == "/s1/$route"
     if isinstance(exc, FlowControlSignal):
         assert isinstance(cloud_unpickled, FlowControlSignal)
         assert cloud_unpickled.step_path == "/x[hitl:a]"
@@ -240,6 +250,12 @@ def test_error_record_unified_retryable_sub_errors_and_unwrap() -> None:
     rec_in = ErrorRecord.from_exception(in_err)
     assert rec_in.retryable is False
     assert rec_in.node_name == "parse_step"
+
+    rt_err = RoutingError("no branch", step_path="/s1/$route")
+    rec_rt = ErrorRecord.from_exception(rt_err)
+    assert rec_rt.retryable is False
+    assert rec_rt.step_path == "/s1/$route"
+    assert rec_rt.matches(RoutingError, StreamletError)
     with pytest.raises(StreamletError) as unwrapped:
         Result.failure(rec_in).unwrap()
     assert unwrapped.value.node_name == "parse_step"

@@ -23,8 +23,10 @@ from streamlet.compiler import CompiledFlow, PipeMode, compile_flow, to_static_p
 from streamlet.exceptions import (
     FlowControlSignal,
     FlowTimeoutError,
+    InputValidationError,
     NodeTimeoutError,
     RetryExhaustedError,
+    RoutingError,
     WiringError,
 )
 from streamlet.ir import EMPTY_MAP, Expr, NodeSpec, RetryPolicy, StepPath
@@ -576,7 +578,10 @@ def _match_route(expr: ir.Route, key: Any, decision_path: str) -> tuple[str, Exp
             return ir.route_branch_segment(index), branch_expr
     if expr.default is not None:
         return ir.PATH_ROUTE_DEFAULT, expr.default
-    raise WiringError(f"Route at {decision_path!r} has no branch matching {key!r}")
+    raise RoutingError(
+        f"Route at {decision_path!r} has no branch matching {key!r}",
+        step_path=decision_path,
+    )
 
 
 def _leaf_matches_types(
@@ -696,7 +701,7 @@ def _validate_map_items(value: Any) -> list[Any]:
     if isinstance(value, (str, bytes, bytearray, Mapping)) or not isinstance(
         value, Iterable
     ):
-        raise WiringError(f"Map requires iterable, got {type(value).__name__}")
+        raise InputValidationError(f"Map requires iterable, got {type(value).__name__}")
     return list(value)
 
 

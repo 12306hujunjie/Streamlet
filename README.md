@@ -8,7 +8,7 @@
 
 ## 核心特色
 
-- **表达式即工作流**：用 `>>` 串联、`[a, b]` 并行、`[fn, ...]` 批量并发、`{k: b}` 条件路由、`|` 异常兜底、`loop` 循环与 `named` 引用上游中间结果，流程结构一眼看清。
+- **表达式即工作流**：用 `>>` 串联、`par()` / `[a, b]` 并行、`each()` / `[fn, ...]` 批量并发、`route()` / `{k: b}` 条件路由、`|` 异常兜底、`loop` 循环与 `named` 引用上游中间结果，流程结构一眼看清。
 - **同步与异步无缝混排**：`def` 与 `async def` 节点随意混用，内置并发限流、单次超时、整流超时与指数退避重试，不再手写 `asyncio.Semaphore` 和重试循环。
 - **开箱即用的 Pydantic 校验与输出自愈**：直接根据函数的类型注解自动转换和校验入参/出参；配合 `RetryPolicy`，当大模型返回格式不对时自动触发自愈重试。
 - **保持普通 Python 函数体验**：被 `@node` 装饰的函数保留完整类型提示，通过 `.fn` 随时独立单测；任意流程调用 `flow.to_mermaid()` 一行导出 Mermaid 流程图。
@@ -56,10 +56,10 @@ assert asyncio.run(pipeline.arun("  Fast & Clean  ")) == {"chars": 12, "words": 
 
 ### 1. 串联、并行扇出与批量并发限流
 
-用 `[a, b]` 同时跑多个分支（结果会自动解包传给多参下游），用 `[item_fn, ...]` 对列表元素并发批处理，并通过 `Runtime(concurrency=...)` 控制最大并发数：
+用 `par(a, b)` / `[a, b]` 同时跑多个分支（结果按精确必填元数自动解包传给多参下游），用 `each(item_fn, concurrency=...)`（或简写 `[item_fn, ...]`）对列表元素并发批处理，并可按单步 `concurrency` 或 `Runtime(concurrency=...)` 控制最大并发数：
 
 ```python
-from streamlet import Runtime, node
+from streamlet import Runtime, each, node
 
 
 @node
@@ -86,9 +86,17 @@ def batch_ids() -> list[int]:
 user_flow = [fetch_profile, fetch_score] >> merge
 assert user_flow.run(7) == "user-7:70"
 
-# 批量并发：对列表每个元素跑 user_flow，最多 2 个并发
-batch_flow = batch_ids >> [user_flow, ...]
-assert Runtime(concurrency=2).run(batch_flow) == [
+# 批量并发：一等组合子 each() 支持步骤级 concurrency 限流与独立运行
+batch_flow = batch_ids >> each(user_flow, concurrency=2)
+assert batch_flow.run() == [
+    "user-1:10",
+    "user-2:20",
+    "user-3:30",
+    "user-4:40",
+]
+
+# 亦保留 [step, ...] 简写配合 Runtime(concurrency=...) 统一限流
+assert Runtime(concurrency=2).run(batch_ids >> [user_flow, ...]) == [
     "user-1:10",
     "user-2:20",
     "user-3:30",
@@ -98,10 +106,10 @@ assert Runtime(concurrency=2).run(batch_flow) == [
 
 ### 2. 条件路由与上游中间结果引用
 
-用 `{key: branch, ...: default}` 根据上游返回值做分支路由；需要跨步骤复用较早节点的输出时，用 `named()` 命名并通过 `.out` 显式绑定：
+用 `route({key: branch}, default=...)`（或简写 `{key: branch, ...: default}`）根据上游返回值做分支路由；需要跨步骤复用较早节点的输出时，用 `named()` 命名并通过 `.out` 显式绑定：
 
 ```python
-from streamlet import named, node
+from streamlet import named, node, route
 
 
 @node
@@ -128,10 +136,10 @@ loaded = named("user", load_user)
 route_flow = (
     loaded
     >> classify
-    >> {
-        "vip": vip_channel(user=loaded.out),
-        ...: std_channel(user=loaded.out),
-    }
+    >> route(
+        {"vip": vip_channel(user=loaded.out)},
+        default=std_channel(user=loaded.out),
+    )
 )
 assert route_flow.run("v-01") == "priority:v-01"
 assert route_flow.run("u-99") == "normal:u-99"
@@ -222,8 +230,7 @@ assert dynamic_plan.run(True) == "sent:[SMS] done"
 ```python
 from pydantic import BaseModel
 
-from streamlet import RetryPolicy, node
-from streamlet.exceptions import OutputValidationError
+from streamlet import OutputValidationError, RetryPolicy, node
 
 
 class Summary(BaseModel):

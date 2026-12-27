@@ -23,7 +23,7 @@ uv build                                          # 验证打包（提交前清�
 
 ## 核心架构红线
 
-1. **顶层导出锁定**：`streamlet.__all__` 严格保持 **15** 个公开符号（`Error`、`ErrorRecord`、`Flow`、`Node`、`Result`、`RetryPolicy`、`Runtime`、`StreamletError`、`WiringError`、`current_flow`、`loop`、`named`、`node`、`par`、`safe`）。
+1. **顶层导出锁定**：`streamlet.__all__` 严格保持 **19** 个公开符号（`Error`、`ErrorRecord`、`Flow`、`Node`、`OutputValidationError`、`Result`、`RetryPolicy`、`RoutingError`、`Runtime`、`StreamletError`、`WiringError`、`current_flow`、`each`、`loop`、`named`、`node`、`par`、`route`、`safe`）。
 2. **4 个轻量进程内核心依赖（开箱即用好用优先）**：
    - `anyio>=4.4.0`（结构化并发 `create_task_group`/`CapacityLimiter`、统一超时 `fail_after`、同步线程桥 `to_thread.run_sync(..., abandon_on_cancel=True)`，兼容 `asyncio`/`trio`）；
    - `pydantic>=2.11.7,<3`（核心内置，默认开箱即带输入/输出校验与 `OutputValidationError` 自愈重试，同时作为显式中间件可替换/关闭）；
@@ -38,7 +38,7 @@ uv build                                          # 验证打包（提交前清�
 
 | 模块 | 职责 |
 |---|---|
-| `exceptions.py` | 8 个框架异常（`StreamletError` 体系）+ 1 个非故障控制流信号（`FlowControlSignal`），全员 pickle/cloudpickle 安全 |
+| `exceptions.py` | 9 个框架异常（`StreamletError` 体系，含 `RoutingError`）+ 1 个非故障控制流信号（`FlowControlSignal`），全员 pickle/cloudpickle 安全 |
 | `ir.py` | `EMPTY_MAP`/`freeze_mapping`（基于 `immutables.Map`）、11 冻结 AST（含 `ExtExpr`）、`NodeSpec`、`RetryPolicy`、`OutputRef`、`Error`、`extract_subflow_expr`、`iter_children_with_segments`、双射 `StepPath`、`topology_digest`、`walk_expr` |
 | `compiler.py` | 进程无关 `CompiledFlow`（`immutables.Map` 纯 `StepPath` 索引、`tags` 派生 `@property`）、`PipeMode`、`ResolvedRef`、`compile_flow()`、`to_static_path()` |
 | `spi.py` | 5 个正交 SPI 协议（`FlowRunner`、`FlowCompiler`、`Executor`、`Middleware`、`ExtensionHandler`）、`FlowContext`/`NodeContext`/`current_flow()`、`NodeCall`、`ExtensionContext`、`Result`、`ErrorRecord`、`dumps`/`loads`、`run_node_callable[_sync]` |
@@ -46,8 +46,8 @@ uv build                                          # 验证打包（提交前清�
 | `local.py` | 默认 `anyio` 本地执行套件：`LocalRunner`（含有界并发重入守卫与动态子流组合指纹）、`LocalExecutor`、`TimeoutMiddleware`、`RetryMiddleware`、`LoggingMiddleware`、`default_middlewares()` |
 | `runtime.py` | 极薄不可变 `Runtime` 门面（托管 `FlowRunner` 或便捷构造 `LocalRunner`，`with_()`、`with rt:`、`anyio.run` 同步桥、提前物化默认 `run_id`/`flow_name`）与 `current_runtime()` |
 | `mermaid.py` | `MermaidCompiler`（`FlowCompiler[str]`）与 `render_mermaid()` |
-| `dsl.py` | 声明式 DSL：`@node`、`Node[P, R]`、`Flow[OutT]`、`par`、`named`、`safe`、`loop`、`ext` |
-| `__init__.py` | 纯重导出层，维护精确 15 个顶层公开符号 |
+| `dsl.py` | 声明式 DSL：`@node`、`Node[P, R]`、`Flow[OutT]`、`par`、`each`、`route`、`named`、`safe`、`loop`、`ext` |
+| `__init__.py` | 纯重导出层，维护精确 19 个顶层公开符号 |
 
 ## 关键运行时不变式
 

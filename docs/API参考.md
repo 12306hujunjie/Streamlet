@@ -12,20 +12,21 @@
 | 我想做什么 | 查看章节 |
 |---|---|
 | 把普通函数/异步函数/类声明为节点，配置重试、超时、标签 | [1. 节点定义：`@node` 与 `Node`](#1-节点定义node-与-node) |
-| 顺序串联、固定参数绑定、并行扇出、列表批量并发 | [2.1 顺序与绑定](#21-顺序串联--与参数绑定-stepkv) · [2.2 并行](#22-并行扇出-para-b-与-a-b) · [2.3 批量并发](#23-批量并发-step-) |
-| 按返回值走条件分支、引用上游中间结果 | [2.4 条件路由](#24-条件路由-key-branch--default) · [2.8 命名与 `.out` 引用](#28-命名作用域引用-namedalias-step-与-out) |
+| 顺序串联、固定参数绑定、并行扇出、列表批量并发 | [2.1 顺序与绑定](#21-顺序串联--与参数绑定-stepkv) · [2.2 并行](#22-并行扇出-para-b-与-a-b) · [2.3 批量并发](#23-批量并发-each-与-step-) |
+| 按返回值走条件分支、引用上游中间结果 | [2.4 条件路由](#24-条件路由-route-与-key-branch--default) · [2.8 命名与 `.out` 引用](#28-命名作用域引用-namedalias-step-与-out) |
 | 异常兜底、批处理局部容错、循环、动态生成子流 | [2.5 异常捕获 `\|`](#25-异常捕获--与-error-占位) · [2.6 `safe()`](#26-安全隔离-safeflow-与-result--errorrecord) · [2.7 循环](#27-有界循环-loop-与固定次数-flow--n) · [2.9 动态子流](#29-动态子流节点返回-flow) |
 | 配置并发上限、共享资源、超时、上下文、`with rt:` | [3. 运行、配置与上下文](#3-运行配置与上下文) |
 | 细粒度控制指数退避重试、Pydantic 校验、内置日志 | [4. 重试、超时、校验与日志](#4-重试超时校验与日志内置开箱功能) |
 | 查某个异常什么时候抛、能不能被捕获或重试 | [5. 异常速查表](#5-异常速查表) |
 | 查扩展插件相关的子模块导入路径 | [6. 扩展与自定义插件入口](#6-扩展与自定义插件入口) |
 
-常用核心能力全部可以直接从顶层 `streamlet` 导入：
+常用核心能力（共 19 个公开符号）全部可以直接从顶层 `streamlet` 导入：
 
 ```signature
 from streamlet import (
-    Error, ErrorRecord, Flow, Node, Result, RetryPolicy, Runtime,
-    StreamletError, WiringError, current_flow, loop, named, node, par, safe,
+    Error, ErrorRecord, Flow, Node, OutputValidationError, Result, RetryPolicy,
+    RoutingError, Runtime, StreamletError, WiringError, current_flow, each,
+    loop, named, node, par, route, safe,
 )
 ```
 
@@ -119,6 +120,8 @@ assert times3.run(5) == 15
 - 若下游节点不接收位置参数（如 0 参函数，或位置参数已被全部绑定），上游值会被自动丢弃，下游照常执行。
 - 若上游节点标记了 `@node(void=True)`，其返回值不会传入下游（下游使用自身默认参数或绑定参数）。
 
+> **注意（位置绑参顺序遵循 `functools.partial`）**：当上游非空管道传入多参非对称节点（例如 `def sub(a: int, b: int) -> int: return a - b`）时，位置绑参 `ten >> sub(3)` 按 `functools.partial(sub, 3)(10)` 顺序计算，得到 `sub(3, 10) == -7`（绑定的位置参数在前，上游管道值追加在后）。推荐优先使用关键字绑参 `ten >> sub(b=3)`（计算 `sub(10, 3) == 7`），避免参数顺序误解。
+
 ```python
 from streamlet import node
 
@@ -141,17 +144,32 @@ def shout(text: str, marks: int = 1) -> str:
     return text.upper() + "!" * marks
 
 
+@node
+def ten() -> int:
+    return 10
+
+
+@node
+def sub(a: int, b: int) -> int:
+    return a - b
+
+
 flow = log_start >> greet(prefix="Hi") >> shout(marks=2)
 assert flow.run("init") == "HI, WORLD!!"
 assert audit_log == ["init"]
+
+# 位置绑参与 functools.partial 一致；推荐优先使用关键字绑参
+assert (ten >> sub(3)).run() == -7
+assert (ten >> sub(b=3)).run() == 7
 ```
 
 ### 2.2 并行扇出 `par(a, b)` 与 `[a, b]`
 
 - `[a, b]` 与 `par(a, b)` 都会把同一份上游输出（或入口参数）并发广播给每个分支，返回分支结果组成的 `tuple`。
-- **自动解包规则**：
-  - 下游能接收与分支数相同的位置参数时，自动解包调用 `downstream(res_a, res_b)`；
-  - 否则若下游只接收 1 个位置参数，则把整个元组 `(res_a, res_b)` 作为单个参数传入。
+- **自动解包规则（严格保护可选默认参数）**：
+  - 仅当下游**必填**位置参数个数精确等于并行分支数（`min_pos == arity`，例如 `def merge(a, b, tag="ok")` 接 2 路 `Par`），或下游为纯变参（`def collect(*items)`，`min_pos == 0` 且含 `*args`）时，自动解包调用 `downstream(res_a, res_b)`；**绝不借用下游带默认值的可选位置参数位凑数**；
+  - 否则若下游允许接收 1 个位置参数（例如 `def summarize(pair, title="default")` 或 `def f(a, *rest)`），则把整个元组 `(res_a, res_b)` 作为单个参数传入，完整保留可选默认参数不被覆盖；
+  - 否则若下游不接收任何位置参数，则丢弃上游值；其余不匹配场景在编译期抛出 `WiringError`。
 - `par(a, b)` 本身就是 `Flow`，适合直接作为入口执行、绑定参数 `par(a, b)(k=v)` 或配合 `|` 做兜底；`[a, b]` 是语法糖，适合放在 `>>` 管道中间。
 
 ```python
@@ -169,33 +187,51 @@ def square(x: int) -> int:
 
 
 @node
-def add_two(a: int, b: int) -> int:
-    return a + b
+def add_two(a: int, b: int, bias: int = 0) -> int:
+    return a + b + bias
 
 
 @node
-def as_list(pair: tuple[int, int]) -> list[int]:
-    return list(pair)
+def summarize(pair: tuple[int, int], title: str = "default") -> str:
+    return f"{title}:{pair[0]}+{pair[1]}"
 
 
-# 多参下游：自动解包 (6, 9) -> add_two(6, 9)
+@node
+def collect(*items: int) -> list[int]:
+    return list(items)
+
+
+# 必填元数精确匹配（min_pos == 2）：自动解包并保留可选默认值 bias=0
 assert (par(double, square) >> add_two).run(3) == 15
 
-# 单参下游：整体接收元组 (6, 9)
-assert (par(double, square) >> as_list).run(3) == [6, 9]
+# 可选参数不凑数（min_pos == 1）：整体接收元组，保留 title="default"
+assert (par(double, square) >> summarize).run(3) == "default:6+9"
+
+# 纯 *args（min_pos == 0）：自动解包任意分支数
+assert (par(double, square) >> collect).run(3) == [6, 9]
 
 # 终端并行：直接返回 tuple
 assert par(double, square).run(3) == (6, 9)
 ```
 
-### 2.3 批量并发 `[step, ...]`
+### 2.3 批量并发 `each()` 与 `[step, ...]`
 
-- `[step, ...]`（列表第二项为字面量 `...`）接收上游的任意可迭代对象，对每个元素并发执行 `step`，按原顺序返回 `list`。
-- **防误用保护**：为防止把字符串拆成单字符或把字典拆成键列表，输入为 `str`、`bytes`、`bytearray` 或 `Mapping`（如 `dict`）时会立即抛出 `WiringError`。
-- **并发限流**：通过 `Runtime(concurrency=N)` 控制最大同时执行的任务数；空列表直接返回 `[]`。
+```signature
+def each(
+    body: Flow[OutT] | list[Any],
+    *,
+    concurrency: int | None = None,
+) -> Flow[list[OutT]]: ...
+```
+
+- `each(step, concurrency=N)` 是强类型一等组合子（返回 `Flow[list[OutT]]`），支持独立 `.run()`/`.arun()`、`>>`/`|`/`safe()`/`named()` 组合，并可直接指定步骤级并发上限 `concurrency`（非正整数时立即抛出 `WiringError`）；`[step, ...]` 是等价的无并发参数简写语法糖。
+- 接收上游或入口的任意可迭代对象，对每个元素并发执行 `step`，按原顺序返回 `list`；空列表直接返回 `[]`。
+- **防误用保护（运行期可隔离）**：为防止把字符串拆成单字符或把字典拆成键列表，运行期收到 `None`、非可迭代对象、`str`、`bytes`、`bytearray` 或 `Mapping`（如 `dict`）时抛出 **`InputValidationError`**（硬不可重试，但可被 `safe()` 与 `Catch` 捕获隔离）。
+- **并发限流**：未指定步骤级 `concurrency` 时遵循 `Runtime(concurrency=N)` 上限。
 
 ```python
-from streamlet import Runtime, node, WiringError
+from streamlet import Runtime, each, node, safe
+from streamlet.exceptions import InputValidationError
 
 
 @node
@@ -213,25 +249,38 @@ def return_str(text: str) -> str:
     return text
 
 
-batch = split_numbers >> [triple, ...]
-assert Runtime(concurrency=2).run(batch, "1,2,3,4") == [3, 6, 9, 12]
-assert Runtime().run(batch, "") == []
+# 一等组合子：步骤级并发限流 + 强类型 Flow[list[int]]
+batch = split_numbers >> each(triple, concurrency=2)
+assert batch.run("1,2,3,4") == [3, 6, 9, 12]
+assert each(triple, concurrency=2).run([2, 5]) == [6, 15]
 
-try:
-    (return_str >> [triple, ...]).run("abc")
-except WiringError as exc:
-    assert "Map requires iterable" in str(exc)
+# 简写语法糖 [step, ...] 配合 Runtime(concurrency=...)
+assert Runtime(concurrency=2).run(split_numbers >> [triple, ...], "") == []
+
+# 运行期非法可迭代输入抛出 InputValidationError，可被 safe() 或 Catch 隔离
+bad = safe(return_str >> each(triple)).run("abc")
+assert not bad.ok and bad.error is not None
+assert bad.error.matches(InputValidationError)
 ```
 
-### 2.4 条件路由 `{key: branch, ...: default}`
+### 2.4 条件路由 `route()` 与 `{key: branch, ...: default}`
 
-- `upstream >> {k1: branch1, k2: branch2, ...: default_branch}` 根据 `upstream` 的返回值选择对应分支执行。
+```signature
+def route(
+    branches: Mapping[Any, Flow[OutT]],
+    *,
+    default: Flow[OutT] | None = None,
+) -> Flow[OutT]: ...
+```
+
+- `route({k1: b1, k2: b2}, default=default_branch)` 是强类型一等组合子（返回 `Flow[OutT]`），支持独立 `.run()`/`.arun()` 及任意组合；`upstream >> {k1: b1, k2: b2, ...: default_branch}` 是等价的字典简写语法糖。
 - **精确键匹配**：严格区分 `bool` 与 `int`（`True` 不会误命中 `1`，`False` 不会误命中 `0`），支持 `None` 作为键。
-- **默认分支**：用 `...` 指定默认分支；如果没有 `...` 且运行时未命中任何键，抛出 `WiringError`。
+- **默认分支**：可在 `route()` 中通过 `default=` 参数或在字典中用 `...` 指定默认分支，但不可同时指定二者（否则抛出 `WiringError`）。
+- **未命中行为（运行期可隔离）**：若没有默认分支且运行期键未命中任何分支，抛出 **`RoutingError`**（携带 `step_path`；默认不可重试，但可被 `safe()` 与 `Catch` 捕获，也可通过 `RetryPolicy(retry_on=(RoutingError,))` 显式允许重试）。
 - 路由键本身会被路由节点消费，分支节点不会自动收到该路由键；若分支需要上游业务数据，请配合 `named()` + `.out` 显式传入。
 
 ```python
-from streamlet import node
+from streamlet import RoutingError, node, route, safe
 
 
 @node
@@ -244,17 +293,25 @@ def hit(label: str) -> str:
     return label
 
 
-router = identity >> {
-    1: hit(label="int-one"),
-    None: hit(label="is-none"),
-    ...: hit(label="other"),
-}
+router = identity >> route(
+    {
+        1: hit(label="int-one"),
+        None: hit(label="is-none"),
+    },
+    default=hit(label="other"),
+)
 
 assert router.run(1) == "int-one"
 # 严格区分 bool 与 int：True 不会误命中 1，而是落入默认分支
 assert router.run(True) == "other"
 assert router.run(None) == "is-none"
 assert router.run("x") == "other"
+
+# 无默认分支未命中时抛出 RoutingError，可被 safe() / Catch 正常隔离
+strict_router = identity >> route({"vip": hit(label="VIP")})
+miss = safe(strict_router).run("guest")
+assert not miss.ok and miss.error is not None
+assert miss.error.matches(RoutingError)
 ```
 
 ### 2.5 异常捕获 `|` 与 `Error` 占位
@@ -596,7 +653,7 @@ class RetryPolicy:
 | `backoff_factor` | `float` | `2.0` | 指数退避倍率（`>= 1.0`），第 `k` 次失败等待 `min(backoff_s * backoff_factor**(k-1), max_backoff_s)`。 |
 | `max_backoff_s` | `float` | `30.0` | 单次退避等待上限秒数（`>= 0`）。 |
 | `max_duration` | `float \| None` | `None` | 整个重试过程允许消耗的总时长上限秒数；超过后立即抛 `RetryExhaustedError`。 |
-| `retry_on` | `tuple[type[Exception], ...]` | `(Exception,)` | 允许重试的异常类型元组（仅接受 `Exception` 子类）。注意非硬禁用的框架异常（如 `OutputValidationError`）需**显式写入**此元组才会重试；而硬不可重试异常（`WiringError`、`InputValidationError`、`FlowTimeoutError`、`RetryExhaustedError`、`SyncAwaitableError`）即使写入 `retry_on` 也绝不重试。 |
+| `retry_on` | `tuple[type[Exception], ...]` | `(Exception,)` | 允许重试的异常类型元组（仅接受 `Exception` 子类）。注意非硬禁用的框架异常（如 `OutputValidationError`、`RoutingError`）需**显式写入**此元组才会重试；而硬不可重试异常（`WiringError`、`InputValidationError`、`FlowTimeoutError`、`RetryExhaustedError`、`SyncAwaitableError`）即使写入 `retry_on` 也绝不重试。 |
 | `jitter` | `float` | `0.0` | 随机抖动比例（`[0.0, 1.0]`），在基准延迟上下浮动 `±jitter`，缓解并发雪崩。 |
 
 ### 4.2 开箱 Pydantic 校验与输出自愈
@@ -627,8 +684,7 @@ class RetryPolicy:
 import logging
 from pydantic import BaseModel
 
-from streamlet import RetryPolicy, Runtime, node
-from streamlet.exceptions import OutputValidationError
+from streamlet import OutputValidationError, RetryPolicy, Runtime, node
 from streamlet.local import LoggingMiddleware, default_middlewares
 
 
@@ -669,13 +725,14 @@ assert Runtime(validate=False).run(structured_call, "300") == {"code": "300"}
 
 ## 5. 异常速查表
 
-框架异常与控制流信号位于 `streamlet.exceptions`（其中 `StreamletError` 与 `WiringError` 亦可在顶层 `streamlet` 直接导入）。
+框架异常与控制流信号位于 `streamlet.exceptions`（其中 `StreamletError`、`WiringError`、`OutputValidationError` 与 `RoutingError` 亦可在顶层 `streamlet` 直接导入）。
 
 | 异常 / 信号 | 父类 | 何时触发 | `Catch` (`\|`) / `safe()` 捕获？ | `RetryPolicy` 重试？ |
 |---|---|---|---|---|
 | `StreamletError` | `Exception` | 所有框架异常的公共基类 | 是 | 默认否（`retryable=False`） |
-| `WiringError` | `StreamletError` | 静态接线错误、`.out` 歧义/越界、路由无匹配、Map 收到 `str`/`dict`、事件循环内误调 `.run()` 等 | **否（直接穿透）** | **否（硬不可重试）** |
-| `InputValidationError` | `StreamletError` | 节点入参绑定或 Pydantic 入参校验失败 | 是 | **否（硬不可重试）** |
+| `WiringError` | `StreamletError` | 静态编译接线错误、`.out` 歧义/越界、缺失 `ExtensionHandler`、有界 `Runtime` 重入、事件循环内误调 `.run()` 等 | **否（直接穿透）** | **否（硬不可重试）** |
+| `RoutingError` | `StreamletError` | 运行期动态路由键未命中任何分支且无默认分支（携带 `step_path`） | 是 | 仅当显式写入 `retry_on` 时 |
+| `InputValidationError` | `StreamletError` | 节点入参绑定/Pydantic 入参校验失败，或 `Map`/`each()` 运行期收到非有效可迭代对象（如 `None`/`int`/`str`/`bytes`/`Mapping`） | 是 | **否（硬不可重试）** |
 | `OutputValidationError` | `StreamletError` | 节点返回值 Pydantic 校验失败 | 是 | 仅当显式写入 `retry_on` 时 |
 | `NodeTimeoutError` | `StreamletError, TimeoutError` | 单次节点尝试超出 `@node(timeout=...)` | 是 | **是（默认 `retryable=True`）** |
 | `FlowTimeoutError` | `StreamletError, TimeoutError` | 整条流超出 `execute(..., flow_timeout=...)` | **否（直接穿透）** | **否（硬不可重试）** |
@@ -730,9 +787,9 @@ else:
 | `streamlet.spi` | `Middleware`、`Executor`、`FlowRunner`、`FlowCompiler`、`ExtensionHandler`、`NodeCall`、`ExtensionContext`、`NO_PIPE`、`run_node_callable`、`run_node_callable_sync`、`dumps`、`loads`、`use_flow_context` | 编写各类插件与跨进程序列化 |
 | `streamlet.local` | `LocalRunner`、`LocalExecutor`、`default_middlewares`、`RetryMiddleware`、`TimeoutMiddleware`、`LoggingMiddleware` | 定制本地运行器、编排中间件栈 |
 | `streamlet.validation` | `PydanticValidationMiddleware`、`validate_value`、`get_type_adapter`、`clear_adapter_cache` | 定制校验开关或复用 Pydantic 校验器 |
-| `streamlet.dsl` | `ext`（以及顶层已导出的 `node`、`Flow`、`Node`、`par`、`named`、`safe`、`loop`） | 构造自定义扩展原语 |
+| `streamlet.dsl` | `ext`（以及顶层已导出的 `node`、`Flow`、`Node`、`par`、`each`、`route`、`named`、`safe`、`loop`） | 构造自定义扩展原语 |
 | `streamlet.compiler` | `CompiledFlow`、`PipeMode`、`ResolvedRef`、`compile_flow`、`to_static_path` | 编写整图运行器或静态编译导出器 |
 | `streamlet.ir` | `Expr`（11 种 IR 节点）、`NodeSpec`、`walk_expr`、`iter_children_with_segments`、`topology_digest`、`default_flow_name`、`format_step_path`、`parse_step_path` | 遍历流程语法树、计算拓扑指纹与规范路径 |
 | `streamlet.mermaid` | `MermaidCompiler`、`render_mermaid` | 复用或参考内置 Mermaid 导出器 |
 | `streamlet.runtime` | `Runtime`、`current_runtime` | 读取或管理当前上下文运行时 |
-| `streamlet.exceptions` | 全部 8 个框架异常 + `FlowControlSignal` | 精确捕获异常或编写挂起控制流插件 |
+| `streamlet.exceptions` | 全部 9 个框架异常 + `FlowControlSignal` | 精确捕获异常或编写挂起控制流插件 |

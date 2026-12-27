@@ -17,6 +17,7 @@ import pytest
 from streamlet import (
     RetryPolicy,
     Runtime,
+    StreamletError,
     WiringError,
     current_flow,
     loop,
@@ -465,10 +466,14 @@ async def test_cancel_event_isolation_and_async_is_cancelled_symmetry() -> None:
     assert seen_cancelled == [False, False]
     assert external_cancel.is_set() is False
 
-    # External cancel_event.set() is observed as cancelled without mutating it
+    # External cancel_event.set() fails fast without retrying and without mutating it
+    attempts_before = attempts
     external_cancel.set()
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(StreamletError, match="cancelled") as cancel_err:
         await rt.arun(timeout_then_succeed)
+    assert cancel_err.value.node_name == "timeout_then_succeed"
+    assert cancel_err.value.retryable is False
+    assert attempts == attempts_before
 
     # L-5: Normal completion leaves ctx.node.is_cancelled() == False
     saved_ctxs: list[Any] = []
@@ -900,16 +905,36 @@ async def test_a01_cancel_event_wait_custom_executor_swallow_and_jitter() -> Non
         return 1
 
     now = time.monotonic()
+    # Clamped no-timeout node waking early: deadline_mono >= flow_deadline_mono
     jitter_call = NodeCall(
         run_id="r",
         flow_name="f",
         step_path="/@no_timeout_node",
         spec=no_timeout_node.spec,
         timeout_s=0.05,
-        flow_deadline_mono=now + 10.0,
+        deadline_mono=now + 0.0501,
+        flow_deadline_mono=now + 0.05,
         flow_timeout_s=0.05,
     )
-    assert isinstance(_build_timeout_error(jitter_call, 0.05), FlowTimeoutError)
+    jitter_err = _build_timeout_error(jitter_call, 0.05)
+    assert isinstance(jitter_err, FlowTimeoutError)
+    assert jitter_err.node_name == "no_timeout_node"
+
+    # Middleware-injected shorter timeout_s on no-timeout node -> NodeTimeoutError
+    injected_call = NodeCall(
+        run_id="r",
+        flow_name="f",
+        step_path="/@no_timeout_node",
+        spec=no_timeout_node.spec,
+        timeout_s=0.02,
+        deadline_mono=now + 0.02,
+        flow_deadline_mono=now + 10.0,
+        flow_timeout_s=10.0,
+    )
+    injected_err = _build_timeout_error(injected_call, 0.02)
+    assert isinstance(injected_err, NodeTimeoutError)
+    assert injected_err.timeout_seconds == 0.02
+    assert injected_err.node_name == "no_timeout_node"
 
     # Node timeout=10.0 clamped by flow_timeout=0.02 waking 0.1ms early -> FlowTimeout
     clamped_flow_deadline = now + 0.0001
@@ -962,8 +987,11 @@ async def test_a01_cancel_event_wait_custom_executor_swallow_and_jitter() -> Non
             raise
         return 42
 
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(
+        StreamletError, match="Parallel branch cancelled unexpectedly"
+    ) as par_cancel_err:
         await Runtime().arun(par(raise_cancel_branch, slow_ok_branch))
+    assert par_cancel_err.value.retryable is False
     assert sibling_cancelled is True
 
     # 6. LocalRunner.arun accepts kwargs=None and metadata=None (A-18(6)) & Node.arun
@@ -1081,3 +1109,229 @@ async def test_sync_run_context_parity_broken_str_and_lifo_guards(
     finally:
         rt_b.__exit__(None, None, None)
         rt_a.__exit__(None, None, None)
+
+
+async def test_anyio_structured_cancel_penetration_and_timeout_attribution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from streamlet.local import _AttemptCancelEvent, _clamp_timeout, _run_parallel
+    from streamlet.spi import NodeContext, dumps, loads
+
+    # 1. Outer CancelScope + shielded cleanup penetrates node timeout, flow_timeout,
+    #    safe(), and RetryPolicy without ever degrading into TimeoutError / Result.
+    cleanup_completed = 0
+    retry_attempts = 0
+
+    @node(timeout=0.01)
+    async def shielded_node() -> str:
+        nonlocal cleanup_completed
+        try:
+            await anyio.sleep(1.0)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await anyio.sleep(0.04)
+                cleanup_completed += 1
+        return "unreachable"
+
+    @node(timeout=0.01, retry=RetryPolicy(max_attempts=3, backoff_s=0.0))
+    async def shielded_retry_node() -> str:
+        nonlocal retry_attempts
+        retry_attempts += 1
+        try:
+            await anyio.sleep(1.0)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await anyio.sleep(0.04)
+        return "unreachable"
+
+    rt = Runtime()
+    with anyio.move_on_after(0.02) as outer_node:
+        await rt.arun(shielded_node)
+    assert outer_node.cancelled_caught is True
+
+    with anyio.move_on_after(0.02) as outer_flow:
+        await rt.aexecute(shielded_node, flow_timeout=0.015)
+    assert outer_flow.cancelled_caught is True
+
+    safe_res: Any = "unset"
+    with anyio.move_on_after(0.02) as outer_safe:
+        safe_res = await rt.arun(safe(shielded_node))
+    assert outer_safe.cancelled_caught is True
+    assert safe_res == "unset"
+
+    with anyio.move_on_after(0.02) as outer_retry:
+        await rt.arun(shielded_retry_node)
+    assert outer_retry.cancelled_caught is True
+    assert retry_attempts == 1
+    assert cleanup_completed == 3
+
+    # 2. Without outer cancel, flow_timeout < node(timeout) penetrates Retry & safe()
+    flow_attempts = 0
+
+    @node(timeout=1.0, retry=RetryPolicy(max_attempts=3, backoff_s=0.0))
+    async def long_retryable() -> str:
+        nonlocal flow_attempts
+        flow_attempts += 1
+        await anyio.sleep(1.0)
+        return "never"
+
+    with pytest.raises(FlowTimeoutError) as ft_exc:
+        await rt.aexecute(safe(long_retryable), flow_timeout=0.03)
+    assert ft_exc.value.timeout_seconds == 0.03
+    assert flow_attempts == 1
+
+    # 3. Malicious custom Executor swallowing Cancelled still respects timeouts &
+    #    outer cancellation priority
+    class SwallowingExecutor:
+        tags = frozenset({"swallow"})
+
+        def __init__(self, hold_s: float = 0.0) -> None:
+            self._hold_s = hold_s
+
+        async def execute(self, call: NodeCall) -> Any:
+            try:
+                await anyio.sleep(1.0)
+            except anyio.get_cancelled_exc_class():
+                if self._hold_s > 0.0:
+                    with anyio.CancelScope(shield=True):
+                        await anyio.sleep(self._hold_s)
+                return "swallowed"
+            return "ok"
+
+    @node(tags="swallow", timeout=0.01)
+    async def swallow_timed() -> str:
+        return "unused"
+
+    @node(tags="swallow")
+    async def swallow_plain() -> str:
+        return "unused"
+
+    rt_swallow = Runtime(executors=[SwallowingExecutor()])
+    with pytest.raises(NodeTimeoutError):
+        await rt_swallow.arun(swallow_timed)
+    with pytest.raises(FlowTimeoutError):
+        await rt_swallow.aexecute(swallow_plain, flow_timeout=0.01)
+
+    rt_swallow_hold = Runtime(executors=[SwallowingExecutor(hold_s=0.04)])
+    with anyio.move_on_after(0.02) as outer_swallow:
+        await rt_swallow_hold.arun(swallow_timed)
+    assert outer_swallow.cancelled_caught is True
+
+    with anyio.move_on_after(0.02) as outer_swallow_flow:
+        await rt_swallow_hold.aexecute(swallow_plain, flow_timeout=0.01)
+    assert outer_swallow_flow.cancelled_caught is True
+
+    # 4. Middleware-injected short call.timeout_s on node without spec.timeout_s
+    #    under long flow_timeout attributes NodeTimeoutError (capturable by safe())
+    class ShortInjectMW:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            return await call_next(replace(call, timeout_s=0.02))
+
+    @node
+    async def unconfigured_slow() -> str:
+        await anyio.sleep(1.0)
+        return "done"
+
+    rt_inject = Runtime(middlewares=default_middlewares(outer=[ShortInjectMW()]))
+    injected_safe = await rt_inject.aexecute(safe(unconfigured_slow), flow_timeout=5.0)
+    assert not injected_safe.ok and injected_safe.error is not None
+    assert injected_safe.error.matches(NodeTimeoutError)
+    assert not injected_safe.error.matches(FlowTimeoutError)
+    assert injected_safe.error.node_name == "unconfigured_slow"
+
+    # 5. _clamp_timeout expired before node carries node_name & unified message
+    with pytest.raises(FlowTimeoutError, match=r"^Flow 'r1' exceeded") as clamp_exc:
+        _clamp_timeout(1.0, time.monotonic() - 0.1, 0.5, "r1", "/@step_b", "step_b")
+    assert clamp_exc.value.node_name == "step_b"
+    assert clamp_exc.value.timeout_seconds == 0.5
+
+    # 6. Simulate Trio's non-instantiable Cancelled class on external cancel_event
+    class _TrioLikeCancelled(asyncio.CancelledError):
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            raise TypeError("Cannot instantiate Trio Cancelled directly")
+
+    monkeypatch.setattr(anyio, "get_cancelled_exc_class", lambda: _TrioLikeCancelled)
+    pre_cancelled = threading.Event()
+    pre_cancelled.set()
+
+    class InjectPreCancelMW:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            return await call_next(replace(call, cancel_event=pre_cancelled))
+
+    @node
+    def quick() -> int:
+        return 1
+
+    rt_trio_sim = Runtime(middlewares=default_middlewares(outer=[InjectPreCancelMW()]))
+    with pytest.raises(StreamletError, match="cancelled") as trio_err:
+        await rt_trio_sim.arun(quick)
+    assert trio_err.value.node_name == "quick"
+    assert trio_err.value.retryable is False
+
+    # Also verify _execute_with_cancel and _run_parallel under Trio-like Cancelled
+    rt_no_mw = Runtime(middlewares=[InjectPreCancelMW()])
+    with pytest.raises(StreamletError, match="cancelled") as exec_err:
+        await rt_no_mw.arun(quick)
+    assert exec_err.value.node_name == "quick"
+    assert exec_err.value.retryable is False
+
+    async def _raise_trio_cancel() -> int:
+        raise _TrioLikeCancelled.__new__(_TrioLikeCancelled)
+
+    async def _noop() -> int:
+        await anyio.sleep(0.5)
+        return 1
+
+    with pytest.raises(
+        StreamletError, match="Parallel branch cancelled unexpectedly"
+    ) as par_trio_err:
+        await _run_parallel([_raise_trio_cancel, _noop], concurrency=None)
+    assert par_trio_err.value.retryable is False
+    monkeypatch.undo()
+
+    # 7. High-value uncovered branches: _AttemptCancelEvent.wait(timeout=None),
+    #    run_node_callable sync path, deserialized NodeContext defaults
+    parent_ev = threading.Event()
+    ev_unbounded = _AttemptCancelEvent(parent=parent_ev)
+
+    def _wake_later() -> None:
+        time.sleep(0.015)
+        parent_ev.set()
+
+    t = threading.Thread(target=_wake_later)
+    t.start()
+    try:
+        assert ev_unbounded.wait(timeout=None) is True
+    finally:
+        t.join()
+
+    @node
+    def sync_ctx_node(x: int) -> tuple[int, float | None, bool]:
+        ctx = current_flow()
+        return x + 1, ctx.node.remaining_timeout(), ctx.node.is_cancelled()
+
+    sync_call = NodeCall("r", "f", "/@sync_ctx_node", sync_ctx_node.spec, args=(4,))
+    assert await run_node_callable(sync_call) == (5, None, False)
+
+    restored_node_ctx: NodeContext = loads(dumps(NodeContext("/@x", 2)))
+    assert restored_node_ctx.remaining_timeout() is None
+    assert restored_node_ctx.is_cancelled() is False
+
+
+def test_zero_cancelled_exc_instantiation_in_source() -> None:
+    import ast
+    from pathlib import Path
+
+    src_dir = Path(__file__).resolve().parents[1] / "src" / "streamlet"
+    for py_file in src_dir.rglob("*.py"):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        for ast_node in ast.walk(tree):
+            if (
+                isinstance(ast_node, ast.Call)
+                and isinstance(ast_node.func, ast.Call)
+                and isinstance(ast_node.func.func, ast.Attribute)
+                and ast_node.func.func.attr == "get_cancelled_exc_class"
+            ):
+                raise AssertionError(
+                    f"Forbidden get_cancelled_exc_class() instantiation in {py_file}"
+                )

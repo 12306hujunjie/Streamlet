@@ -27,6 +27,7 @@ from streamlet.exceptions import (
     NodeTimeoutError,
     RetryExhaustedError,
     RoutingError,
+    StreamletError,
     WiringError,
 )
 from streamlet.ir import EMPTY_MAP, Expr, NodeSpec, RetryPolicy, StepPath
@@ -150,20 +151,34 @@ class LocalExecutor:
         )
 
 
+def _build_flow_timeout_error(
+    run_id: str,
+    timeout_seconds: float | None,
+    *,
+    detail: str,
+    node_name: str | None,
+) -> FlowTimeoutError:
+    return FlowTimeoutError(
+        f"Flow {run_id!r} exceeded flow_timeout {detail}",
+        timeout_seconds=timeout_seconds,
+        node_name=node_name,
+    )
+
+
 def _build_timeout_error(call: spi.NodeCall, timeout_s: float) -> Exception:
     flow_deadline = call.flow_deadline_mono
     node_name = call.spec.name
     if flow_deadline is not None and (
-        call.spec.timeout_s is None
-        or (call.deadline_mono is not None and call.deadline_mono >= flow_deadline)
+        (call.deadline_mono is not None and call.deadline_mono >= flow_deadline)
         or time.monotonic() >= flow_deadline
     ):
         flow_timeout = (
             call.flow_timeout_s if call.flow_timeout_s is not None else timeout_s
         )
-        return FlowTimeoutError(
-            f"Flow {call.run_id!r} exceeded flow_timeout at {call.step_path!r}",
-            timeout_seconds=flow_timeout,
+        return _build_flow_timeout_error(
+            call.run_id,
+            flow_timeout,
+            detail=f"at {call.step_path!r}",
             node_name=node_name,
         )
     return NodeTimeoutError(
@@ -195,24 +210,32 @@ class TimeoutMiddleware:
             if not scope.cancelled_caught and not scope.cancel_called:
                 raise
             attempt_event.set()
+            await anyio.lowlevel.checkpoint()
             raise _build_timeout_error(attempt_call, timeout_s) from exc
-        except anyio.get_cancelled_exc_class() as exc:
+        except anyio.get_cancelled_exc_class():
             attempt_event.set()
-            if scope.cancel_called:
-                raise _build_timeout_error(attempt_call, timeout_s) from exc
             raise
         finally:
             attempt_event.mark_finished()
         if scope.cancel_called:
             attempt_event.set()
+            await anyio.lowlevel.checkpoint()
             raise _build_timeout_error(attempt_call, timeout_s)
         return result
 
 
-async def _check_not_cancelled(call: spi.NodeCall) -> None:
+async def _check_not_cancelled(
+    call: spi.NodeCall,
+    cancel_event: threading.Event | None = None,
+) -> None:
     await anyio.lowlevel.checkpoint()
-    if call.cancel_event is not None and call.cancel_event.is_set():
-        raise anyio.get_cancelled_exc_class()(f"Task {call.step_path!r} cancelled")
+    effective_event = call.cancel_event if cancel_event is None else cancel_event
+    if effective_event is not None and effective_event.is_set():
+        raise StreamletError(
+            f"Task {call.step_path!r} cancelled",
+            node_name=call.spec.name,
+            retryable=False,
+        )
 
 
 def _reclamp_attempt_timeout(call: spi.NodeCall) -> spi.NodeCall:
@@ -220,9 +243,10 @@ def _reclamp_attempt_timeout(call: spi.NodeCall) -> spi.NodeCall:
         return call
     remaining = call.flow_deadline_mono - time.monotonic()
     if remaining <= 0.0:
-        raise FlowTimeoutError(
-            f"Flow run {call.run_id!r} exceeded flow_timeout before retry",
-            timeout_seconds=call.flow_timeout_s,
+        raise _build_flow_timeout_error(
+            call.run_id,
+            call.flow_timeout_s,
+            detail="before retry",
             node_name=call.spec.name,
         )
     effective_timeout = (
@@ -264,9 +288,10 @@ def _check_retry_budgets(
         call.flow_deadline_mono is not None
         and time.monotonic() + delay_s >= call.flow_deadline_mono
     ):
-        raise FlowTimeoutError(
-            f"Flow {call.run_id!r} exceeded flow_timeout during retry backoff",
-            timeout_seconds=call.flow_timeout_s,
+        raise _build_flow_timeout_error(
+            call.run_id,
+            call.flow_timeout_s,
+            detail="during retry backoff",
             node_name=node_name,
         ) from exc
     return delay_s
@@ -536,8 +561,6 @@ async def _run_parallel(
     branches: Sequence[Callable[[], Awaitable[_T]]], *, concurrency: int | None
 ) -> list[_T]:
     total = len(branches)
-    if total == 0:
-        return []
     if total == 1:
         return [await branches[0]()]
 
@@ -564,7 +587,11 @@ async def _run_parallel(
     if pending_exc is not None:
         raise pending_exc
     if any(item is _UNSET for item in results):
-        raise anyio.get_cancelled_exc_class()("Parallel branch cancelled unexpectedly")
+        await anyio.lowlevel.checkpoint()
+        raise StreamletError(
+            "Parallel branch cancelled unexpectedly",
+            retryable=False,
+        )
     return results
 
 
@@ -711,14 +738,17 @@ def _clamp_timeout(
     flow_timeout_s: float | None,
     run_id: str,
     step_path: str,
+    node_name: str,
 ) -> float | None:
     if flow_deadline_mono is None:
         return node_timeout_s
     remaining = flow_deadline_mono - time.monotonic()
     if remaining <= 0.0:
-        raise FlowTimeoutError(
-            f"Flow {run_id!r} exceeded flow_timeout before {step_path!r}",
-            timeout_seconds=flow_timeout_s,
+        raise _build_flow_timeout_error(
+            run_id,
+            flow_timeout_s,
+            detail=f"before {step_path!r}",
+            node_name=node_name,
         )
     if node_timeout_s is None:
         return remaining
@@ -795,9 +825,7 @@ async def _execute_with_cancel(executor: spi.Executor, call: spi.NodeCall) -> An
     cancel_event = _AttemptCancelEvent(
         parent=call.cancel_event, scopes=_ACTIVE_CANCEL_SCOPES.get()
     )
-    await anyio.lowlevel.checkpoint()
-    if cancel_event.is_set():
-        raise anyio.get_cancelled_exc_class()(f"Task {call.step_path!r} cancelled")
+    await _check_not_cancelled(call, cancel_event)
     effective_call = replace(call, cancel_event=cancel_event)
     try:
         return await executor.execute(effective_call)
@@ -946,20 +974,27 @@ class LocalRunner:
     ) -> Any:
         if flow_timeout is None:
             return _unwrap_pipe_sentinel(await self._eval(expr, root_frame, {}, state))
-        message = f"Flow {state.run_id!r} exceeded flow_timeout ({flow_timeout}s)"
         try:
             with anyio.fail_after(flow_timeout) as scope, _with_cancel_scope(scope):
                 raw = await self._eval(expr, root_frame, {}, state)
         except TimeoutError as exc:
             if not scope.cancelled_caught and not scope.cancel_called:
                 raise
-            raise FlowTimeoutError(message, timeout_seconds=flow_timeout) from exc
-        except anyio.get_cancelled_exc_class() as exc:
-            if scope.cancel_called:
-                raise FlowTimeoutError(message, timeout_seconds=flow_timeout) from exc
-            raise
+            await anyio.lowlevel.checkpoint()
+            raise _build_flow_timeout_error(
+                state.run_id,
+                flow_timeout,
+                detail=f"({flow_timeout}s)",
+                node_name=None,
+            ) from exc
         if scope.cancel_called:
-            raise FlowTimeoutError(message, timeout_seconds=flow_timeout)
+            await anyio.lowlevel.checkpoint()
+            raise _build_flow_timeout_error(
+                state.run_id,
+                flow_timeout,
+                detail=f"({flow_timeout}s)",
+                node_name=None,
+            )
         return _unwrap_pipe_sentinel(raw)
 
     async def _eval(
@@ -981,6 +1016,7 @@ class LocalRunner:
             state.flow_timeout_s,
             state.run_id,
             rendered_path,
+            spec.name,
         )
         call = spi.NodeCall(
             run_id=state.run_id,

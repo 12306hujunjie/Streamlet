@@ -33,6 +33,7 @@ from streamlet.ir import (
     freeze_mapping,
     is_exception_retryable,
     safe_str,
+    validate_bool,
 )
 
 __all__ = [
@@ -66,6 +67,9 @@ class _NoPipeType:
     __slots__ = ()
 
     def __repr__(self) -> str:
+        return "NO_PIPE"
+
+    def __reduce__(self) -> str:
         return "NO_PIPE"
 
 
@@ -214,6 +218,12 @@ class ErrorRecord:
 
     def matches(self, *exc_types: type[BaseException]) -> bool:
         """Return ``True`` if this error's class, MRO, or all ``sub_errors`` match."""
+        for exc_type in exc_types:
+            if not (isinstance(exc_type, type) and issubclass(exc_type, BaseException)):
+                raise TypeError(
+                    "ErrorRecord.matches() expects BaseException subclasses, "
+                    f"got {exc_type!r}"
+                )
         if not exc_types:
             return False
         recorded = frozenset((self.type_name, *self.type_mro))
@@ -286,6 +296,12 @@ class Result(Generic[_T_co]):
     error: ErrorRecord | None = None
 
     def __post_init__(self) -> None:
+        validate_bool("ok", self.ok)
+        if self.error is not None and not isinstance(self.error, ErrorRecord):
+            raise TypeError(
+                "Result error must be ErrorRecord or None, "
+                f"got {type(self.error).__name__}"
+            )
         if self.ok and self.error is not None:
             raise ValueError("Successful Result cannot carry an error")
         if not self.ok and self.error is None:
@@ -343,6 +359,7 @@ class NodeCall:
     flow_timeout_s: float | None = None
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "args", tuple(self.args))
         object.__setattr__(self, "kwargs", freeze_mapping(self.kwargs, recursive=False))
         object.__setattr__(self, "metadata", freeze_mapping(self.metadata))
         object.__setattr__(
@@ -391,6 +408,7 @@ class ExtensionContext:
     )
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "entry_args", tuple(self.entry_args))
         object.__setattr__(
             self, "entry_kwargs", freeze_mapping(self.entry_kwargs, recursive=False)
         )

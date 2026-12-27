@@ -18,7 +18,7 @@ _VALID_DIRECTIONS: Final[frozenset[str]] = frozenset(get_args(MermaidDirection))
 
 
 def _validate_direction(direction: str) -> MermaidDirection:
-    if direction not in _VALID_DIRECTIONS:
+    if not isinstance(direction, str) or direction not in _VALID_DIRECTIONS:
         options = sorted(_VALID_DIRECTIONS)
         raise WiringError(
             f"Unsupported Mermaid direction {direction!r}; expected {options}"

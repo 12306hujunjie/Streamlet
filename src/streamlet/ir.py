@@ -87,6 +87,7 @@ __all__ = [
     "safe_str",
     "seq_segment",
     "topology_digest",
+    "validate_bool",
     "validate_non_negative_finite",
     "validate_positive_finite",
     "validate_positive_int",
@@ -178,27 +179,44 @@ def _freeze_ir_value(value: Any) -> Any:
     return value
 
 
+def _require_mapping(mapping: Any) -> Mapping[Any, Any] | None:
+    if mapping is None:
+        return None
+    if not isinstance(mapping, Mapping):
+        raise TypeError(f"Expected a Mapping, got {type(mapping).__name__}")
+    return mapping
+
+
 def _freeze_ir_mapping(mapping: Mapping[Any, Any] | None) -> FrozenMap[Any, Any]:
     """Deeply freeze mappings and nested lists/sets/bytearrays for IR config/meta."""
-    if not mapping:
+    checked = _require_mapping(mapping)
+    if not checked:
         return EMPTY_MAP
-    return FrozenMap({key: _freeze_ir_value(val) for key, val in mapping.items()})
+    return FrozenMap({key: _freeze_ir_value(val) for key, val in checked.items()})
 
 
 def freeze_mapping(
     mapping: Mapping[Any, Any] | None, *, recursive: bool = True
 ) -> FrozenMap[Any, Any]:
     """Return an immutable ``immutables.Map`` snapshot of ``mapping``."""
-    if not mapping:
+    checked = _require_mapping(mapping)
+    if not checked:
         return EMPTY_MAP
     if not recursive:
-        return mapping if isinstance(mapping, FrozenMap) else FrozenMap(mapping)
-    return cast(FrozenMap[Any, Any], _freeze_nested_mappings(mapping))
+        return checked if isinstance(checked, FrozenMap) else FrozenMap(checked)
+    return cast(FrozenMap[Any, Any], _freeze_nested_mappings(checked))
 
 
-def _require_non_empty(label: str, value: str) -> None:
-    if not value or not value.strip():
+def _require_non_empty(label: str, value: Any) -> None:
+    if not isinstance(value, str) or not value.strip():
         raise WiringError(f"{label} must be a non-empty string")
+
+
+def validate_bool(name: str, value: Any) -> bool:
+    """Validate that ``value`` is strictly a ``bool``."""
+    if not isinstance(value, bool):
+        raise TypeError(f"{name} must be a bool, got {type(value).__name__}")
+    return value
 
 
 def validate_positive_int(name: str, value: Any) -> int:
@@ -223,7 +241,7 @@ def _validate_finite_float(name: str, value: Any, *, positive: bool) -> float:
         raise ValueError(f"{name} must be > 0, got {value!r}")
     if not positive and numeric < 0.0:
         raise ValueError(f"{name} must be >= 0, got {value!r}")
-    return numeric
+    return 0.0 if numeric == 0.0 else numeric
 
 
 def validate_non_negative_finite(name: str, value: Any) -> float:
@@ -411,6 +429,7 @@ class RetryPolicy:
 
     def compute_delay(self, attempt: int) -> float:
         """Compute bounded exponential backoff delay in seconds for ``attempt``."""
+        attempt = validate_positive_int("attempt", attempt)
         if self.max_backoff_s == 0.0 or self.backoff_s == 0.0:
             return 0.0
         try:
@@ -518,12 +537,17 @@ class NodeSpec:
                 f"NodeSpec fn must be callable, got {type(self.fn).__name__!r}",
                 node_name=self.name,
             )
+        validate_bool("is_async", self.is_async)
+        validate_bool("void", self.void)
+        if self.retry is not None and not isinstance(self.retry, RetryPolicy):
+            raise TypeError(
+                "NodeSpec retry must be RetryPolicy or None, "
+                f"got {type(self.retry).__name__}"
+            )
         if self.timeout_s is not None:
             validated_timeout = validate_positive_finite("timeout_s", self.timeout_s)
             object.__setattr__(self, "timeout_s", validated_timeout)
-        raw_tags: Any = self.tags
-        if not isinstance(raw_tags, frozenset):
-            object.__setattr__(self, "tags", normalize_tags(raw_tags))
+        object.__setattr__(self, "tags", normalize_tags(self.tags))
         object.__setattr__(self, "meta", _freeze_ir_mapping(self.meta))
 
     def __reduce__(self) -> tuple[Any, ...]:
@@ -984,17 +1008,21 @@ def bind_kw_site(base: StepPath, bind_depth: int, key: str) -> StepPath:
 
 def format_step_path(segments: StepPath) -> str:
     """Render a canonical ``StepPath`` tuple as a ``/``-prefixed string."""
+    if not isinstance(segments, tuple):
+        raise WiringError(
+            f"step_path segments must be a tuple, got {type(segments).__name__}"
+        )
     if not segments:
         return "/"
     for segment in segments:
-        if not segment or "/" in segment:
+        if not isinstance(segment, str) or not segment or "/" in segment:
             raise WiringError(f"Invalid step_path segment: {segment!r}")
     return "/" + "/".join(segments)
 
 
 def parse_step_path(rendered: str) -> StepPath:
     """Parse a canonical rendered ``step_path`` string back into segments."""
-    if not rendered.startswith("/"):
+    if not isinstance(rendered, str) or not rendered.startswith("/"):
         raise WiringError(f"Invalid step_path (must start with '/'): {rendered!r}")
     if rendered == "/":
         return ()

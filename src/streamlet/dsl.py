@@ -126,10 +126,19 @@ class Flow(Generic[OutT_co]):
     """Immutable declarative workflow wrapper around a Core Flow IR :data:`Expr`."""
 
     __slots__ = ("_expr",)
+    _expr: Expr
     _is_streamlet_flow: Final[bool] = True
 
     def __init__(self, expr: Expr) -> None:
-        self._expr = expr
+        object.__setattr__(self, "_expr", expr)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError(f"{type(self).__name__} is immutable; cannot set {name!r}")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError(
+            f"{type(self).__name__} is immutable; cannot delete {name!r}"
+        )
 
     @property
     def expr(self) -> Expr:
@@ -171,7 +180,7 @@ class Flow(Generic[OutT_co]):
     def __rmul__(self, count: int) -> Flow[OutT_co]:
         return self.__mul__(count)
 
-    def __call__(self, *args: Any, **kwargs: Any) -> Flow[OutT_co]:
+    def __call__(self, /, *args: Any, **kwargs: Any) -> Flow[OutT_co]:
         """Declaratively bind arguments onto this workflow's entry layer."""
         return Flow(ir.Bind(self._expr, args=args, kwargs=kwargs))
 
@@ -210,10 +219,11 @@ class Node(Flow[R_co], Generic[P, R_co]):
     """Immutable leaf workflow node wrapping a Python callable."""
 
     __slots__ = ("_spec",)
+    _spec: NodeSpec
 
     def __init__(self, spec: NodeSpec) -> None:
         super().__init__(ir.NodeExpr(spec))
-        self._spec = spec
+        object.__setattr__(self, "_spec", spec)
 
     @property
     def spec(self) -> NodeSpec:

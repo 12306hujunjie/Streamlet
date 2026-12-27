@@ -100,7 +100,9 @@ def _resolve_middleware_override(
             raise WiringError("Cannot specify both middlewares and validate in with_()")
         return tuple(middlewares)
     if not isinstance(validate, EllipsisType):
-        return toggle_validation_middleware(current, validate)
+        return toggle_validation_middleware(
+            current, ir.validate_bool("validate", validate)
+        )
     return None
 
 
@@ -126,13 +128,10 @@ def _collect_local_updates(
         updates["default_executor"] = (
             LocalExecutor() if default_executor is None else default_executor
         )
-    direct_fields: tuple[tuple[str, Any], ...] = (
-        ("concurrency", concurrency),
-        ("strict_tags", strict_tags),
-    )
-    for field_name, field_value in direct_fields:
-        if not isinstance(field_value, EllipsisType):
-            updates[field_name] = field_value
+    if not isinstance(concurrency, EllipsisType):
+        updates["concurrency"] = concurrency
+    if not isinstance(strict_tags, EllipsisType):
+        updates["strict_tags"] = ir.validate_bool("strict_tags", strict_tags)
     if not isinstance(executors, EllipsisType):
         updates["executors"] = tuple(executors)
     if not isinstance(resources, EllipsisType):
@@ -187,6 +186,7 @@ class Runtime:
         strict_tags: bool = False,
         validate: bool | None = None,
     ) -> None:
+        validated_strict = ir.validate_bool("strict_tags", strict_tags)
         if runner is not None:
             if _has_local_init_options(
                 default_executor=default_executor,
@@ -195,7 +195,7 @@ class Runtime:
                 resources=resources,
                 extensions=extensions,
                 concurrency=concurrency,
-                strict_tags=strict_tags,
+                strict_tags=validated_strict,
                 validate=validate,
             ):
                 raise WiringError(
@@ -209,7 +209,9 @@ class Runtime:
             raise WiringError(
                 "Cannot specify both middlewares and validate in Runtime()"
             )
-        effective_validate = True if validate is None else validate
+        effective_validate = (
+            True if validate is None else ir.validate_bool("validate", validate)
+        )
         effective_middlewares = (
             default_middlewares(validate=effective_validate)
             if middlewares is None
@@ -224,7 +226,7 @@ class Runtime:
             resources=EMPTY_MAP if resources is None else resources,
             extensions=EMPTY_MAP if extensions is None else extensions,
             concurrency=concurrency,
-            strict_tags=strict_tags,
+            strict_tags=validated_strict,
         )
         object.__setattr__(self, "_runner", local_runner)
 
@@ -233,6 +235,9 @@ class Runtime:
 
     def __delattr__(self, name: str) -> None:
         raise AttributeError(f"Runtime is immutable; cannot delete {name!r}")
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (Runtime, (self._runner,))
 
     @property
     def runner(self) -> spi.FlowRunner:
@@ -406,12 +411,12 @@ class Runtime:
     ) -> Any:
         """Compile and execute ``flow`` asynchronously with explicit options."""
         if flow_timeout is not None:
-            ir.validate_positive_finite("flow_timeout", flow_timeout)
+            flow_timeout = ir.validate_positive_finite("flow_timeout", flow_timeout)
         compiled = _compile_target(flow)
         effective_run_id = run_id or uuid.uuid4().hex
         effective_flow_name = flow_name or ir.default_flow_name(compiled.expr)
-        call_kwargs = dict(kwargs) if kwargs else EMPTY_MAP
-        call_metadata = metadata if metadata is not None else EMPTY_MAP
+        call_kwargs = ir.freeze_mapping(kwargs, recursive=False)
+        call_metadata = ir.freeze_mapping(metadata)
         return await self._runner.arun(
             compiled,
             tuple(args),

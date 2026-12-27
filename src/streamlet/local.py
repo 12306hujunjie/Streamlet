@@ -408,7 +408,7 @@ def default_middlewares(
     TimeoutMiddleware())``.
     """
     stack: list[spi.Middleware] = [*outer, RetryMiddleware(), *attempt]
-    if validate:
+    if ir.validate_bool("validate", validate):
         stack.append(PydanticValidationMiddleware())
     stack.append(TimeoutMiddleware())
     return tuple(stack)
@@ -418,7 +418,7 @@ def toggle_validation_middleware(
     current: tuple[spi.Middleware, ...], validate: bool
 ) -> tuple[spi.Middleware, ...]:
     """Return ``current`` with :class:`PydanticValidationMiddleware` toggled."""
-    if not validate:
+    if not ir.validate_bool("validate", validate):
         return tuple(
             mw for mw in current if not isinstance(mw, PydanticValidationMiddleware)
         )
@@ -503,10 +503,11 @@ def _normalize_executors(
 def _normalize_extensions(
     extensions: Mapping[str, spi.ExtensionHandler] | None,
 ) -> Mapping[str, spi.ExtensionHandler]:
-    if not extensions:
+    frozen = ir.freeze_mapping(extensions, recursive=False)
+    if not frozen:
         return EMPTY_MAP
     validated: dict[str, spi.ExtensionHandler] = {}
-    for kind, handler in extensions.items():
+    for kind, handler in frozen.items():
         if not isinstance(kind, str) or not kind.strip():
             raise ValueError("Extension kind must be a non-empty string")
         validated[kind] = _ensure_protocol(handler, spi.ExtensionHandler, "handler")
@@ -892,7 +893,9 @@ class LocalRunner:
         object.__setattr__(self, "resources", normalized_resources)
         object.__setattr__(self, "extensions", normalized_extensions)
         object.__setattr__(self, "concurrency", validated_concurrency)
-        object.__setattr__(self, "strict_tags", bool(self.strict_tags))
+        object.__setattr__(
+            self, "strict_tags", ir.validate_bool("strict_tags", self.strict_tags)
+        )
 
     def _select_executor(self, spec: NodeSpec) -> spi.Executor:
         if not spec.tags:
@@ -952,7 +955,7 @@ class LocalRunner:
     ) -> Any:
         """Execute ``compiled`` asynchronously and return its final value."""
         if flow_timeout is not None:
-            ir.validate_positive_finite("flow_timeout", flow_timeout)
+            flow_timeout = ir.validate_positive_finite("flow_timeout", flow_timeout)
         self._check_extensions(compiled)
         limiter = (
             anyio.CapacityLimiter(self.concurrency)
@@ -978,7 +981,7 @@ class LocalRunner:
             step_path=(),
             scope_prefixes=((),),
             entry_args=tuple(args),
-            entry_kwargs=dict(kwargs) if kwargs else EMPTY_MAP,
+            entry_kwargs=ir.freeze_mapping(kwargs, recursive=False),
             is_entry=True,
         )
         with _guard_bounded_runner(id(self), self.concurrency):

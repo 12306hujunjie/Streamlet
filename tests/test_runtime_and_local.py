@@ -1339,3 +1339,87 @@ def test_zero_cancelled_exc_instantiation_in_source() -> None:
                 raise AssertionError(
                     f"Forbidden get_cancelled_exc_class() instantiation in {py_file}"
                 )
+
+
+async def test_runtime_local_mermaid_validation_serialization_and_normalization() -> (
+    None
+):
+    import copy
+    import pickle
+
+    from streamlet.local import toggle_validation_middleware
+    from streamlet.spi import dumps, loads
+
+    @node
+    def add_one(x: int) -> int:
+        return x + 1
+
+    # 1. Runtime.__reduce__ supports copy, deepcopy, pickle, and cloudpickle
+    rt = Runtime(concurrency=4, strict_tags=True, resources={"k": 10})
+    for clone in (
+        copy.copy,
+        copy.deepcopy,
+        lambda o: pickle.loads(pickle.dumps(o)),
+        lambda o: loads(dumps(o)),
+    ):
+        restored = clone(rt)
+        assert isinstance(restored, Runtime)
+        assert restored.concurrency == 4
+        assert restored.strict_tags is True
+        assert dict(restored.resources) == {"k": 10}
+        assert await restored.arun(add_one, 5) == 6
+
+    # 2. Non-Mapping rejected across extensions, resources, metadata, kwargs
+    for bad_map in ([1, 2], [], 123):
+        with pytest.raises(TypeError, match="Expected a Mapping"):
+            Runtime(extensions=bad_map)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="Expected a Mapping"):
+            Runtime(resources=bad_map)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="Expected a Mapping"):
+            LocalRunner(extensions=bad_map)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="Expected a Mapping"):
+            await Runtime().aexecute(add_one, args=(1,), metadata=bad_map)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="Expected a Mapping"):
+            await Runtime().aexecute(add_one, kwargs=bad_map)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="Expected a Mapping"):
+            await LocalRunner().arun(add_one.compile(), kwargs=bad_map)  # type: ignore[arg-type]
+
+    # 3. Strict bool validation across Runtime / LocalRunner / middlewares
+    for bad_bool in ("false", 1, 0):
+        with pytest.raises(TypeError, match="validate must be a bool"):
+            Runtime(validate=bad_bool)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="strict_tags must be a bool"):
+            Runtime(strict_tags=bad_bool)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="validate must be a bool"):
+            Runtime().with_(validate=bad_bool)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="strict_tags must be a bool"):
+            Runtime().with_(strict_tags=bad_bool)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="strict_tags must be a bool"):
+            LocalRunner(strict_tags=bad_bool)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="validate must be a bool"):
+            default_middlewares(validate=bad_bool)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="validate must be a bool"):
+            toggle_validation_middleware((), bad_bool)  # type: ignore[arg-type]
+
+    # 4. flow_timeout int normalized to float in Runtime.aexecute & LocalRunner.arun
+    seen_timeouts: list[Any] = []
+
+    class CaptureTimeoutMW:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            seen_timeouts.append(call.flow_timeout_s)
+            return await call_next(call)
+
+    rt_cap = Runtime(middlewares=default_middlewares(outer=[CaptureTimeoutMW()]))
+    assert await rt_cap.aexecute(add_one, args=(1,), flow_timeout=5) == 2
+    assert isinstance(seen_timeouts[-1], float) and seen_timeouts[-1] == 5.0
+
+    local_cap = LocalRunner(middlewares=default_middlewares(outer=[CaptureTimeoutMW()]))
+    assert await local_cap.arun(add_one.compile(), args=(2,), flow_timeout=3) == 3
+    assert isinstance(seen_timeouts[-1], float) and seen_timeouts[-1] == 3.0
+
+    # 5. mermaid._validate_direction rejects unhashable/non-str with WiringError
+    for bad_dir in ([], {}, 123, None):
+        with pytest.raises(WiringError, match="Unsupported Mermaid direction"):
+            render_mermaid(add_one, direction=bad_dir)  # type: ignore[arg-type]
+        with pytest.raises(WiringError, match="Unsupported Mermaid direction"):
+            MermaidCompiler(direction=bad_dir)  # type: ignore[arg-type]

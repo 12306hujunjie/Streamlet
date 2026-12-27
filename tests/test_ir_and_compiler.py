@@ -1424,3 +1424,155 @@ print(json.dumps({
     assert "helper_fn" in outputs[0]["mermaid"]
     assert "frozenset({'alpha', 'beta', 'delta', 'gamma'})" in outputs[0]["mermaid"]
     assert "Map({'a': 2, 'k': 4, 'm': 3, 'z': 1})" in outputs[0]["mermaid"]
+
+
+def test_ir_and_spi_ssot_validation_invariants_and_singletons() -> None:
+    import copy
+    import math
+    import pickle
+
+    from streamlet import ErrorRecord, Flow, Result, spi
+    from streamlet.ir import validate_bool
+
+    # 1. Mapping guard across freeze_mapping / FlowContext / ExtExpr / NodeSpec
+    for bad_map in ([1, 2], [], 123, "abc"):
+        with pytest.raises(TypeError, match="Expected a Mapping"):
+            freeze_mapping(bad_map)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="Expected a Mapping"):
+            ext("k", "n", config=bad_map)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="Expected a Mapping"):
+            NodeSpec(
+                id="m",
+                name="m",
+                fn=lambda: 1,
+                is_async=False,
+                meta=bad_map,  # type: ignore[arg-type]
+            )
+        with pytest.raises(TypeError, match="Expected a Mapping"):
+            spi.FlowContext(
+                run_id="r",
+                name="f",
+                node=spi.NodeContext("/@n"),
+                metadata=bad_map,  # type: ignore[arg-type]
+            )
+
+    # 2. _require_non_empty, parse_step_path, format_step_path str/tuple guards
+    with pytest.raises(WiringError, match="non-empty string"):
+        NodeSpec(id=123, name="n", fn=lambda: 1, is_async=False)  # type: ignore[arg-type]
+    with pytest.raises(WiringError, match="non-empty string"):
+        Named(alias=123, expr=NodeExpr(NodeSpec("a", "a", lambda: 1, False)))  # type: ignore[arg-type]
+    with pytest.raises(WiringError, match="non-empty string"):
+        ExtExpr(kind=123, name="n")  # type: ignore[arg-type]
+    with pytest.raises(WiringError, match="Invalid step_path"):
+        parse_step_path(123)  # type: ignore[arg-type]
+    with pytest.raises(WiringError, match="step_path segments must be a tuple"):
+        format_step_path(["s0"])  # type: ignore[arg-type]
+    with pytest.raises(WiringError, match="Invalid step_path segment"):
+        format_step_path((123,))  # type: ignore[arg-type]
+
+    # 3. NodeSpec frozenset tags bypass closed + retry type guard + bool guard
+    with pytest.raises(TypeError, match="each tag must be a str"):
+        NodeSpec(
+            id="t1",
+            name="t1",
+            fn=lambda: 1,
+            is_async=False,
+            tags=frozenset({123}),  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="tag cannot be empty"):
+        NodeSpec(id="t2", name="t2", fn=lambda: 1, is_async=False, tags=frozenset({""}))
+    with pytest.raises(TypeError, match="NodeSpec retry must be RetryPolicy or None"):
+        NodeSpec(
+            id="r1",
+            name="r1",
+            fn=lambda: 1,
+            is_async=False,
+            retry=3,  # type: ignore[arg-type]
+        )
+    with pytest.raises(TypeError, match="is_async must be a bool"):
+        NodeSpec(id="b1", name="b1", fn=lambda: 1, is_async="false")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="void must be a bool"):
+        NodeSpec(id="b2", name="b2", fn=lambda: 1, is_async=False, void="false")  # type: ignore[arg-type]
+
+    # 4. RetryPolicy.compute_delay(attempt) validation & -0.0 normalization
+    rp = RetryPolicy(backoff_s=-0.0, max_backoff_s=-0.0, jitter=-0.0)
+    assert math.copysign(1.0, rp.backoff_s) == 1.0
+    assert math.copysign(1.0, rp.max_backoff_s) == 1.0
+    assert math.copysign(1.0, rp.jitter) == 1.0
+    for bad_attempt in (0, -1, True, 1.5, "1"):
+        with pytest.raises((TypeError, ValueError)):
+            rp.compute_delay(bad_attempt)  # type: ignore[arg-type]
+    assert rp.compute_delay(1) == 0.0
+
+    # 5. validate_bool
+    assert validate_bool("flag", True) is True
+    assert validate_bool("flag", False) is False
+    for bad_bool in ("false", 1, 0, None):
+        with pytest.raises(TypeError, match="flag must be a bool"):
+            validate_bool("flag", bad_bool)
+
+    # 6. spi.NO_PIPE singleton roundtrip across copy/deepcopy/pickle/cloudpickle
+    for clone in (
+        copy.copy,
+        copy.deepcopy,
+        lambda o: pickle.loads(pickle.dumps(o)),
+        lambda o: loads(dumps(o)),
+    ):
+        assert clone(spi.NO_PIPE) is spi.NO_PIPE
+
+    # 7. NodeCall / ExtensionContext freeze args & entry_args to tuple
+    spec = NodeSpec(id="s", name="s", fn=lambda x: x, is_async=False)
+    call = spi.NodeCall("r", "f", "/@s", spec, args=[1, 2])  # type: ignore[arg-type]
+    assert call.args == (1, 2) and isinstance(call.args, tuple)
+
+    async def _dummy_eval(index: int, pipe_override: Any = spi.NO_PIPE) -> Any:
+        return index
+
+    ext_ctx = spi.ExtensionContext(
+        expr=ExtExpr("k", "n"),
+        step_path="/x[k:n]",
+        run_id="r",
+        flow_name="f",
+        pipe=None,
+        has_pipe=False,
+        entry_args=[3, 4],  # type: ignore[arg-type]
+        entry_kwargs={},
+        metadata={},
+        resources={},
+        eval_child=_dummy_eval,
+    )
+    assert ext_ctx.entry_args == (3, 4) and isinstance(ext_ctx.entry_args, tuple)
+
+    # 8. Result invariants & ErrorRecord.matches validation
+    with pytest.raises(TypeError, match="ok must be a bool"):
+        Result(ok="false", value=1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="Result error must be ErrorRecord or None"):
+        Result(ok=False, error="not-a-record")  # type: ignore[arg-type]
+    err_rec = ErrorRecord.from_exception(ValueError("boom"))
+    with pytest.raises(TypeError, match="BaseException subclasses"):
+        err_rec.matches("ValueError")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="BaseException subclasses"):
+        err_rec.matches(ValueError, int)  # type: ignore[arg-type]
+    assert err_rec.matches(ValueError) is True
+
+    # 9. Flow.__call__(self=...) & Flow/Node immutability + serialization
+    @node
+    def has_self_param(self: str) -> str:
+        return f"self={self}"
+
+    bound_self = has_self_param(self="ok")
+    assert bound_self.run() == "self=ok"
+
+    flow_obj = Flow(wf.double_value.expr)
+    for target in (flow_obj, wf.double_value):
+        with pytest.raises(AttributeError, match="immutable"):
+            target._expr = wf.double_value.expr  # type: ignore[misc]
+        with pytest.raises(AttributeError, match="immutable"):
+            del target._expr  # type: ignore[misc]
+        for clone in (
+            copy.copy,
+            copy.deepcopy,
+            lambda o: pickle.loads(pickle.dumps(o)),
+            lambda o: loads(dumps(o)),
+        ):
+            assert clone(target) == target

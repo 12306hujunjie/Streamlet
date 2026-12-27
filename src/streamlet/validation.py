@@ -55,13 +55,14 @@ __all__ = [
 ]
 
 _ADAPTER_CACHE_SIZE: Final[int] = 1024
+_REFLECTION_CACHE_SIZE: Final[int] = _ADAPTER_CACHE_SIZE
 _DEFAULT_ADAPTER_CONFIG: Final[ConfigDict] = ConfigDict(arbitrary_types_allowed=True)
 _TYPING_SELF: Final[Any] = getattr(typing, "Self", None)
 _WARNED_UNRESOLVABLE: OrderedDict[tuple[str, str], None] = OrderedDict()
 _WARNED_LOCK: Final[threading.Lock] = threading.Lock()
-_REFLECTION_CACHE: dict[
+_REFLECTION_CACHE: OrderedDict[
     int, tuple[weakref.ref[Any], inspect.Signature, Mapping[str, Any]]
-] = {}
+] = OrderedDict()
 _REFLECTION_LOCK: Final[threading.Lock] = threading.Lock()
 
 
@@ -286,18 +287,53 @@ def _candidate_owner_class(candidate: Any) -> type[Any] | None:
     return None
 
 
+def _member_matches_fn(attr: Any, raw_fn: Any) -> bool:
+    if attr is raw_fn:
+        return True
+    if isinstance(attr, (classmethod, staticmethod)):
+        inner = attr.__func__
+        return inner is raw_fn or _unwrap_callable(inner) is raw_fn
+    if isinstance(attr, property):
+        return any(
+            acc is raw_fn or (acc is not None and _unwrap_callable(acc) is raw_fn)
+            for acc in (attr.fget, attr.fset, attr.fdel)
+        )
+    return inspect.isfunction(attr) and _unwrap_callable(attr) is raw_fn
+
+
+def _defining_class(owner: type[Any], raw_fn: Any) -> type[Any]:
+    if isinstance(raw_fn, type) and raw_fn in owner.__mro__:
+        return raw_fn
+    for cls in owner.__mro__:
+        if any(_member_matches_fn(val, raw_fn) for val in cls.__dict__.values()):
+            return cls
+    raw_qual = getattr(raw_fn, "__qualname__", None)
+    raw_mod = getattr(raw_fn, "__module__", None)
+    if isinstance(raw_qual, str):
+        for cls in owner.__mro__:
+            if cls.__module__ == raw_mod and raw_qual.startswith(
+                f"{cls.__qualname__}."
+            ):
+                return cls
+    return owner
+
+
 def _extract_type_params(fn: Any, unwrapped: Any, target: Any) -> dict[str, Any] | None:
     params: dict[str, Any] = {}
-    seen_owners: set[type[Any]] = set()
+    raw_fn = getattr(target, "__func__", target)
+    seen_definers: set[type[Any]] = set()
     for candidate in (fn, unwrapped, target):
         owner = _candidate_owner_class(candidate)
-        if owner is None or owner in seen_owners:
+        if owner is None:
             continue
-        seen_owners.add(owner)
-        for cls in reversed(owner.__mro__):
+        definer = _defining_class(owner, raw_fn)
+        if definer in seen_definers:
+            continue
+        seen_definers.add(definer)
+        for cls in reversed(definer.__mro__):
             for tp in getattr(cls, "__type_params__", ()):
                 params[tp.__name__] = tp
-    for obj in (fn, unwrapped, target, getattr(target, "__func__", None)):
+    for obj in (fn, unwrapped, target, raw_fn):
         for tp in getattr(obj, "__type_params__", ()):
             params[tp.__name__] = tp
     return params or None
@@ -469,35 +505,20 @@ def _resolve_hints(
     return resolved
 
 
-def _annotation_references(ann: Any, target: type[Any]) -> bool:
-    if ann is target:
-        return True
-    if isinstance(ann, list):
-        return any(_annotation_references(item, target) for item in ann)
-    return any(_annotation_references(arg, target) for arg in get_args(ann))
-
-
-def _can_cache_schema(fn: Any, hints: Mapping[str, Any]) -> bool:
-    if _UNRESOLVABLE in hints.values():
-        return False
-    if isinstance(fn, type):
-        return not any(_annotation_references(ann, fn) for ann in hints.values())
-    return True
-
-
 def _get_callable_schema(
     fn: Callable[..., Any], *, node_name: str
 ) -> tuple[inspect.Signature, Mapping[str, Any]]:
     fn_id = id(fn)
     with _REFLECTION_LOCK:
         cached = _REFLECTION_CACHE.get(fn_id)
-    if cached is not None and cached[0]() is fn:
-        return cached[1], cached[2]
+        if cached is not None and cached[0]() is fn:
+            _REFLECTION_CACHE.move_to_end(fn_id)
+            return cached[1], cached[2]
     signature = inspect_signature(fn, node_name=node_name)
     hints = freeze_mapping(
         _resolve_hints(fn, signature, node_name=node_name), recursive=False
     )
-    if _can_cache_schema(fn, hints):
+    if _UNRESOLVABLE not in hints.values():
 
         def _evict(dead_ref: weakref.ref[Any], key: int = fn_id) -> None:
             with _REFLECTION_LOCK:
@@ -512,6 +533,9 @@ def _get_callable_schema(
         else:
             with _REFLECTION_LOCK:
                 _REFLECTION_CACHE[fn_id] = (ref, signature, hints)
+                _REFLECTION_CACHE.move_to_end(fn_id)
+                while len(_REFLECTION_CACHE) > _REFLECTION_CACHE_SIZE:
+                    _REFLECTION_CACHE.popitem(last=False)
     return signature, hints
 
 

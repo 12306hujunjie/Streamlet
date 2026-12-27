@@ -224,6 +224,38 @@ def test_reflection_cache_has_zero_gc_leak_for_dynamic_callables() -> None:
     assert self_cls_ref() is None
 
 
+def test_reflection_cache_bounded_lru_evicts_transitive_reference_cycles() -> None:
+    clear_adapter_cache()
+    rt = Runtime()
+    refs: list[weakref.ref[Any]] = []
+
+    def _run_one(idx: int) -> weakref.ref[Any]:
+        class DynBox:
+            pass
+
+        default_inst = DynBox()
+
+        def make(x: int, sentinel: Any = default_inst) -> Any:
+            assert isinstance(x, int)
+            return sentinel
+
+        make.__annotations__ = {"x": int, "sentinel": Any, "return": DynBox}
+        DynBox.make = staticmethod(make)  # type: ignore[attr-defined]
+        out = rt.run(node(name=f"dyn_box_{idx}")(DynBox.make), "1")
+        assert isinstance(out, DynBox)
+        return weakref.ref(DynBox)
+
+    for idx in range(1300):
+        refs.append(_run_one(idx))
+
+    gc.collect()
+    assert all(ref() is None for ref in refs[:200])
+
+    clear_adapter_cache()
+    gc.collect()
+    assert all(ref() is None for ref in refs)
+
+
 def test_default_self_healing_output_retry_and_hard_input_error() -> None:
     attempts = 0
 
@@ -785,6 +817,72 @@ method_node = node(name="generic_method")(SubAdder(5).combine)
         rt.run(ns["adder_node"], "tag", "not-int")
     with pytest.raises(InputValidationError):
         rt.run(ns["method_node"], "a", "b", "not-int")
+
+
+def test_pep695_generic_subclass_does_not_hijack_inherited_type_params() -> None:
+    if sys.version_info < (3, 12):
+        pytest.skip("PEP 695 syntax requires Python 3.12+")
+
+    source = """\
+from __future__ import annotations
+import functools
+from typing import Any, Self
+from streamlet import node
+
+def _wrap_fn(fn: Any) -> Any:
+    @functools.wraps(fn)
+    def _inner(*args: Any, **kwargs: Any) -> Any:
+        return fn(*args, **kwargs)
+    return _inner
+
+class Box[T: int]:
+    def __init__(self, value: T) -> None:
+        self.value = value
+
+    def echo(self, x: T) -> T:
+        return x
+
+    @_wrap_fn
+    def wrapped_echo(self, x: T) -> T:
+        return x
+
+    @classmethod
+    def wrap(cls, x: T) -> tuple[type[Self], T]:
+        return cls, x
+
+    @classmethod
+    def make(cls, x: T) -> Self:
+        return cls(x)
+
+class StrBox[T: str](Box):
+    pass
+
+sub_inst = StrBox(0)
+echo_node = node(name="sub_echo")(sub_inst.echo)
+wrapped_node = node(name="sub_wrapped_echo")(sub_inst.wrapped_echo)
+wrap_node = node(name="sub_wrap")(StrBox.wrap)
+make_node = node(name="sub_make")(StrBox.make)
+"""
+    ns: dict[str, Any] = {}
+    exec(compile(source, "<pep695_sub_test>", "exec"), ns)
+
+    rt = Runtime()
+    sub_cls = ns["StrBox"]
+    assert rt.run(ns["echo_node"], 123) == 123
+    assert rt.run(ns["echo_node"], "45") == 45
+    assert rt.run(ns["wrapped_node"], "7") == 7
+    assert rt.run(ns["wrap_node"], 1) == (sub_cls, 1)
+    made = rt.run(ns["make_node"], "9")
+    assert isinstance(made, sub_cls) and made.value == 9
+
+    with pytest.raises(InputValidationError):
+        rt.run(ns["echo_node"], "not-int")
+    with pytest.raises(InputValidationError):
+        rt.run(ns["wrapped_node"], "not-int")
+    with pytest.raises(InputValidationError):
+        rt.run(ns["wrap_node"], "bad")
+    with pytest.raises(InputValidationError):
+        rt.run(ns["make_node"], "bad")
 
 
 async def test_typing_self_on_classmethod_bound_wrapped_and_partial_callables() -> None:

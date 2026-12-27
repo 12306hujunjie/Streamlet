@@ -82,12 +82,6 @@ def _restore_error_state(inst: BaseException, state: Any) -> None:
         inst.__dict__.update(dict_state)
     for slot, value in slot_state.items():
         setattr(inst, slot, value)
-    if (
-        isinstance(inst, RetryExhaustedError)
-        and inst.last_exception is not None
-        and inst.__cause__ is None
-    ):
-        inst.__cause__ = inst.last_exception
 
 
 class FlowControlSignal(BaseException):
@@ -217,6 +211,11 @@ class RetryExhaustedError(StreamletError):
         )
         if last_exception is not None and self.__cause__ is None:
             self.__cause__ = last_exception
+
+    def __setstate__(self, state: Any) -> None:
+        super().__setstate__(state)
+        if self.last_exception is not None and self.__cause__ is None:
+            self.__cause__ = self.last_exception
 
 
 class SyncAwaitableError(StreamletError, TypeError):

@@ -13,9 +13,11 @@ import anyio.lowlevel
 
 from streamlet import spi
 from streamlet._concurrency import (
+    _ACTIVE_CANCEL_SCOPES,
     _AttemptCancelEvent,
     _build_flow_timeout_error,
     _check_not_cancelled,
+    _with_cancel_scope,
 )
 from streamlet._primitives import safe_str, validate_bool, validate_positive_finite
 from streamlet.exceptions import (
@@ -58,14 +60,17 @@ class TimeoutMiddleware:
         if call.timeout_s is None:
             return await call_next(call)
         timeout_s = validate_positive_finite("timeout_s", call.timeout_s)
-        attempt_event = _AttemptCancelEvent(parent=call.cancel_event)
+        attempt_event = _AttemptCancelEvent(
+            parent=call.cancel_event,
+            scopes=_ACTIVE_CANCEL_SCOPES.get(),
+        )
         attempt_call = replace(
             call,
             cancel_event=attempt_event,
             _deadline_mono=time.monotonic() + timeout_s,
         )
         try:
-            with anyio.fail_after(timeout_s) as scope:
+            with anyio.fail_after(timeout_s) as scope, _with_cancel_scope(scope):
                 attempt_event.attach_scope(scope)
                 result = await call_next(attempt_call)
         except TimeoutError as exc:

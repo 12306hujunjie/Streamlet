@@ -11,6 +11,7 @@ import threading
 import types
 import typing
 import warnings
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
@@ -36,7 +37,12 @@ from pydantic import (
 )
 from pydantic_core import InitErrorDetails, PydanticCustomError
 
-from streamlet._primitives import bind_signature, inspect_signature, validate_bool
+from streamlet._primitives import (
+    bind_signature,
+    freeze_mapping,
+    inspect_signature,
+    validate_bool,
+)
 from streamlet.exceptions import InputValidationError, OutputValidationError
 from streamlet.ir import extract_subflow_expr
 from streamlet.spi import NextCall, NodeCall
@@ -53,6 +59,10 @@ _DEFAULT_ADAPTER_CONFIG: Final[ConfigDict] = ConfigDict(arbitrary_types_allowed=
 _TYPING_SELF: Final[Any] = getattr(typing, "Self", None)
 _WARNED_UNRESOLVABLE: OrderedDict[tuple[str, str], None] = OrderedDict()
 _WARNED_LOCK: Final[threading.Lock] = threading.Lock()
+_REFLECTION_CACHE: dict[
+    int, tuple[weakref.ref[Any], inspect.Signature, Mapping[str, Any]]
+] = {}
+_REFLECTION_LOCK: Final[threading.Lock] = threading.Lock()
 
 
 class _UnresolvableMarker:
@@ -176,16 +186,24 @@ def _get_validator(annotation: Any) -> _ValidatorLike | None:
 
 
 def get_type_adapter(annotation: Any) -> TypeAdapter[Any] | None:
-    """Return a cached Pydantic :class:`TypeAdapter` for ``annotation``, or ``None``."""
+    """Return a cached Pydantic :class:`TypeAdapter` for ``annotation``, or ``None``.
+
+    Plain ``TypedDict`` and ``dataclass`` types containing custom arbitrary-type
+    fields are validated via an internal tuple-proxy adapter, so this helper
+    returns ``None`` for them; use :func:`validate_value` as the authoritative
+    validation entry point.
+    """
     validator = _get_validator(annotation)
     return validator if isinstance(validator, TypeAdapter) else None
 
 
 def clear_adapter_cache() -> None:
-    """Clear the Pydantic ``TypeAdapter`` cache and warning deduplication set."""
+    """Clear the Pydantic adapter, reflection, and warning deduplication caches."""
     _cached_adapter.cache_clear()
     with _WARNED_LOCK:
         _WARNED_UNRESOLVABLE.clear()
+    with _REFLECTION_LOCK:
+        _REFLECTION_CACHE.clear()
 
 
 def _has_explicit_signature(obj: Any) -> bool:
@@ -238,14 +256,6 @@ def _hint_target(unwrapped: Any) -> Any:
     return _unwrap_callable(unwrapped.__call__)
 
 
-def _uses_init_hints(unwrapped: Any) -> bool:
-    if not isinstance(unwrapped, type):
-        return False
-    if not issubclass(unwrapped, BaseModel) and _has_explicit_signature(unwrapped):
-        return False
-    return getattr(unwrapped, "__init__", None) is not object.__init__
-
-
 def _extract_globals(target: Any) -> dict[str, Any] | None:
     target_globals = getattr(target, "__globals__", None)
     if isinstance(target_globals, dict):
@@ -273,14 +283,6 @@ def _candidate_owner_class(candidate: Any) -> type[Any] | None:
         candidate, (functools.partial, staticmethod, classmethod)
     ):
         return type(candidate)
-    return None
-
-
-def _resolve_owner_class(fn: Any, unwrapped: Any, target: Any) -> type[Any] | None:
-    for candidate in (target, unwrapped, fn):
-        owner = _candidate_owner_class(candidate)
-        if owner is not None:
-            return owner
     return None
 
 
@@ -446,14 +448,71 @@ def _resolve_hints(
     resolved = _merge_resolved_hints(
         target, signature, raw_hints, localns=localns, node_name=node_name
     )
-    if _uses_init_hints(unwrapped):
+    if (
+        isinstance(unwrapped, type)
+        and (issubclass(unwrapped, BaseModel) or not _has_explicit_signature(unwrapped))
+        and getattr(unwrapped, "__init__", None) is not object.__init__
+    ):
         resolved.pop("return", None)
-    owner_cls = _resolve_owner_class(fn, unwrapped, target)
+    owner_cls = next(
+        (
+            owner
+            for candidate in (target, unwrapped, fn)
+            if (owner := _candidate_owner_class(candidate)) is not None
+        ),
+        None,
+    )
     if owner_cls is not None:
         resolved = {
             name: _substitute_self(ann, owner_cls) for name, ann in resolved.items()
         }
     return resolved
+
+
+def _annotation_references(ann: Any, target: type[Any]) -> bool:
+    if ann is target:
+        return True
+    if isinstance(ann, list):
+        return any(_annotation_references(item, target) for item in ann)
+    return any(_annotation_references(arg, target) for arg in get_args(ann))
+
+
+def _can_cache_schema(fn: Any, hints: Mapping[str, Any]) -> bool:
+    if _UNRESOLVABLE in hints.values():
+        return False
+    if isinstance(fn, type):
+        return not any(_annotation_references(ann, fn) for ann in hints.values())
+    return True
+
+
+def _get_callable_schema(
+    fn: Callable[..., Any], *, node_name: str
+) -> tuple[inspect.Signature, Mapping[str, Any]]:
+    fn_id = id(fn)
+    with _REFLECTION_LOCK:
+        cached = _REFLECTION_CACHE.get(fn_id)
+    if cached is not None and cached[0]() is fn:
+        return cached[1], cached[2]
+    signature = inspect_signature(fn, node_name=node_name)
+    hints = freeze_mapping(
+        _resolve_hints(fn, signature, node_name=node_name), recursive=False
+    )
+    if _can_cache_schema(fn, hints):
+
+        def _evict(dead_ref: weakref.ref[Any], key: int = fn_id) -> None:
+            with _REFLECTION_LOCK:
+                current = _REFLECTION_CACHE.get(key)
+                if current is not None and current[0] is dead_ref:
+                    _REFLECTION_CACHE.pop(key, None)
+
+        try:
+            ref = weakref.ref(fn, _evict)
+        except TypeError:
+            pass
+        else:
+            with _REFLECTION_LOCK:
+                _REFLECTION_CACHE[fn_id] = (ref, signature, hints)
+    return signature, hints
 
 
 def _is_validator_iterator(value: Any) -> bool:
@@ -560,20 +619,19 @@ def _validate_param(
 
 
 def _validate_inputs(
-    fn: Callable[..., Any],
+    signature: inspect.Signature,
+    hints: Mapping[str, Any],
     args: tuple[Any, ...],
     kwargs: Mapping[str, Any],
     *,
     node_name: str,
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-    signature = inspect_signature(fn, node_name=node_name)
     try:
         bound = bind_signature(signature, args, kwargs)
     except TypeError as exc:
         raise InputValidationError(
             f"Binding failed for {node_name}: {exc}", node_name=node_name
         ) from exc
-    hints = _resolve_hints(fn, signature, node_name=node_name)
     for name, raw_value in list(bound.arguments.items()):
         if name in hints:
             param = signature.parameters[name]
@@ -584,17 +642,15 @@ def _validate_inputs(
 
 
 def _validate_output(
-    fn: Callable[..., Any],
+    signature: inspect.Signature,
+    hints: Mapping[str, Any],
     value: Any,
     *,
     node_name: str,
 ) -> Any:
-    signature = inspect_signature(fn, node_name=node_name)
     if signature.return_annotation is inspect.Parameter.empty:
         return value
-    return_annotation = _resolve_hints(fn, signature, node_name=node_name).get(
-        "return", inspect.Parameter.empty
-    )
+    return_annotation = hints.get("return", inspect.Parameter.empty)
     return validate_value(
         value,
         return_annotation,
@@ -615,8 +671,10 @@ class PydanticValidationMiddleware:
         if call.spec.meta.get("validate") is False:
             return await call_next(call)
         node_name = call.spec.name
+        signature, hints = _get_callable_schema(call.spec.fn, node_name=node_name)
         validated_args, validated_kwargs = _validate_inputs(
-            call.spec.fn,
+            signature,
+            hints,
             call.args,
             call.kwargs,
             node_name=node_name,
@@ -626,4 +684,4 @@ class PydanticValidationMiddleware:
         )
         if not self._validate_outputs or extract_subflow_expr(result) is not None:
             return result
-        return _validate_output(call.spec.fn, result, node_name=node_name)
+        return _validate_output(signature, hints, result, node_name=node_name)

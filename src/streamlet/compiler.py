@@ -12,6 +12,7 @@ from streamlet import ir
 from streamlet._primitives import (
     EMPTY_MAP,
     bind_signature,
+    ensure_exhaustive,
     freeze_mapping,
     inspect_signature,
 )
@@ -25,6 +26,9 @@ __all__ = [
     "compile_flow",
     "to_static_path",
 ]
+
+
+# --- Public Compilation Artifacts ---
 
 
 class PipeMode(str, Enum):
@@ -67,6 +71,9 @@ class CompiledFlow:
     def tags(self) -> frozenset[str]:
         """Union of all capability tags declared across compiled node specs."""
         return frozenset(tag for spec in self.node_specs.values() for tag in spec.tags)
+
+
+# --- Internal Compiler State & Path Normalization ---
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,6 +199,9 @@ def _merge_outputs(outputs: list[_PipeShape]) -> _PipeShape:
     ):
         return outputs[0]
     return _PIPE_MAYBE_SINGLE if has_empty else _PIPE_SINGLE
+
+
+# --- Signature & Arity Analysis ---
 
 
 _POSITIONAL_KINDS: Final[tuple[inspect._ParameterKind, ...]] = (
@@ -406,6 +416,9 @@ def _export_binding(
     return _CompileResult(output=output, exported=exported)
 
 
+# --- Expression Compilers ---
+
+
 def _compile_node(
     expr: ir.NodeExpr, ctx: _CompileContext, state: _CompileState
 ) -> _CompileResult:
@@ -588,6 +601,100 @@ def _compile_safe(
     return _CompileResult(output=_PIPE_SINGLE, exported={})
 
 
+def _compile_loop(
+    expr: ir.Loop, ctx: _CompileContext, state: _CompileState
+) -> _CompileResult:
+    loop_body_path = (*ctx.static_path, ir.PATH_LOOP_WILDCARD)
+    iter0_ctx = replace(
+        ctx,
+        static_path=loop_body_path,
+        rel_path=(),
+        scope_depth=ctx.scope_depth + 1,
+        bind_depth=0,
+    )
+    iter0_result = _compile_expr(expr.body, iter0_ctx, state)
+    if expr.max_steps > 1:
+        _compile_loop_repeat_entry(
+            expr.body,
+            loop_body_path,
+            iter0_result.output,
+            _NO_BIND,
+            ctx.static_path,
+            state.loop_repeat_modes,
+        )
+    return _CompileResult(output=iter0_result.output, exported={})
+
+
+def _compile_named(
+    expr: ir.Named, ctx: _CompileContext, state: _CompileState
+) -> _CompileResult:
+    segment = ir.named_segment(expr.alias)
+    result = _compile_expr(expr.expr, ctx.step(segment), state)
+    binding = _Binding(
+        target_static_path=(*ctx.static_path, segment),
+        scope_depth=ctx.scope_depth,
+        rel_path=(*ctx.rel_path, segment),
+    )
+    return _export_binding(expr, result.output, binding)
+
+
+def _compile_ext(
+    expr: ir.ExtExpr, ctx: _CompileContext, state: _CompileState
+) -> _CompileResult:
+    _require_no_bind(expr, ctx.pending_bind)
+    segment = ir.ext_segment(expr.kind, expr.name)
+    state.ext_kinds.add(expr.kind)
+    child_overrides: dict[str, Any] = {"pending_bind": _NO_BIND}
+    if expr.child_pipe != "inherit":
+        child_overrides["is_entry"] = False
+        child_overrides["pipe"] = (
+            _PIPE_SINGLE if expr.child_pipe == "single" else _PIPE_EMPTY
+        )
+    for index, child in enumerate(expr.children):
+        child_ctx = replace(
+            ctx,
+            static_path=(*ctx.static_path, segment, ir.ext_child_segment(index)),
+            rel_path=(),
+            scope_depth=ctx.scope_depth + 1,
+            bind_depth=0,
+            **child_overrides,
+        )
+        _compile_expr(child, child_ctx, state)
+    output_shape = _PIPE_EMPTY if expr.pipe_out == "empty" else _PIPE_SINGLE
+    binding = _Binding(
+        target_static_path=(*ctx.static_path, segment),
+        scope_depth=ctx.scope_depth,
+        rel_path=(*ctx.rel_path, segment),
+    )
+    return _export_binding(expr, output_shape, binding)
+
+
+_CompilerFn: TypeAlias = Callable[[Any, _CompileContext, _CompileState], _CompileResult]
+_COMPILERS: Final[dict[type[Any], _CompilerFn]] = {
+    ir.NodeExpr: _compile_node,
+    ir.Bind: _compile_bind,
+    ir.Seq: _compile_seq,
+    ir.Par: _compile_par,
+    ir.Map: _compile_map,
+    ir.Route: _compile_route,
+    ir.Catch: _compile_catch,
+    ir.Safe: _compile_safe,
+    ir.Loop: _compile_loop,
+    ir.Named: _compile_named,
+    ir.ExtExpr: _compile_ext,
+}
+ensure_exhaustive(_COMPILERS, ir.EXPR_TYPES, "compiler._COMPILERS")
+
+
+def _compile_expr(
+    expr: Expr, ctx: _CompileContext, state: _CompileState
+) -> _CompileResult:
+    return _COMPILERS[type(expr)](expr, ctx, state)
+
+
+# --- Loop Repeat-Iteration Analysis ---
+
+
 def _repeat_entry_node(
     expr: ir.NodeExpr,
     static_path: StepPath,
@@ -733,6 +840,9 @@ _REPEAT_ENTRY_HANDLERS: Final[dict[type[Any], _RepeatEntryFn]] = {
     ),
     ir.ExtExpr: _repeat_entry_ext,
 }
+ensure_exhaustive(
+    _REPEAT_ENTRY_HANDLERS, ir.EXPR_TYPES, "compiler._REPEAT_ENTRY_HANDLERS"
+)
 
 
 def _compile_loop_repeat_entry(
@@ -748,94 +858,7 @@ def _compile_loop_repeat_entry(
     )
 
 
-def _compile_loop(
-    expr: ir.Loop, ctx: _CompileContext, state: _CompileState
-) -> _CompileResult:
-    loop_body_path = (*ctx.static_path, ir.PATH_LOOP_WILDCARD)
-    iter0_ctx = replace(
-        ctx,
-        static_path=loop_body_path,
-        rel_path=(),
-        scope_depth=ctx.scope_depth + 1,
-        bind_depth=0,
-    )
-    iter0_result = _compile_expr(expr.body, iter0_ctx, state)
-    if expr.max_steps > 1:
-        _compile_loop_repeat_entry(
-            expr.body,
-            loop_body_path,
-            iter0_result.output,
-            _NO_BIND,
-            ctx.static_path,
-            state.loop_repeat_modes,
-        )
-    return _CompileResult(output=iter0_result.output, exported={})
-
-
-def _compile_named(
-    expr: ir.Named, ctx: _CompileContext, state: _CompileState
-) -> _CompileResult:
-    segment = ir.named_segment(expr.alias)
-    result = _compile_expr(expr.expr, ctx.step(segment), state)
-    binding = _Binding(
-        target_static_path=(*ctx.static_path, segment),
-        scope_depth=ctx.scope_depth,
-        rel_path=(*ctx.rel_path, segment),
-    )
-    return _export_binding(expr, result.output, binding)
-
-
-def _compile_ext(
-    expr: ir.ExtExpr, ctx: _CompileContext, state: _CompileState
-) -> _CompileResult:
-    _require_no_bind(expr, ctx.pending_bind)
-    segment = ir.ext_segment(expr.kind, expr.name)
-    state.ext_kinds.add(expr.kind)
-    child_overrides: dict[str, Any] = {"pending_bind": _NO_BIND}
-    if expr.child_pipe != "inherit":
-        child_overrides["is_entry"] = False
-        child_overrides["pipe"] = (
-            _PIPE_SINGLE if expr.child_pipe == "single" else _PIPE_EMPTY
-        )
-    for index, child in enumerate(expr.children):
-        child_ctx = replace(
-            ctx,
-            static_path=(*ctx.static_path, segment, ir.ext_child_segment(index)),
-            rel_path=(),
-            scope_depth=ctx.scope_depth + 1,
-            bind_depth=0,
-            **child_overrides,
-        )
-        _compile_expr(child, child_ctx, state)
-    output_shape = _PIPE_EMPTY if expr.pipe_out == "empty" else _PIPE_SINGLE
-    binding = _Binding(
-        target_static_path=(*ctx.static_path, segment),
-        scope_depth=ctx.scope_depth,
-        rel_path=(*ctx.rel_path, segment),
-    )
-    return _export_binding(expr, output_shape, binding)
-
-
-_CompilerFn: TypeAlias = Callable[[Any, _CompileContext, _CompileState], _CompileResult]
-_COMPILERS: Final[dict[type[Any], _CompilerFn]] = {
-    ir.NodeExpr: _compile_node,
-    ir.Bind: _compile_bind,
-    ir.Seq: _compile_seq,
-    ir.Par: _compile_par,
-    ir.Map: _compile_map,
-    ir.Route: _compile_route,
-    ir.Catch: _compile_catch,
-    ir.Safe: _compile_safe,
-    ir.Loop: _compile_loop,
-    ir.Named: _compile_named,
-    ir.ExtExpr: _compile_ext,
-}
-
-
-def _compile_expr(
-    expr: Expr, ctx: _CompileContext, state: _CompileState
-) -> _CompileResult:
-    return _COMPILERS[type(expr)](expr, ctx, state)
+# --- Entry Point ---
 
 
 def compile_flow(expr: Expr) -> CompiledFlow:

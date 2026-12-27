@@ -108,6 +108,9 @@ class _AttemptCancelEvent(threading.Event):
     def attach_scope(self, scope: anyio.CancelScope) -> None:
         self._scopes = (*self._scopes, scope)
 
+    def covers(self, scopes: tuple[anyio.CancelScope, ...]) -> bool:
+        return not self._finished and all(scope in self._scopes for scope in scopes)
+
     def _poll_cancelled(self) -> bool:
         if self._parent is not None and self._parent.is_set():
             return True

@@ -33,6 +33,7 @@ from streamlet._middlewares import (
 from streamlet._primitives import (
     EMPTY_MAP,
     PASSTHROUGH_ERRORS,
+    ensure_exhaustive,
     exception_group_children,
     flatten_exception_group,
     freeze_mapping,
@@ -113,6 +114,15 @@ class _Frame:
             **updates,
         )
 
+    def local_static_path(self, full_path: StepPath) -> StepPath:
+        """Strip this compiled flow's root prefix and normalize dynamic segments.
+
+        Subflows run under a non-empty root prefix ``self.scope_prefixes[0]``
+        (e.g. ``(..., "$sub")``), whereas ``CompiledFlow`` lookup tables are
+        keyed relative to that root.
+        """
+        return to_static_path(full_path[len(self.scope_prefixes[0]) :])
+
 
 @dataclass(slots=True)
 class _RunState:
@@ -176,66 +186,8 @@ def _contains_passthrough(exc: BaseException) -> bool:
     )
 
 
-def _match_route(expr: ir.Route, key: Any, decision_path: str) -> tuple[str, Expr]:
-    for index, (branch_key, branch_expr) in enumerate(expr.branches):
-        if route_key_equals(branch_key, key):
-            return ir.route_branch_segment(index), branch_expr
-    if expr.default is not None:
-        return ir.PATH_ROUTE_DEFAULT, expr.default
-    raise RoutingError(
-        f"Route at {decision_path!r} has no branch matching {key!r}",
-        step_path=decision_path,
-    )
-
-
-def _leaf_matches_types(
-    leaf: BaseException, exc_types: tuple[type[Exception], ...]
-) -> bool:
-    leaf_record = spi.ErrorRecord.from_exception(leaf)
-    if leaf_record.matches(*exc_types):
-        return True
-    return (
-        isinstance(leaf, RetryExhaustedError)
-        and leaf_record.cause is not None
-        and leaf_record.cause.matches(*exc_types)
-    )
-
-
-def _extract_group_leaves(exc: Exception) -> list[BaseException] | None:
-    if exception_group_children(exc) is None:
-        return None
-    return flatten_exception_group(exc)
-
-
-def _handler_matches(
-    exc: Exception,
-    record: spi.ErrorRecord,
-    leaves: list[BaseException] | None,
-    exc_types: tuple[type[Exception], ...],
-) -> bool:
-    if record.matches(*exc_types):
-        return True
-    if (
-        isinstance(exc, RetryExhaustedError)
-        and record.cause is not None
-        and record.cause.matches(*exc_types)
-    ):
-        return True
-    return leaves is not None and all(
-        _leaf_matches_types(leaf, exc_types) for leaf in leaves
-    )
-
-
-def _match_catch(
-    expr: ir.Catch, exc: Exception, record: spi.ErrorRecord
-) -> tuple[str, Expr] | None:
-    leaves = _extract_group_leaves(exc)
-    for index, (exc_types, handler) in enumerate(expr.handlers):
-        if _handler_matches(exc, record, leaves, exc_types):
-            return ir.catch_handler_segment(index), handler
-    if expr.default is not None:
-        return ir.PATH_CATCH_DEFAULT, expr.default
-    return None
+def _clone_outputs(outputs: _Outputs) -> _Outputs:
+    return dict(outputs) if outputs else {}
 
 
 def _resolve_bound_value(
@@ -406,9 +358,17 @@ def _ext_child_frame(
 
 
 async def _execute_with_cancel(executor: spi.Executor, call: spi.NodeCall) -> Any:
-    cancel_event = _AttemptCancelEvent(
-        parent=call.cancel_event, scopes=_ACTIVE_CANCEL_SCOPES.get()
-    )
+    active_scopes = _ACTIVE_CANCEL_SCOPES.get()
+    existing = call.cancel_event
+    if isinstance(existing, _AttemptCancelEvent) and existing.covers(active_scopes):
+        await _check_not_cancelled(call, existing)
+        try:
+            return await executor.execute(call)
+        except anyio.get_cancelled_exc_class():
+            existing.set()
+            raise
+
+    cancel_event = _AttemptCancelEvent(parent=existing, scopes=active_scopes)
     await _check_not_cancelled(call, cancel_event)
     effective_call = replace(call, cancel_event=cancel_event)
     try:
@@ -594,7 +554,7 @@ class LocalRunner:
         spec = expr.spec
         node_path = (*frame.step_path, ir.node_segment(spec.name))
         rendered_path = ir.format_step_path(node_path)
-        leaf_static = to_static_path(node_path[len(frame.scope_prefixes[0]) :])
+        leaf_static = frame.local_static_path(node_path)
         args, kwargs = _build_call_args(leaf_static, frame, state)
         effective_timeout = _clamp_timeout(
             spec.timeout_s,
@@ -659,7 +619,7 @@ class LocalRunner:
     async def _eval_bind(
         self, expr: ir.Bind, frame: _Frame, outputs: _Outputs, state: _RunState
     ) -> Any:
-        bind_static = to_static_path(frame.step_path[len(frame.scope_prefixes[0]) :])
+        bind_static = frame.local_static_path(frame.step_path)
         resolved_args = tuple(
             _resolve_bound_value(
                 arg,
@@ -707,7 +667,7 @@ class LocalRunner:
     async def _eval_par(
         self, expr: ir.Par, frame: _Frame, outputs: _Outputs, state: _RunState
     ) -> Any:
-        branch_outputs = [dict(outputs) for _ in expr.branches]
+        branch_outputs = [_clone_outputs(outputs) for _ in expr.branches]
         branch_tasks = [
             functools.partial(
                 self._eval,
@@ -741,20 +701,85 @@ class LocalRunner:
             )
             item_tasks.append(
                 functools.partial(
-                    self._eval, expr.body, item_frame, dict(outputs), state
+                    self._eval, expr.body, item_frame, _clone_outputs(outputs), state
                 )
             )
         results = await _run_parallel(item_tasks, concurrency=concurrency)
         return [_unwrap_pipe_sentinel(result) for result in results]
+
+    @staticmethod
+    def _match_route(expr: ir.Route, key: Any, decision_path: str) -> tuple[str, Expr]:
+        for index, (branch_key, branch_expr) in enumerate(expr.branches):
+            if route_key_equals(branch_key, key):
+                return ir.route_branch_segment(index), branch_expr
+        if expr.default is not None:
+            return ir.PATH_ROUTE_DEFAULT, expr.default
+        raise RoutingError(
+            f"Route at {decision_path!r} has no branch matching {key!r}",
+            step_path=decision_path,
+        )
 
     async def _eval_route(
         self, expr: ir.Route, frame: _Frame, outputs: _Outputs, state: _RunState
     ) -> Any:
         decision_path = ir.format_step_path((*frame.step_path, ir.PATH_ROUTE_DECISION))
         route_key = _extract_single_input(frame, "Route")
-        selected_segment, selected_expr = _match_route(expr, route_key, decision_path)
+        selected_segment, selected_expr = self._match_route(
+            expr, route_key, decision_path
+        )
         next_frame = frame.with_pipe().step(selected_segment)
-        return await self._eval(selected_expr, next_frame, dict(outputs), state)
+        return await self._eval(
+            selected_expr, next_frame, _clone_outputs(outputs), state
+        )
+
+    @staticmethod
+    def _leaf_matches_types(
+        leaf: BaseException, exc_types: tuple[type[Exception], ...]
+    ) -> bool:
+        leaf_record = spi.ErrorRecord.from_exception(leaf)
+        if leaf_record.matches(*exc_types):
+            return True
+        return (
+            isinstance(leaf, RetryExhaustedError)
+            and leaf_record.cause is not None
+            and leaf_record.cause.matches(*exc_types)
+        )
+
+    @classmethod
+    def _handler_matches(
+        cls,
+        exc: Exception,
+        record: spi.ErrorRecord,
+        leaves: list[BaseException] | None,
+        exc_types: tuple[type[Exception], ...],
+    ) -> bool:
+        if record.matches(*exc_types):
+            return True
+        if (
+            isinstance(exc, RetryExhaustedError)
+            and record.cause is not None
+            and record.cause.matches(*exc_types)
+        ):
+            return True
+        return leaves is not None and all(
+            cls._leaf_matches_types(leaf, exc_types) for leaf in leaves
+        )
+
+    @classmethod
+    def _match_catch(
+        cls, expr: ir.Catch, exc: Exception, record: spi.ErrorRecord
+    ) -> tuple[str, Expr] | None:
+        leaves = (
+            flatten_exception_group(exc)
+            if exception_group_children(exc) is not None
+            else None
+        )
+        for index, (exc_types, handler) in enumerate(expr.handlers):
+            if cls._handler_matches(exc, record, leaves, exc_types):
+                return ir.catch_handler_segment(index), handler
+        if expr.default is not None:
+            return ir.PATH_CATCH_DEFAULT, expr.default
+        return None
 
     async def _eval_catch(
         self, expr: ir.Catch, frame: _Frame, outputs: _Outputs, state: _RunState
@@ -763,14 +788,14 @@ class LocalRunner:
             return await self._eval(
                 expr.primary,
                 frame.step(ir.PATH_CATCH_TRY),
-                dict(outputs),
+                _clone_outputs(outputs),
                 state,
             )
         except Exception as exc:
             if _contains_passthrough(exc):
                 raise
             error_record = spi.ErrorRecord.from_exception(exc)
-            matched = _match_catch(expr, exc, error_record)
+            matched = self._match_catch(expr, exc, error_record)
             if matched is None:
                 raise
             segment, fallback_expr = matched
@@ -782,14 +807,16 @@ class LocalRunner:
                 bound_kwargs=EMPTY_MAP,
                 bind_depth=0,
             )
-            return await self._eval(fallback_expr, fallback_frame, dict(outputs), state)
+            return await self._eval(
+                fallback_expr, fallback_frame, _clone_outputs(outputs), state
+            )
 
     async def _eval_safe(
         self, expr: ir.Safe, frame: _Frame, outputs: _Outputs, state: _RunState
     ) -> Any:
         try:
             value = await self._eval(
-                expr.expr, frame.step(ir.PATH_SAFE), dict(outputs), state
+                expr.expr, frame.step(ir.PATH_SAFE), _clone_outputs(outputs), state
             )
         except Exception as exc:
             if _contains_passthrough(exc):
@@ -800,7 +827,7 @@ class LocalRunner:
     async def _eval_loop(
         self, expr: ir.Loop, frame: _Frame, outputs: _Outputs, state: _RunState
     ) -> Any:
-        loop_static = to_static_path(frame.step_path[len(frame.scope_prefixes[0]) :])
+        loop_static = frame.local_static_path(frame.step_path)
         current_frame = frame
         last_value: Any = spi.NO_PIPE
         for iteration in range(expr.max_steps):
@@ -810,7 +837,9 @@ class LocalRunner:
                 step_path=iter_path,
                 scope_prefixes=(*frame.scope_prefixes, iter_path),
             )
-            value = await self._eval(expr.body, iter_frame, dict(outputs), state)
+            value = await self._eval(
+                expr.body, iter_frame, _clone_outputs(outputs), state
+            )
             last_value = value
             if expr.until is not None:
                 predicate_result = expr.until(_unwrap_pipe_sentinel(value))
@@ -826,7 +855,7 @@ class LocalRunner:
     ) -> Any:
         segment = ir.named_segment(expr.alias)
         named_path = (*frame.step_path, segment)
-        named_static = to_static_path(named_path[len(frame.scope_prefixes[0]) :])
+        named_static = frame.local_static_path(named_path)
         result = await self._eval(expr.expr, frame.step(segment), outputs, state)
         if named_static in state.compiled.retained_paths:
             outputs[named_path] = _unwrap_pipe_sentinel(result)
@@ -840,7 +869,7 @@ class LocalRunner:
             raise WiringError(f"No ExtensionHandler registered for kind={expr.kind!r}")
         segment = ir.ext_segment(expr.kind, expr.name)
         ext_path = (*frame.step_path, segment)
-        ext_static = to_static_path(ext_path[len(frame.scope_prefixes[0]) :])
+        ext_static = frame.local_static_path(ext_path)
         child_counts: dict[int, int] = {}
 
         async def _eval_child(index: int, pipe_override: Any = spi.NO_PIPE) -> Any:
@@ -860,7 +889,7 @@ class LocalRunner:
                 expr, frame, segment, child_segment, pipe_override
             )
             child_result = await self._eval(
-                expr.children[index], child_frame, dict(outputs), state
+                expr.children[index], child_frame, _clone_outputs(outputs), state
             )
             return _unwrap_pipe_sentinel(child_result)
 
@@ -914,3 +943,4 @@ _EVAL_HANDLERS: Final[dict[type[Any], _EvalFn]] = {
     ir.Named: LocalRunner._eval_named,
     ir.ExtExpr: LocalRunner._eval_ext,
 }
+ensure_exhaustive(_EVAL_HANDLERS, ir.EXPR_TYPES, "local._EVAL_HANDLERS")

@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, Final, Literal, TypeAlias, cast, get_args
 
 from streamlet import ir
+from streamlet._primitives import ensure_exhaustive
 from streamlet._route_key import format_route_key
 from streamlet.compiler import CompiledFlow
 from streamlet.exceptions import WiringError
@@ -202,6 +203,7 @@ _RENDERERS: Final[dict[type[Any], _RenderFn]] = {
     ),
     ir.ExtExpr: _render_ext,
 }
+ensure_exhaustive(_RENDERERS, ir.EXPR_TYPES, "mermaid._RENDERERS")
 
 
 def _render_expr(expr: Expr, builder: _DiagramBuilder) -> _Endpoints:

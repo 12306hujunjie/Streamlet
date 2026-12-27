@@ -21,6 +21,7 @@ from streamlet._primitives import (
     _has_blocked_node,
     _require_non_empty,
     _validate_exc_types,
+    ensure_exhaustive,
     flatten_exception_group,
     freeze_mapping,
     normalize_tags,
@@ -752,6 +753,7 @@ _CHILD_SEGMENTS: Final[
     Named: lambda expr: (((named_segment(expr.alias),), expr.expr),),
     ExtExpr: _ext_children,
 }
+ensure_exhaustive(_CHILD_SEGMENTS, EXPR_TYPES, "ir._CHILD_SEGMENTS")
 
 
 def iter_children_with_segments(expr: Expr) -> Iterator[tuple[StepPath, Expr]]:
@@ -854,6 +856,7 @@ _DIGEST_BUILDERS: Final[
         len(expr.children),
     ],
 }
+ensure_exhaustive(_DIGEST_BUILDERS, EXPR_TYPES, "ir._DIGEST_BUILDERS")
 
 
 def _append_digest_tokens(

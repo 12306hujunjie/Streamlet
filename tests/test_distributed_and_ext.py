@@ -370,6 +370,31 @@ def test_hitl_control_signals_ext_eval_child_and_digests() -> None:
     with pytest.raises(WiringError, match="ExtensionHandler"):
         Runtime().run(ext("missing_kind", "x"))
 
+    # ExtExpr(child_pipe="single") inside Loop(max_steps=3) without pipe_override
+    @node
+    def seed(x: int) -> int:
+        return x
+
+    @node
+    def double(x: int) -> int:
+        return x * 2
+
+    @node(void=True)
+    def void_step() -> None:
+        return None
+
+    loop_single_ext = ext("inj", "loop_single", children=[double], child_pipe="single")
+    assert rt.run(seed >> loop(loop_single_ext, max_steps=3), 2) == 16
+
+    # ExtExpr(child_pipe="single") without upstream pipe or override raises WiringError
+    with pytest.raises(WiringError, match="child_pipe='single'"):
+        rt.run(ext("inj", "entry_single", children=[double], child_pipe="single"), 2)
+    with pytest.raises(WiringError, match="child_pipe='single'"):
+        rt.run(
+            void_step
+            >> ext("inj", "after_void", children=[double], child_pipe="single")
+        )
+
 
 async def test_control_signal_penetrates_par_retry_catch_and_safe() -> None:
     @node(retry=3)

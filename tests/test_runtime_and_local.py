@@ -350,6 +350,29 @@ async def test_logging_middleware_otel_context_and_flow_runner_wrapper(
     assert "Node failed:" in caplog.text
     assert "Node suspended:" in caplog.text
 
+    # LoggingMiddleware logs "Node cancelled:" when Par fail-fast cancels a sibling
+    started = asyncio.Event()
+
+    @node
+    async def slow_sibling() -> int:
+        started.set()
+        await asyncio.sleep(5.0)
+        return 1
+
+    @node
+    async def fast_fail() -> int:
+        await started.wait()
+        raise ValueError("sibling-boom")
+
+    caplog.clear()
+    with (
+        caplog.at_level(logging.INFO, logger="streamlet.test"),
+        pytest.raises(ValueError, match="sibling-boom"),
+    ):
+        await rt.arun(par(slow_sibling, fast_fail))
+    assert "Node cancelled:" in caplog.text
+    assert "node=slow_sibling" in caplog.text
+
     # run_node_callable / run_node_callable_sync direct contracts
     @node
     async def async_step(x: int) -> int:

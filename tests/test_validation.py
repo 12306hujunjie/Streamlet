@@ -156,3 +156,75 @@ def test_pep563_unresolvable_local_forward_ref_warns_once() -> None:
         assert rt.run(local_node, "any-again") == 1
     rt_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
     assert len(rt_warns) == 1
+
+
+def test_dataclass_and_annotated_callable_instance_validation() -> None:
+    @dataclass
+    class DataclassScaler:
+        factor: int
+        x: str = "class-field-shadow"
+
+        def __call__(self, x: int) -> ScoreModel:
+            return {"score": x * self.factor}  # type: ignore[return-value]
+
+    class AnnotatedCallable:
+        x: str = "not-an-int-param"
+        label: float = 1.5
+
+        def __call__(self, x: int) -> int:
+            return x + 10
+
+    @dataclass
+    class FlakyDataclassCallable:
+        calls: int = 0
+
+        def __call__(self, x: int) -> ScoreModel:
+            self.calls += 1
+            if self.calls == 1:
+                return {"score": "invalid-score"}  # type: ignore[return-value]
+            return {"score": x * 2}  # type: ignore[return-value]
+
+    rt = Runtime()
+    scaler = node(name="scaler")(DataclassScaler(factor=3))
+    out = rt.run(scaler, "5")
+    assert isinstance(out, ScoreModel) and out.score == 15
+
+    with pytest.raises(InputValidationError):
+        rt.run(scaler, "not-an-int")
+
+    ann_node = node(name="ann_callable")(AnnotatedCallable())
+    assert rt.run(ann_node, "7") == 17
+    with pytest.raises(InputValidationError):
+        rt.run(ann_node, "bad-int")
+
+    flaky_inst = FlakyDataclassCallable()
+    flaky_node = node(
+        name="flaky_dc",
+        retry=RetryPolicy(
+            max_attempts=2, backoff_s=0.0, retry_on=(OutputValidationError,)
+        ),
+    )(flaky_inst)
+    healed = rt.run(flaky_node, "6")
+    assert isinstance(healed, ScoreModel) and healed.score == 12
+    assert flaky_inst.calls == 2
+
+    # Unresolvable forward ref inside callable instance __call__ falls back cleanly
+    clear_adapter_cache()
+
+    def build_local_callable() -> Node[Any, Any]:
+        class LocalOnly:
+            v: int
+
+        @dataclass
+        class LocalCallable:
+            tag: str = "x"
+
+            def __call__(self, m: LocalOnly, n: int) -> int:
+                return n + 1
+
+        return node(name="local_callable")(LocalCallable())
+
+    local_callable = build_local_callable()
+    with warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        assert rt.run(local_callable, "opaque", "4") == 5

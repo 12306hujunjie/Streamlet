@@ -490,7 +490,7 @@ class Runtime:
 
 | 参数 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `concurrency` | `int \| None` | `None` | 全局并发上限（同时作用于并行分支、批量映射和叶子节点执行）；`None` 表示不限流。 |
+| `concurrency` | `int \| None` | `None` | 单次运行内的最大并发上限（同时作用于并行分支、批量映射和叶子节点执行）；`None` 表示不限流。 |
 | `resources` | `Mapping[str, Any] \| None` | `None` | 注入给节点的共享资源字典（如数据库连接池、API 客户端、配置），在节点内通过 `current_flow().resource(key)` 读取。 |
 | `validate` | `bool` | `True` | 是否启用默认的 Pydantic 输入/输出类型校验（仅在未传 `middlewares` 时生效）。 |
 | `middlewares` | `Sequence[Middleware] \| None` | `None` | 完全自定义中间件栈（从外到内执行）；传 `()` 可清空全部中间件；推荐用 `default_middlewares(outer=..., attempt=...)` 在默认栈基础上增删。 |
@@ -516,7 +516,7 @@ class Runtime:
 |---|---|---|
 | `ctx.run_id` | `str` | 当前运行的唯一 ID（未显式传入时自动生成 UUID hex）。 |
 | `ctx.name` | `str` | 当前流程名称（可通过 `execute(..., flow_name=...)` 指定）。 |
-| `ctx.metadata` | `Mapping[str, Any]` | 本次运行传入的只读元数据字典。 |
+| `ctx.metadata` | `Mapping[str, Any]` | 本次运行传入的只读元数据字典（顶层与嵌套字典只读，但列表等嵌套可变值不会深拷贝，并行节点间请勿原地修改）。 |
 | `ctx.resource(key)` | `Any` | 读取 `Runtime(resources=...)` 中注册的资源，不存在抛 `KeyError`。 |
 | `ctx.node.path` | `str` | 当前节点在流程中的规范路径（如 `"/s0/@fetch"`）。 |
 | `ctx.node.attempt` | `int` | 当前是第几次尝试（从 `1` 开始计数）。 |
@@ -622,7 +622,7 @@ class RetryPolicy:
 | `RetryMiddleware()` | 执行节点 `RetryPolicy`，管理重试次数、指数退避、总时长和 `flow_timeout` 预算。 |
 | `PydanticValidationMiddleware(validate_outputs=True, skip_value=None)` | 校验并转换节点入参/出参；`skip_value` 可跳过特定句柄对象。 |
 | `TimeoutMiddleware()` | 执行单次尝试超时（`timeout`）并协作设置取消信号；不吞没业务代码自己抛出的 `TimeoutError`。 |
-| `LoggingMiddleware(logger_name="streamlet", level=logging.INFO)` | 用标准库 `logging` 记录每个节点的开始、完成耗时、挂起或失败日志（按需放进 `outer` 或 `attempt`）。 |
+| `LoggingMiddleware(logger_name="streamlet", level=logging.INFO)` | 用标准库 `logging` 记录每个节点的开始、完成耗时、挂起、取消或失败日志（按需放进 `outer` 或 `attempt`）。 |
 
 ```python
 import logging

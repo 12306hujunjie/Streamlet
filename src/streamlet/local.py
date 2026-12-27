@@ -226,7 +226,7 @@ class LoggingMiddleware:
         self._level = level
 
     async def __call__(self, call: spi.NodeCall, call_next: spi.NextCall) -> Any:
-        """Log node start, completion duration, suspension, or failure."""
+        """Log node start, completion duration, suspension, cancellation, or failure."""
         start_ns = time.perf_counter_ns()
         self._logger.log(
             self._level,
@@ -243,6 +243,18 @@ class LoggingMiddleware:
             self._logger.log(
                 self._level,
                 "Node suspended: run_id=%s path=%s node=%s attempt=%d ms=%.2f",
+                call.run_id,
+                call.step_path,
+                call.spec.name,
+                call.attempt,
+                duration_ms,
+            )
+            raise
+        except anyio.get_cancelled_exc_class():
+            duration_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
+            self._logger.log(
+                self._level,
+                "Node cancelled: run_id=%s path=%s node=%s attempt=%d ms=%.2f",
                 call.run_id,
                 call.step_path,
                 call.spec.name,
@@ -455,30 +467,39 @@ def _leaf_matches_types(
     )
 
 
-def _match_group_catch(expr: ir.Catch, exc: Exception) -> tuple[str, Expr] | None:
+def _extract_group_leaves(exc: Exception) -> list[BaseException] | None:
     sub_exceptions = getattr(exc, "exceptions", None)
     if not isinstance(sub_exceptions, tuple) or not sub_exceptions:
         return None
-    leaves = _flatten_group(exc)
-    for index, (exc_types, handler) in enumerate(expr.handlers):
-        if all(_leaf_matches_types(leaf, exc_types) for leaf in leaves):
-            return ir.catch_handler_segment(index), handler
-    return None
+    return _flatten_group(exc)
+
+
+def _handler_matches(
+    exc: Exception,
+    record: spi.ErrorRecord,
+    leaves: list[BaseException] | None,
+    exc_types: tuple[type[Exception], ...],
+) -> bool:
+    if record.matches(*exc_types):
+        return True
+    if (
+        isinstance(exc, RetryExhaustedError)
+        and record.cause is not None
+        and record.cause.matches(*exc_types)
+    ):
+        return True
+    return leaves is not None and all(
+        _leaf_matches_types(leaf, exc_types) for leaf in leaves
+    )
 
 
 def _match_catch(
     expr: ir.Catch, exc: Exception, record: spi.ErrorRecord
 ) -> tuple[str, Expr] | None:
+    leaves = _extract_group_leaves(exc)
     for index, (exc_types, handler) in enumerate(expr.handlers):
-        if record.matches(*exc_types):
+        if _handler_matches(exc, record, leaves, exc_types):
             return ir.catch_handler_segment(index), handler
-    if isinstance(exc, RetryExhaustedError) and record.cause is not None:
-        for index, (exc_types, handler) in enumerate(expr.handlers):
-            if record.cause.matches(*exc_types):
-                return ir.catch_handler_segment(index), handler
-    group_match = _match_group_catch(expr, exc)
-    if group_match is not None:
-        return group_match
     if expr.default is not None:
         return ir.PATH_CATCH_DEFAULT, expr.default
     return None
@@ -575,6 +596,19 @@ def _ext_child_frame(
                 step_path=child_path,
                 scope_prefixes=parent_frame.scope_prefixes,
                 active_error=parent_frame.active_error,
+            )
+        if expr.child_pipe == "single":
+            if parent_frame.pipe is _NO_PIPE:
+                raise WiringError(
+                    f"ExtExpr {expr.kind}:{expr.name!r} has child_pipe='single' and "
+                    "requires an upstream pipe or explicit pipe_override in "
+                    "eval_child()"
+                )
+            return _Frame(
+                step_path=child_path,
+                scope_prefixes=parent_frame.scope_prefixes,
+                active_error=parent_frame.active_error,
+                pipe=parent_frame.pipe,
             )
         return replace(parent_frame, step_path=child_path)
     if expr.child_pipe == "empty":
@@ -972,9 +1006,9 @@ class LocalRunner:
                 predicate_result = expr.until(resolved)
                 if inspect.isawaitable(predicate_result):
                     predicate_result = await predicate_result
-                if predicate_result:
-                    return resolved
                 last_value = _NO_PIPE if value is _NO_PIPE else resolved
+                if predicate_result:
+                    return last_value
             else:
                 last_value = value
             current_frame = frame.with_pipe(last_value, repeat_loop_path=loop_static)

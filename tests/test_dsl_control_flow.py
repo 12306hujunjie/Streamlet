@@ -73,10 +73,22 @@ def test_node_decorator_forms_and_rejections() -> None:
     async def agen(x: int) -> Any:
         yield x
 
+    class SyncGenCallable:
+        def __call__(self, x: int) -> Any:
+            yield x
+
+    class AsyncGenCallable:
+        async def __call__(self, x: int) -> Any:
+            yield x
+
     with pytest.raises(WiringError, match="generator"):
         node(gen)
     with pytest.raises(WiringError, match="generator"):
         node(agen)
+    with pytest.raises(WiringError, match="generator"):
+        node(SyncGenCallable())
+    with pytest.raises(WiringError, match="generator"):
+        node(AsyncGenCallable())
 
     # Sync node returning coroutine raises SyncAwaitableError
     @node
@@ -266,6 +278,29 @@ async def test_loop_fixed_until_void_and_nested_loop_regression() -> None:
     assert await loop(tick, until=lambda _v: False, max_steps=3).arun() is None
     assert runs == 3
 
+    # Void loop early exit via until vs max_steps exit both keep has_pipe=False
+    probed: list[tuple[bool, Any]] = []
+
+    async def probe(ctx: Any) -> str:
+        probed.append((ctx.has_pipe, ctx.pipe))
+        return "probed"
+
+    rt = Runtime(extensions={"probe": probe})
+    assert (
+        await rt.arun(
+            loop(tick, until=lambda _v: True, max_steps=3) >> ext("probe", "early")
+        )
+        == "probed"
+    )
+    assert probed[-1] == (False, None)
+    assert (
+        await rt.arun(
+            loop(tick, until=lambda _v: False, max_steps=2) >> ext("probe", "full")
+        )
+        == "probed"
+    )
+    assert probed[-1] == (False, None)
+
 
 def test_catch_tuple_no_dup_error_sentinel_retry_cause_and_safe() -> None:
     @node
@@ -313,6 +348,32 @@ def test_catch_tuple_no_dup_error_sentinel_retry_cause_and_safe() -> None:
         return f"caught:{x}"
 
     assert rt.run(flaky_val | {ValueError: on_val(err=Error)}, 5) == "caught:5"
+
+    # Single-pass declaration order: {ValueError: on_val, Exception: on_any}
+    # must hit on_val for RetryExhaustedError(cause=ValueError), while
+    # {RetryExhaustedError: on_retry, ValueError: on_val} still hits on_retry.
+    @node
+    def on_any(x: int) -> str:
+        return f"any:{x}"
+
+    @node
+    def on_retry(x: int) -> str:
+        return f"retry:{x}"
+
+    assert (
+        rt.run(
+            flaky_val | {ValueError: on_val(err=Error), Exception: on_any},
+            5,
+        )
+        == "caught:5"
+    )
+    assert (
+        rt.run(
+            flaky_val | {RetryExhaustedError: on_retry, ValueError: on_val(err=Error)},
+            5,
+        )
+        == "retry:5"
+    )
 
     # safe() captures Exception, passes through WiringError
     res_fail: Result[int] = rt.run(safe(fail_val), 9)
@@ -476,8 +537,14 @@ async def test_parallel_exception_group_passthrough_catch_and_error_record() -> 
     assert _unwrap_task_group_error(base_exc.value) is base_exc.value
 
     # Medium-1: Same-type multi-branch ExceptionGroup matches Catch({ValueError: ...})
+    # even when a broader Exception handler is declared later.
+    @node
+    def fallback_any(err: ErrorRecord) -> str:
+        return f"any:{err.message}"
+
     caught_same = await (
-        par(fail_val_a, fail_val_b) | {ValueError: fallback(err=Error)}
+        par(fail_val_a, fail_val_b)
+        | {ValueError: fallback(err=Error), Exception: fallback_any(err=Error)}
     ).arun()
     assert caught_same.startswith("caught:")
     assert "ValueError: branch-a" in caught_same

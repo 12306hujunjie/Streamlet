@@ -91,12 +91,16 @@ def clear_adapter_cache() -> None:
     _WARNED_UNRESOLVABLE.clear()
 
 
+def _hint_target(fn: Callable[..., Any]) -> Any:
+    if inspect.isroutine(fn) or isinstance(fn, type):
+        return fn
+    target: Any = fn
+    return target.__call__
+
+
 def _extract_globals(fn: Callable[..., Any]) -> dict[str, Any] | None:
-    fn_globals = getattr(fn, "__globals__", None)
-    if isinstance(fn_globals, dict):
-        return fn_globals
-    call_globals = getattr(type(fn).__call__, "__globals__", None)
-    return call_globals if isinstance(call_globals, dict) else None
+    target_globals = getattr(_hint_target(fn), "__globals__", None)
+    return target_globals if isinstance(target_globals, dict) else None
 
 
 def _warn_unresolvable(fn_name: str, raw_annotation: str, exc: Exception) -> None:
@@ -134,11 +138,12 @@ def _resolve_single_annotation(
 def _resolve_hints(
     fn: Callable[..., Any], signature: inspect.Signature
 ) -> dict[str, Any]:
+    target = _hint_target(fn)
     try:
-        return get_type_hints(fn, include_extras=True)
+        return get_type_hints(target, include_extras=True)
     except Exception:
         globalns = _extract_globals(fn)
-        fn_name = getattr(fn, "__qualname__", repr(fn))
+        fn_name = getattr(target, "__qualname__", repr(fn))
         resolved = {
             name: _resolve_single_annotation(param.annotation, globalns, fn_name)
             for name, param in signature.parameters.items()

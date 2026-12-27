@@ -215,12 +215,23 @@ class _VoidNodeDec(Protocol):
     def __call__(self, fn: Callable[P, Any], /) -> Node[P, None]: ...
 
 
+def _is_generator_callable(fn: Any) -> bool:
+    if inspect.isgeneratorfunction(fn) or inspect.isasyncgenfunction(fn):
+        return True
+    if not inspect.isroutine(fn) and not isinstance(fn, type):
+        call_method = type(fn).__call__
+        return inspect.isgeneratorfunction(call_method) or inspect.isasyncgenfunction(
+            call_method
+        )
+    return False
+
+
 def _validate_callable(fn: Any) -> None:
     if isinstance(fn, functools.partial):
         raise WiringError("functools.partial is not supported; use step(k=v) binding")
     if not callable(fn):
         raise WiringError(f"@node expects a callable, got {type(fn).__name__!r}")
-    if inspect.isgeneratorfunction(fn) or inspect.isasyncgenfunction(fn):
+    if _is_generator_callable(fn):
         raise WiringError(f"@node does not support generator function {fn!r}")
 
 

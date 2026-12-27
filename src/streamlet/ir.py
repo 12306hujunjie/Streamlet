@@ -594,6 +594,36 @@ class NodeExpr:
     spec: NodeSpec
 
 
+def _contains_nested_ir_sentinel(value: Any, seen: set[int]) -> bool:
+    if isinstance(value, (OutputRef, ErrorSentinel)):
+        return True
+    if not isinstance(value, (list, tuple, set, frozenset, Mapping)):
+        return False
+    obj_id = id(value)
+    if obj_id in seen:
+        return False
+    seen.add(obj_id)
+    if isinstance(value, Mapping):
+        return any(
+            _contains_nested_ir_sentinel(k, seen)
+            or _contains_nested_ir_sentinel(v, seen)
+            for k, v in value.items()
+        )
+    return any(_contains_nested_ir_sentinel(item, seen) for item in value)
+
+
+def _reject_nested_ir_sentinel(value: Any) -> None:
+    if isinstance(value, (OutputRef, ErrorSentinel)):
+        return
+    if isinstance(
+        value, (list, tuple, set, frozenset, Mapping)
+    ) and _contains_nested_ir_sentinel(value, set()):
+        raise WiringError(
+            "OutputRef and Error sentinel must be passed directly as node "
+            "arguments, not nested inside containers"
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class Bind:
     """AST node binding positional/keyword arguments onto an entry layer.
@@ -608,8 +638,14 @@ class Bind:
     kwargs: Mapping[str, Any] = field(default=EMPTY_MAP, hash=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "args", tuple(self.args))
-        object.__setattr__(self, "kwargs", freeze_mapping(self.kwargs, recursive=False))
+        args_tuple = tuple(self.args)
+        frozen_kwargs = freeze_mapping(self.kwargs, recursive=False)
+        for arg in args_tuple:
+            _reject_nested_ir_sentinel(arg)
+        for value in frozen_kwargs.values():
+            _reject_nested_ir_sentinel(value)
+        object.__setattr__(self, "args", args_tuple)
+        object.__setattr__(self, "kwargs", frozen_kwargs)
 
 
 def _flatten_steps(exprs: Iterable[Expr]) -> tuple[Expr, ...]:

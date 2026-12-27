@@ -320,7 +320,7 @@ assert miss.error.matches(RoutingError)
 - `primary | {ExcA: handler_a, (ExcB, ExcC): handler_b, ...: default}`：按异常类型或异常元组精确分派，`...` 作为兜底分支。
 - **链式回退**：`a | {ValueError: b} | c` 会先由内层 `|` 匹配 `ValueError`，未匹配的异常或 `b` 自身抛出的异常会继续交由外层 `c` 兜底。
 - **自动穿透重试包装**：若节点配置了 `retry` 并最终抛出 `RetryExhaustedError`，`Catch` 既能匹配 `RetryExhaustedError`，也能直接匹配其根因异常类型（如 `ConnectionError`）。
-- **注入错误详情**：在兜底分支的参数绑定中传入 `Error` 哨兵（如 `recover(err=Error)`），运行时会自动替换为 `ErrorRecord` 对象；兜底分支同时保留 `primary` 原本的入参/上游管道值。
+- **注入错误详情**：在兜底分支的参数绑定中传入 `Error` 哨兵（如 `recover(err=Error)`），运行时会自动替换为 `ErrorRecord` 对象；兜底分支同时保留 `primary` 原本的入参/上游管道值。`Error` 必须作为直接参数传入，不支持嵌套在 `list`/`dict`/`tuple` 等容器内（否则构造期立即抛 `WiringError`）。
 
 ```python
 from streamlet import Error, ErrorRecord, RetryPolicy, node
@@ -452,7 +452,7 @@ assert asyncio.run(loop(double, until=reached_target, max_steps=10).arun(1)) == 
 
 ### 2.8 命名作用域引用 `named("alias", step)` 与 `.out`
 
-- 在顺序流程中，任意上游步骤都可以通过 `step.out` 在下游参数绑定中引用其输出，例如 `downstream(orig=step.out)`。
+- 在顺序流程中，任意上游步骤都可以通过 `step.out` 在下游参数绑定中引用其输出，例如 `downstream(orig=step.out)`。`.out` 必须作为直接参数传入，不支持嵌套在 `list`/`dict`/`tuple` 等容器内（否则构造期立即抛 `WiringError`）。
 - **同名消歧**：如果同一个 `@node` 在流程里出现了两次，直接写 `step.out` 会因指向不明确而在编译期抛出 `WiringError`。用 `named("alias", step)` 分别命名即可消歧。
 - **作用域安全**：引用未出现在当前流程、或不在当前可见词法作用域（例如兄弟路由分支）中的 `.out`，都会在 `.compile()` / 执行前报 `WiringError`。
 

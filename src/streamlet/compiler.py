@@ -122,6 +122,7 @@ class _CompileContext:
     pending_bind: _PendingBind
     visible: Mapping[int, _VisibleEntry]
     in_catch_fallback: bool
+    allow_entry_discard: bool = False
     bind_depth: int = 0
 
     def step(self, *segments: str, **updates: Any) -> _CompileContext:
@@ -240,6 +241,27 @@ def _find_free_positional(
         else:
             free.append(param)
     return free, blocked
+
+
+def _has_no_free_params(signature: inspect.Signature, bind: _PendingBind) -> bool:
+    params = list(signature.parameters.values())
+    if any(
+        param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        for param in params
+    ):
+        return False
+    positional = [param for param in params if param.kind in _POSITIONAL_KINDS]
+    for param in positional[len(bind.args) :]:
+        if (
+            param.kind is inspect.Parameter.POSITIONAL_ONLY
+            or param.name not in bind.kwargs
+        ):
+            return False
+    return all(
+        param.name in bind.kwargs
+        for param in params
+        if param.kind is inspect.Parameter.KEYWORD_ONLY
+    )
 
 
 def _remaining_arity(
@@ -378,7 +400,12 @@ def _compile_node(
     signature = ir.inspect_signature(spec.fn, node_name=spec.name)
     if ctx.is_entry:
         _validate_partial_bind(signature, spec, ctx.pending_bind)
-        mode = PipeMode.NONE
+        mode = (
+            PipeMode.DISCARD
+            if ctx.allow_entry_discard
+            and _has_no_free_params(signature, ctx.pending_bind)
+            else PipeMode.NONE
+        )
     else:
         min_pos, max_pos, pure_varargs = _remaining_arity(
             signature, spec, ctx.pending_bind
@@ -446,7 +473,11 @@ def _compile_par(
 ) -> _CompileResult:
     exported: dict[int, _VisibleEntry] = {}
     for index, branch in enumerate(expr.branches):
-        branch_result = _compile_expr(branch, ctx.step(ir.par_segment(index)), state)
+        branch_result = _compile_expr(
+            branch,
+            ctx.step(ir.par_segment(index), allow_entry_discard=True),
+            state,
+        )
         _merge_visible(exported, branch_result.exported)
     return _CompileResult(
         output=_PipeShape(kind="par", arity=len(expr.branches)),
@@ -518,6 +549,7 @@ def _compile_catch(
         ctx,
         pending_bind=_NO_BIND,
         in_catch_fallback=True,
+        allow_entry_discard=True,
         bind_depth=0,
     )
     for index, (_, handler) in enumerate(expr.handlers):

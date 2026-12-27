@@ -1211,3 +1211,56 @@ def test_route_catch_par_merging_and_loop_edge_branches() -> None:
     loop_no_default_catch = loop(maybe_fail | {ValueError: dbl}, max_steps=2).compile()
     assert loop_no_default_catch.loop_repeat_modes
     assert rt.run(loop_no_default_catch, -3) == -12
+
+
+def test_bind_rejects_nested_output_ref_and_error_in_containers() -> None:
+    from streamlet import ErrorRecord
+
+    @node
+    def step_a(x: int) -> int:
+        return x + 1
+
+    @node
+    def step_b(x: int) -> int:
+        return x * 2
+
+    @node
+    def consume(val: Any) -> Any:
+        return val
+
+    # Direct top-level OutputRef and Error remain valid
+    assert Runtime().run(step_a >> consume(val=step_a.out), 3) == 4
+    assert isinstance(
+        Runtime().run(
+            (step_a >> step_b) | consume(val=Error),
+            "bad",
+        ),
+        ErrorRecord,
+    )
+
+    # Nested inside containers -> WiringError
+    bad_payloads: list[Any] = [
+        [step_a.out, step_b.out],
+        (1, step_a.out),
+        {"bad": step_a.out},
+        {step_a.out: "k"},
+        {step_a.out},
+        frozenset({step_a.out}),
+        FrozenMap({"nested": [step_a.out]}),
+        [Error],
+        {"err": (Error,)},
+        {Error: 1},
+        frozenset({Error}),
+        FrozenMap({"err": Error}),
+    ]
+    for payload in bad_payloads:
+        with pytest.raises(WiringError, match="not nested inside containers"):
+            consume(val=payload)
+        with pytest.raises(WiringError, match="not nested inside containers"):
+            consume(payload)
+
+    # Self-referential cyclic container without sentinels is safely accepted
+    cyclic: list[Any] = []
+    cyclic.append(cyclic)
+    bound_cyclic = consume(val=cyclic)
+    assert bound_cyclic.expr is not None

@@ -6,6 +6,7 @@ import functools
 import hashlib
 import inspect
 import logging
+import math
 import threading
 import time
 import uuid
@@ -687,6 +688,8 @@ def _build_call_args(
     leaf_static: StepPath, frame: _Frame, state: _RunState
 ) -> tuple[tuple[Any, ...], Mapping[str, Any]]:
     if frame.is_entry:
+        if state.compiled.pipe_modes.get(leaf_static) is PipeMode.DISCARD:
+            return frame.bound_args, frame.bound_kwargs
         overlap = sorted(set(frame.bound_kwargs) & set(frame.entry_kwargs))
         if overlap:
             raise WiringError(f"Duplicate entry keyword(s): {', '.join(overlap)}")
@@ -753,6 +756,26 @@ def _clamp_timeout(
 
 def _unwrap_pipe_sentinel(value: Any) -> Any:
     return None if value is spi.NO_PIPE else value
+
+
+def _ext_is_cancelled(
+    active_scopes: tuple[anyio.CancelScope, ...],
+    flow_deadline: float | None,
+) -> bool:
+    if any(scope.cancel_called for scope in active_scopes):
+        return True
+    if flow_deadline is not None and time.monotonic() >= flow_deadline:
+        return True
+    try:
+        return anyio.current_effective_deadline() == -math.inf
+    except RuntimeError:
+        return False
+
+
+def _ext_remaining_timeout(flow_deadline: float | None) -> float | None:
+    if flow_deadline is None:
+        return None
+    return max(0.0, flow_deadline - time.monotonic())
 
 
 def _ext_child_frame(
@@ -1277,14 +1300,6 @@ class LocalRunner:
         active_scopes = _ACTIVE_CANCEL_SCOPES.get()
         flow_deadline = state.flow_deadline_mono
 
-        def _ext_remaining_timeout() -> float | None:
-            if flow_deadline is None:
-                return None
-            return max(0.0, flow_deadline - time.monotonic())
-
-        def _ext_is_cancelled() -> bool:
-            return any(scope.cancel_called for scope in active_scopes)
-
         ext_context = spi.ExtensionContext(
             expr=expr,
             step_path=ir.format_step_path(ext_path),
@@ -1300,8 +1315,10 @@ class LocalRunner:
             topology_digest=state.topology_digest,
             flow_deadline_mono=flow_deadline,
             active_error=frame.active_error,
-            _remaining_timeout=_ext_remaining_timeout,
-            _is_cancelled=_ext_is_cancelled,
+            _remaining_timeout=functools.partial(_ext_remaining_timeout, flow_deadline),
+            _is_cancelled=functools.partial(
+                _ext_is_cancelled, active_scopes, flow_deadline
+            ),
         )
         result = await handler(ext_context)
         if ext_static in state.compiled.retained_paths:

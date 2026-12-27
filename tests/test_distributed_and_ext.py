@@ -872,3 +872,59 @@ async def test_ext_entry_inherit_kwargs_no_pipe_and_context_helpers() -> None:
     with pytest.raises(FlowTimeoutError):
         await rt_slow.aexecute(ext("slow", "s"), flow_timeout=0.03)
     assert ext_cancel_seen == [True]
+
+    # Third-party ExtensionHandler cancelling nested ExtExpr via anyio.CancelScope
+    # or anyio.create_task_group() makes inner ctx.is_cancelled() return True
+    inner_cancelled: list[bool] = []
+    captured_ctx: list[ExtensionContext] = []
+
+    async def outer_cancel_handler(ctx: ExtensionContext) -> Any:
+        with anyio.CancelScope() as scope:
+            scope.cancel()
+            return await ctx.eval_child(0)
+        return "cancelled-outer"
+
+    async def inner_probe_handler(ctx: ExtensionContext) -> Any:
+        captured_ctx.append(ctx)
+        inner_cancelled.append(ctx.is_cancelled())
+        return "inner"
+
+    rt_nested = Runtime(
+        extensions={
+            "outer_cancel": outer_cancel_handler,
+            "inner_probe": inner_probe_handler,
+        }
+    )
+    nested_flow = ext("outer_cancel", "o", children=[ext("inner_probe", "i")])
+    assert await rt_nested.arun(nested_flow) == "inner"
+    assert inner_cancelled == [True]
+
+    # Also works via task_group.cancel_scope cancellation
+    tg_cancelled: list[bool] = []
+
+    async def tg_cancel_handler(ctx: ExtensionContext) -> Any:
+        async with anyio.create_task_group() as tg:
+            tg.cancel_scope.cancel()
+            await ctx.eval_child(0)
+        return "tg-done"
+
+    async def tg_inner_handler(ctx: ExtensionContext) -> Any:
+        tg_cancelled.append(ctx.is_cancelled())
+        return "tg-inner"
+
+    rt_tg = Runtime(
+        extensions={"tg_outer": tg_cancel_handler, "tg_inner": tg_inner_handler}
+    )
+    assert await rt_tg.arun(ext("tg_outer", "o", children=[ext("tg_inner", "i")])) == (
+        "tg-done"
+    )
+    assert tg_cancelled == [True]
+
+    # Calling captured ctx.is_cancelled() outside an event loop returns False safely
+    sync_ctx_result: list[bool] = []
+
+    def _check_outside_loop() -> None:
+        sync_ctx_result.append(captured_ctx[0].is_cancelled())
+
+    await anyio.to_thread.run_sync(_check_outside_loop)
+    assert sync_ctx_result == [False]

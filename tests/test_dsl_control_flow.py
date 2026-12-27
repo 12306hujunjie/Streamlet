@@ -920,3 +920,83 @@ def test_each_and_route_first_class_combinators() -> None:
         route({})
     with pytest.raises(WiringError, match="expects a Mapping"):
         route(123)  # type: ignore[arg-type]
+
+
+def test_entry_catch_par_loop_discard_zero_free_param_handlers() -> None:
+    from streamlet.compiler import PipeMode
+
+    @node
+    def fail_entry(x: int) -> int:
+        raise ValueError(f"boom:{x}")
+
+    @node
+    def fail_kw(err: int) -> int:
+        raise ValueError(f"boom-kw:{err}")
+
+    @node
+    def fb_zero() -> str:
+        return "zero-fallback"
+
+    @node
+    def fb_backup() -> str:
+        return "backup-fallback"
+
+    @node
+    def fb_err_only(err: ErrorRecord) -> str:
+        return f"err:{err.message}"
+
+    @node
+    def fb_err_kwonly(*, err: ErrorRecord) -> str:
+        return f"kwonly:{err.message}"
+
+    @node
+    def fb_err_posonly(err: ErrorRecord, /) -> str:
+        return f"posonly:{err.message}"
+
+    @node
+    def fb_with_varargs(*args: Any) -> tuple[Any, ...]:
+        return args
+
+    @node
+    def fb_with_varkw(**kwargs: Any) -> dict[str, Any]:
+        return kwargs
+
+    @node
+    def inc(x: int) -> int:
+        return x + 1
+
+    @node
+    def fmt(text: str) -> str:
+        return f"[{text}]"
+
+    # Entry Catch with zero-arg and fully-bound Error handlers
+    assert (fail_entry | fb_zero).run(5) == "zero-fallback"
+    assert (fail_entry | fb_err_only(err=Error)).run(5) == "err:boom:5"
+    assert (fail_entry | fb_err_only(err=Error)).run(x=5) == "err:boom:5"
+    assert (fail_kw | fb_err_only(err=Error)).run(err=5) == "err:boom-kw:5"
+    assert (fail_entry | fb_err_kwonly(err=Error)).run(5) == "kwonly:boom:5"
+    assert (fail_entry | fb_err_posonly(Error)).run(5) == "posonly:boom:5"
+
+    # Chained entry Catch: fb_zero must succeed instead of failing into fb_backup
+    assert (fail_entry | fb_zero | fb_backup).run(5) == "zero-fallback"
+
+    # Catch handlers with *args / **kwargs still receive entry args/kwargs
+    assert (fail_entry | fb_with_varargs).run(5) == (5,)
+    assert (fail_entry | fb_with_varkw).run(x=5) == {"x": 5}
+
+    # Loop iter 0 and iter 1+ behave identically with entry Catch + zero-arg handler
+    loop_flow = loop(fail_entry | fb_zero, max_steps=3)
+    assert loop_flow.run(1) == "zero-fallback"
+
+    # Entry Par with zero-arg branch and chained zero-arg >> fmt branch
+    par_flow = par(inc, fb_zero)
+    assert PipeMode.DISCARD in par_flow.compile().pipe_modes.values()
+    assert par_flow.run(5) == (6, "zero-fallback")
+    assert par(inc, fb_zero >> fmt).run(5) == (6, "[zero-fallback]")
+
+    # Direct single-node entry and safe() still strictly reject extra entry arguments
+    with pytest.raises(InputValidationError, match="Binding failed"):
+        fb_zero.run(5)
+    safe_bad = safe(fb_zero).run(5)
+    assert not safe_bad.ok and safe_bad.error is not None
+    assert safe_bad.error.matches(InputValidationError)

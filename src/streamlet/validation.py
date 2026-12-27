@@ -22,6 +22,7 @@ from typing import (
     Final,
     ForwardRef,
     Protocol,
+    TypeAlias,
     get_args,
     get_origin,
     get_type_hints,
@@ -60,10 +61,11 @@ _DEFAULT_ADAPTER_CONFIG: Final[ConfigDict] = ConfigDict(arbitrary_types_allowed=
 _TYPING_SELF: Final[Any] = getattr(typing, "Self", None)
 _WARNED_UNRESOLVABLE: OrderedDict[tuple[str, str], None] = OrderedDict()
 _WARNED_LOCK: Final[threading.Lock] = threading.Lock()
-_REFLECTION_CACHE: OrderedDict[
-    int, tuple[weakref.ref[Any], inspect.Signature, Mapping[str, Any]]
-] = OrderedDict()
-_REFLECTION_LOCK: Final[threading.Lock] = threading.Lock()
+_ReflectionEntry: TypeAlias = tuple[
+    weakref.ref[Any], inspect.Signature, Mapping[str, Any]
+]
+_REFLECTION_CACHE: OrderedDict[int, _ReflectionEntry] = OrderedDict()
+_REFLECTION_LOCK: Final = threading.RLock()
 
 
 class _UnresolvableMarker:
@@ -204,7 +206,9 @@ def clear_adapter_cache() -> None:
     with _WARNED_LOCK:
         _WARNED_UNRESOLVABLE.clear()
     with _REFLECTION_LOCK:
+        stale = list(_REFLECTION_CACHE.values())
         _REFLECTION_CACHE.clear()
+    stale.clear()
 
 
 def _has_explicit_signature(obj: Any) -> bool:
@@ -287,55 +291,69 @@ def _candidate_owner_class(candidate: Any) -> type[Any] | None:
     return None
 
 
-def _member_matches_fn(attr: Any, raw_fn: Any) -> bool:
+def _member_matches_fn(attr: Any, raw_fn: Any, *, unwrap: bool) -> bool:
     if attr is raw_fn:
         return True
     if isinstance(attr, (classmethod, staticmethod)):
         inner = attr.__func__
-        return inner is raw_fn or _unwrap_callable(inner) is raw_fn
-    if isinstance(attr, property):
-        return any(
-            acc is raw_fn or (acc is not None and _unwrap_callable(acc) is raw_fn)
-            for acc in (attr.fget, attr.fset, attr.fdel)
-        )
-    return inspect.isfunction(attr) and _unwrap_callable(attr) is raw_fn
+        return inner is raw_fn or (unwrap and _unwrap_callable(inner) is raw_fn)
+    return unwrap and inspect.isfunction(attr) and _unwrap_callable(attr) is raw_fn
 
 
-def _defining_class(owner: type[Any], raw_fn: Any) -> type[Any]:
+def _defining_class(owner: type[Any], raw_fn: Any) -> type[Any] | None:
     if isinstance(raw_fn, type) and raw_fn in owner.__mro__:
         return raw_fn
-    for cls in owner.__mro__:
-        if any(_member_matches_fn(val, raw_fn) for val in cls.__dict__.values()):
-            return cls
-    raw_qual = getattr(raw_fn, "__qualname__", None)
-    raw_mod = getattr(raw_fn, "__module__", None)
-    if isinstance(raw_qual, str):
+    for unwrap in (False, True):
         for cls in owner.__mro__:
-            if cls.__module__ == raw_mod and raw_qual.startswith(
-                f"{cls.__qualname__}."
+            if any(
+                _member_matches_fn(val, raw_fn, unwrap=unwrap)
+                for val in cls.__dict__.values()
             ):
                 return cls
-    return owner
+    return None
 
 
-def _extract_type_params(fn: Any, unwrapped: Any, target: Any) -> dict[str, Any] | None:
-    params: dict[str, Any] = {}
+def _resolve_module_classes(
+    parts: list[str], namespace: dict[str, Any]
+) -> tuple[type[Any], ...]:
+    current: Any = namespace
+    classes: list[type[Any]] = []
+    for name in parts:
+        current = (
+            current.get(name) if current is namespace else getattr(current, name, None)
+        )
+        if not isinstance(current, type):
+            return ()
+        classes.append(current)
+    return tuple(classes)
+
+
+def _enclosing_classes(raw_fn: Any, owner: type[Any] | None) -> tuple[type[Any], ...]:
+    qualname = getattr(raw_fn, "__qualname__", None)
+    if isinstance(qualname, str):
+        parts = qualname.split(".")[:-1]
+        if not parts:
+            return ()
+        if "<locals>" not in parts:
+            namespace = _extract_globals(raw_fn)
+            if namespace is not None:
+                resolved = _resolve_module_classes(parts, namespace)
+                if resolved:
+                    return resolved
+    if owner is None:
+        return ()
+    definer = _defining_class(owner, raw_fn)
+    return (definer,) if definer is not None else ()
+
+
+def _extract_type_params(target: Any, owner: type[Any] | None) -> dict[str, Any] | None:
     raw_fn = getattr(target, "__func__", target)
-    seen_definers: set[type[Any]] = set()
-    for candidate in (fn, unwrapped, target):
-        owner = _candidate_owner_class(candidate)
-        if owner is None:
-            continue
-        definer = _defining_class(owner, raw_fn)
-        if definer in seen_definers:
-            continue
-        seen_definers.add(definer)
-        for cls in reversed(definer.__mro__):
-            for tp in getattr(cls, "__type_params__", ()):
-                params[tp.__name__] = tp
-    for obj in (fn, unwrapped, target, raw_fn):
-        for tp in getattr(obj, "__type_params__", ()):
+    params: dict[str, Any] = {}
+    for cls in _enclosing_classes(raw_fn, owner):
+        for tp in getattr(cls, "__type_params__", ()):
             params[tp.__name__] = tp
+    for tp in getattr(raw_fn, "__type_params__", ()):
+        params[tp.__name__] = tp
     return params or None
 
 
@@ -471,7 +489,15 @@ def _resolve_hints(
     target = _hint_target(unwrapped)
     if target is None:
         return {}
-    localns = _extract_type_params(fn, unwrapped, target)
+    owner_cls = next(
+        (
+            owner
+            for candidate in (target, unwrapped, fn)
+            if (owner := _candidate_owner_class(candidate)) is not None
+        ),
+        None,
+    )
+    localns = _extract_type_params(target, owner_cls)
     raw_hints: Mapping[str, Any] = {}
     if not (
         _has_explicit_signature(target)
@@ -490,14 +516,6 @@ def _resolve_hints(
         and getattr(unwrapped, "__init__", None) is not object.__init__
     ):
         resolved.pop("return", None)
-    owner_cls = next(
-        (
-            owner
-            for candidate in (target, unwrapped, fn)
-            if (owner := _candidate_owner_class(candidate)) is not None
-        ),
-        None,
-    )
     if owner_cls is not None:
         resolved = {
             name: _substitute_self(ann, owner_cls) for name, ann in resolved.items()
@@ -521,21 +539,26 @@ def _get_callable_schema(
     if _UNRESOLVABLE not in hints.values():
 
         def _evict(dead_ref: weakref.ref[Any], key: int = fn_id) -> None:
+            dropped: _ReflectionEntry | None = None
             with _REFLECTION_LOCK:
                 current = _REFLECTION_CACHE.get(key)
                 if current is not None and current[0] is dead_ref:
-                    _REFLECTION_CACHE.pop(key, None)
+                    dropped = _REFLECTION_CACHE.pop(key, None)
+            del dropped
 
         try:
             ref = weakref.ref(fn, _evict)
         except TypeError:
             pass
         else:
+            evicted: list[_ReflectionEntry | None] = []
             with _REFLECTION_LOCK:
+                evicted.append(_REFLECTION_CACHE.pop(fn_id, None))
                 _REFLECTION_CACHE[fn_id] = (ref, signature, hints)
-                _REFLECTION_CACHE.move_to_end(fn_id)
                 while len(_REFLECTION_CACHE) > _REFLECTION_CACHE_SIZE:
-                    _REFLECTION_CACHE.popitem(last=False)
+                    _, oldest = _REFLECTION_CACHE.popitem(last=False)
+                    evicted.append(oldest)
+            evicted.clear()
     return signature, hints
 
 

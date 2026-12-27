@@ -256,6 +256,69 @@ def test_reflection_cache_bounded_lru_evicts_transitive_reference_cycles() -> No
     assert all(ref() is None for ref in refs)
 
 
+def test_reflection_lock_reentrant_under_aggressive_cyclic_gc() -> None:
+    clear_adapter_cache()
+    rt = Runtime()
+    old_thresholds = gc.get_threshold()
+    try:
+        gc.set_threshold(1, 1, 1)
+        for idx in range(60):
+
+            class CyclicCallable:
+                peer: Any = None
+                offset: int = idx
+
+                def __call__(self, x: int) -> int:
+                    return x + self.offset
+
+            inst = CyclicCallable()
+            CyclicCallable.peer = inst
+            inst.peer = CyclicCallable
+            assert rt.run(node(name=f"cyc_{idx}")(inst), "1") == 1 + idx
+    finally:
+        gc.set_threshold(*old_thresholds)
+        clear_adapter_cache()
+
+
+def test_reflection_lock_no_deadlock_on_sync_refcount_eviction() -> None:
+    clear_adapter_cache()
+    rt = Runtime()
+
+    def _register_held_pair(idx: int) -> tuple[Any, weakref.ref[Any]]:
+        class TargetCallable:
+            def __call__(self, x: int) -> int:
+                return x + 1
+
+        target = TargetCallable()
+        assert rt.run(node(name=f"held_target_{idx}")(target), "1") == 2
+
+        def holder(x: int, _held: Any = target) -> int:
+            return x
+
+        assert rt.run(node(name=f"held_holder_{idx}")(holder), "2") == 2
+        holder.__defaults__ = (None,)
+        return holder, weakref.ref(target)
+
+    holder_clear, target_clear_ref = _register_held_pair(0)
+    assert target_clear_ref() is not None
+    clear_adapter_cache()
+    assert target_clear_ref() is None
+    assert holder_clear(3) == 3
+
+    holder_lru, target_lru_ref = _register_held_pair(1)
+    assert target_lru_ref() is not None
+    keep_alive: list[Any] = [holder_lru]
+    for idx in range(1050):
+
+        def _filler(x: int, _offset: int = idx) -> int:
+            return x + _offset
+
+        keep_alive.append(_filler)
+        assert rt.run(node(name=f"lru_filler_{idx}")(_filler), "1") == 1 + idx
+    assert target_lru_ref() is None
+    clear_adapter_cache()
+
+
 def test_default_self_healing_output_retry_and_hard_input_error() -> None:
     attempts = 0
 
@@ -883,6 +946,102 @@ make_node = node(name="sub_make")(StrBox.make)
         rt.run(ns["wrap_node"], "bad")
     with pytest.raises(InputValidationError):
         rt.run(ns["make_node"], "bad")
+
+
+def test_pep695_lexical_scoping_static_nested_shadowing_and_wraps() -> None:
+    if sys.version_info < (3, 12):
+        pytest.skip("PEP 695 syntax requires Python 3.12+")
+
+    source = """\
+from __future__ import annotations
+import functools
+from typing import Any
+from streamlet import node
+
+ShadowedParam = str
+
+class Box[T: int]:
+    @staticmethod
+    def static_id(x: T) -> T:
+        return x
+    def unbound_id(self, x: T) -> T:
+        return x
+
+class Outer[T: int]:
+    class Inner[U: str]:
+        def use_both(self, x: T, y: U) -> tuple[T, U]:
+            return x, y
+
+class ParentPEP[ShadowedParam: int]:
+    def parent_fn(self, x: ShadowedParam) -> ShadowedParam:
+        return x
+
+class ChildPEP[U: float](ParentPEP[int]):
+    def child_fn(self, x: ShadowedParam) -> ShadowedParam:
+        return x
+
+class Base[T: int]:
+    def m(self, x: T) -> T:
+        return x
+
+class Sub[T: float](Base[int]):
+    @functools.wraps(Base.m)
+    def m(self, *args: Any, **kwargs: Any) -> Any:
+        return Base.m(self, *args, **kwargs)
+
+def make_local_cases() -> tuple[Any, Any]:
+    class LocalParent[ShadowedParam: int]:
+        pass
+    class LocalChild[U: float](LocalParent[int]):
+        def child_fn(self, x: ShadowedParam) -> ShadowedParam:
+            return x
+    class LocalBase[T: int]:
+        def m(self, x: T) -> T:
+            return x
+    class LocalSub[T: float](LocalBase[int]):
+        @functools.wraps(LocalBase.m)
+        def m(self, *args: Any, **kwargs: Any) -> Any:
+            return LocalBase.m(self, *args, **kwargs)
+    return (
+        node(name="local_child")(LocalChild().child_fn),
+        node(name="local_sub_m")(LocalSub().m),
+    )
+
+static_node = node(name="box_static")(Box.static_id)
+unbound_node = node(name="box_unbound")(Box.unbound_id)
+box_inst = Box()
+nested_node = node(name="nested_both")(Outer.Inner().use_both)
+child_node = node(name="child_shadow")(ChildPEP().child_fn)
+sub_wraps_node = node(name="sub_wraps")(Sub().m)
+local_child_node, local_sub_node = make_local_cases()
+"""
+    ns: dict[str, Any] = {}
+    exec(compile(source, "<pep695_lexical_test>", "exec"), ns)
+
+    rt = Runtime()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert rt.run(ns["static_node"], 5) == 5
+        assert rt.run(ns["unbound_node"], ns["box_inst"], 6) == 6
+        assert rt.run(ns["nested_node"], 3, "ok") == (3, "ok")
+        assert rt.run(ns["child_node"], "hello") == "hello"
+        assert rt.run(ns["sub_wraps_node"], 3) == 3
+        assert rt.run(ns["local_child_node"], "hi") == "hi"
+        assert rt.run(ns["local_sub_node"], 4) == 4
+    assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
+
+    for bad_node, bad_args in (
+        (ns["static_node"], (5.5,)),
+        (ns["unbound_node"], (ns["box_inst"], 5.5)),
+        (ns["nested_node"], (3.5, "ok")),
+        (ns["nested_node"], (3, 123)),
+        (ns["child_node"], (123,)),
+        (ns["sub_wraps_node"], (3.5,)),
+        (ns["local_child_node"], (123,)),
+        (ns["local_sub_node"], (3.5,)),
+    ):
+        with pytest.raises(InputValidationError):
+            rt.run(bad_node, *bad_args)
 
 
 async def test_typing_self_on_classmethod_bound_wrapped_and_partial_callables() -> None:

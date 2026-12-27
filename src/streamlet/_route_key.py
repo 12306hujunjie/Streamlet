@@ -12,13 +12,15 @@ from enum import Enum
 from typing import Any
 
 
-def _qualified_name(obj: Any) -> str:
+def qualified_name(obj: Any) -> str:
+    """Return a deterministic ``module.qualname`` string for ``obj`` or its type."""
     module = getattr(obj, "__module__", None) or type(obj).__module__
     qualname = getattr(obj, "__qualname__", None) or type(obj).__qualname__
     return f"{module}.{qualname}"
 
 
-def _encode_json(payload: Any) -> str:
+def encode_json(payload: Any) -> str:
+    """Serialize ``payload`` into compact deterministic UTF-8 JSON text."""
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -186,7 +188,7 @@ def _encode_route_scalar(key: Any) -> tuple[Any, str] | None:
 
 def _encode_route_enum(key: Enum, active: frozenset[int]) -> tuple[Any, str]:
     val_canon, val_label = _encode_route_key(key.value, active)
-    canon = ["Enum", _qualified_name(type(key)), key.name, val_canon]
+    canon = ["Enum", qualified_name(type(key)), key.name, val_canon]
     label = (
         f"{type(key).__name__}.{key.name}"
         if key.name
@@ -199,7 +201,7 @@ def _encode_route_sequence(
     key: tuple[Any, ...] | list[Any], active: frozenset[int]
 ) -> tuple[Any, str]:
     pairs = [_encode_route_key(item, active) for item in key]
-    canon = [_qualified_name(type(key)), [c for c, _ in pairs]]
+    canon = [qualified_name(type(key)), [c for c, _ in pairs]]
     labels = [lbl for _, lbl in pairs]
     if isinstance(key, tuple):
         label = f"({labels[0]},)" if len(labels) == 1 else f"({', '.join(labels)})"
@@ -212,11 +214,11 @@ def _encode_route_set(
     key: set[Any] | frozenset[Any], active: frozenset[int]
 ) -> tuple[Any, str]:
     encoded = [
-        (_encode_json(c), c, lbl)
+        (encode_json(c), c, lbl)
         for c, lbl in (_encode_route_key(item, active) for item in key)
     ]
     encoded.sort(key=lambda item: item[0])
-    canon = [_qualified_name(type(key)), [c for _, c, _ in encoded]]
+    canon = [qualified_name(type(key)), [c for _, c, _ in encoded]]
     body = ", ".join(lbl for _, _, lbl in encoded)
     if isinstance(key, frozenset):
         label = f"frozenset({{{body}}})" if body else "frozenset()"
@@ -232,9 +234,9 @@ def _encode_route_mapping(
     for k, v in key.items():
         kc, kl = _encode_route_key(k, active)
         vc, vl = _encode_route_key(v, active)
-        entries.append(((_encode_json(kc), _encode_json(vc)), [kc, vc], f"{kl}: {vl}"))
+        entries.append(((encode_json(kc), encode_json(vc)), [kc, vc], f"{kl}: {vl}"))
     entries.sort(key=lambda item: item[0])
-    canon = [_qualified_name(type(key)), [pair for _, pair, _ in entries]]
+    canon = [qualified_name(type(key)), [pair for _, pair, _ in entries]]
     body = ", ".join(lbl for _, _, lbl in entries)
     label = f"{{{body}}}" if type(key) is dict else f"{type(key).__name__}({{{body}}})"
     return canon, label
@@ -247,7 +249,7 @@ def _encode_route_dataclass(key: Any, active: frozenset[int]) -> tuple[Any, str]
     ]
     canon = [
         "dataclass",
-        _qualified_name(type(key)),
+        qualified_name(type(key)),
         [[name, c] for name, (c, _) in field_items],
     ]
     body = ", ".join(f"{name}={lbl}" for name, (_, lbl) in field_items)
@@ -273,15 +275,15 @@ def _encode_route_key(key: Any, active: frozenset[int]) -> tuple[Any, str]:
     if scalar is not None:
         return scalar
     if inspect.isfunction(key) or inspect.ismethod(key) or isinstance(key, type):
-        qname = _qualified_name(key)
-        return ["callable", _qualified_name(type(key)), qname], qname
+        qname = qualified_name(key)
+        return ["callable", qualified_name(type(key)), qname], qname
     obj_id = id(key)
     if obj_id in active:
-        return ["cycle", _qualified_name(type(key))], "<cycle>"
+        return ["cycle", qualified_name(type(key))], "<cycle>"
     compound = _encode_route_compound(key, active | {obj_id})
     if compound is not None:
         return compound
-    return [_qualified_name(type(key)), repr(key)], repr(key)
+    return [qualified_name(type(key)), repr(key)], repr(key)
 
 
 def canonical_route_key(key: Any) -> Any:

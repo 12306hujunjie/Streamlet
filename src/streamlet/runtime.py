@@ -302,28 +302,28 @@ class Runtime:
     def with_(
         self,
         *,
-        default_executor: spi.Executor | None | EllipsisType = ...,
-        executors: Sequence[spi.Executor] | EllipsisType = ...,
-        middlewares: Sequence[spi.Middleware] | EllipsisType = ...,
-        resources: Mapping[str, Any] | None | EllipsisType = ...,
-        extensions: Mapping[str, spi.ExtensionHandler] | None | EllipsisType = ...,
         concurrency: int | None | EllipsisType = ...,
-        strict_tags: bool | EllipsisType = ...,
+        resources: Mapping[str, Any] | None | EllipsisType = ...,
         validate: bool | EllipsisType = ...,
+        middlewares: Sequence[spi.Middleware] | EllipsisType = ...,
+        executors: Sequence[spi.Executor] | EllipsisType = ...,
+        default_executor: spi.Executor | None | EllipsisType = ...,
+        strict_tags: bool | EllipsisType = ...,
+        extensions: Mapping[str, spi.ExtensionHandler] | None | EllipsisType = ...,
     ) -> Runtime: ...
 
     def with_(
         self,
         *,
         runner: spi.FlowRunner | EllipsisType = ...,
-        default_executor: spi.Executor | None | EllipsisType = ...,
-        executors: Sequence[spi.Executor] | EllipsisType = ...,
-        middlewares: Sequence[spi.Middleware] | EllipsisType = ...,
-        resources: Mapping[str, Any] | None | EllipsisType = ...,
-        extensions: Mapping[str, spi.ExtensionHandler] | None | EllipsisType = ...,
         concurrency: int | None | EllipsisType = ...,
-        strict_tags: bool | EllipsisType = ...,
+        resources: Mapping[str, Any] | None | EllipsisType = ...,
         validate: bool | EllipsisType = ...,
+        middlewares: Sequence[spi.Middleware] | EllipsisType = ...,
+        executors: Sequence[spi.Executor] | EllipsisType = ...,
+        default_executor: spi.Executor | None | EllipsisType = ...,
+        strict_tags: bool | EllipsisType = ...,
+        extensions: Mapping[str, spi.ExtensionHandler] | None | EllipsisType = ...,
     ) -> Runtime:
         """Derive a new immutable :class:`Runtime` overriding selected options."""
         current_mw = (

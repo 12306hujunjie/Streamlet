@@ -127,6 +127,16 @@ async def check_dsl_inference() -> None:
     assert_type(rt.run(log_void, 1), None)
     assert_type(rt.with_(default_executor=None), Runtime)
 
+    compiled = f_seq.compile()
+    assert_type(compiled, CompiledFlow)
+    assert_type(rt.run(compiled, 1), Any)
+    assert_type(await rt.arun(compiled, 1), Any)
+    assert_type(rt.execute(compiled, args=(1,)), Any)
+    assert_type(await rt.aexecute(compiled, args=(1,)), Any)
+
+
+async def check_combinator_inference() -> None:
+    f_seq = inc >> to_str
     f_named = named("s", inc)
     assert_type(f_named, Flow[int])
 
@@ -189,22 +199,16 @@ async def check_dsl_inference() -> None:
     f_fb = inc | to_str
     assert_type(f_fb, Flow[int | str])
 
-    compiled = f_seq.compile()
-    assert_type(compiled, CompiledFlow)
-    assert_type(rt.run(compiled, 1), Any)
-    assert_type(await rt.arun(compiled, 1), Any)
-    assert_type(rt.execute(compiled, args=(1,)), Any)
-    assert_type(await rt.aexecute(compiled, args=(1,)), Any)
-
     _ = ext("hitl", "wait", pipe_out="single", child_pipe="inherit")
     _ = Error
-    _ = ErrorRecord
+    assert_type(ErrorRecord.from_exception(ValueError("x")), ErrorRecord)
+    assert_type(current_flow().node.remaining_timeout(), float | None)
+    assert_type(current_flow().node.is_cancelled(), bool)
     _ = RetryPolicy(max_duration_s=5.0)
     _ = OutputValidationError("o")
     _ = RoutingError("r")
     _ = StreamletError("x")
     _ = WiringError("w")
-    _ = current_flow
 
 
 class _MyMiddleware:
@@ -294,5 +298,7 @@ def check_negative_type_guards() -> None:
     MermaidCompiler(direction="NOPE")  # type: ignore[arg-type]
     loop(inc, until=lambda v: v.upper())  # type: ignore[attr-defined]
     RetryPolicy(max_duration=1.0)  # type: ignore[call-arg]
+    ErrorRecord.from_exception(ValueError("x"), _seen=frozenset())  # type: ignore[call-arg]
+    Flow("bad")  # type: ignore[arg-type]
     ctx: ExtensionContext = Any  # type: ignore[assignment]
     _ = ctx.flow_deadline_mono  # type: ignore[attr-defined]

@@ -6,7 +6,6 @@ import copy
 import hashlib
 import importlib
 import inspect
-import json
 import secrets
 import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -33,6 +32,8 @@ from streamlet._primitives import (
 from streamlet._route_key import (
     canonical_route_key,
     contains_nan,
+    encode_json,
+    qualified_name,
     route_key_equals,
 )
 from streamlet.exceptions import WiringError
@@ -788,12 +789,6 @@ def _index_targets(expr: Expr, base: StepPath, index: dict[int, list[str]]) -> N
         _index_targets(child, (*base, *segments), index)
 
 
-def _qualified_name(obj: Any) -> str:
-    module = getattr(obj, "__module__", None) or type(obj).__module__
-    qualname = getattr(obj, "__qualname__", None) or type(obj).__qualname__
-    return f"{module}.{qualname}"
-
-
 def _slot_tag(value: Any, ref_index: Mapping[int, list[str]]) -> Any:
     if value is Error:
         return "E"
@@ -803,10 +798,6 @@ def _slot_tag(value: Any, ref_index: Mapping[int, list[str]]) -> Any:
             return ["R", paths]
         return ["R?", type(value.target).__name__]
     return "V"
-
-
-def _encode_digest(payload: Any) -> str:
-    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
 def _digest_bind(expr: Bind, ref_index: Mapping[int, list[str]]) -> list[Any]:
@@ -824,7 +815,7 @@ def _digest_route(expr: Route, _ref_index: Mapping[int, list[str]]) -> list[Any]
 
 def _digest_catch(expr: Catch, _ref_index: Mapping[int, list[str]]) -> list[Any]:
     handlers = [
-        [_qualified_name(exc_type) for exc_type in exc_types]
+        [qualified_name(exc_type) for exc_type in exc_types]
         for exc_types, _ in expr.handlers
     ]
     return ["Catch", len(expr.handlers), handlers, expr.default is not None]
@@ -844,7 +835,7 @@ _DIGEST_BUILDERS: Final[
     Loop: lambda expr, _: [
         "Loop",
         expr.max_steps,
-        _qualified_name(expr.until) if expr.until else None,
+        qualified_name(expr.until) if expr.until else None,
     ],
     Named: lambda expr, _: ["Named", expr.alias],
     ExtExpr: lambda expr, _: [
@@ -863,9 +854,9 @@ def _append_digest_tokens(
     expr: Expr, tokens: list[str], ref_index: Mapping[int, list[str]]
 ) -> None:
     tokens.append("(")
-    tokens.append(_encode_digest(_DIGEST_BUILDERS[type(expr)](expr, ref_index)))
+    tokens.append(encode_json(_DIGEST_BUILDERS[type(expr)](expr, ref_index)))
     for segments, child in iter_children_with_segments(expr):
-        tokens.append(_encode_digest(list(segments)))
+        tokens.append(encode_json(list(segments)))
         _append_digest_tokens(child, tokens, ref_index)
     tokens.append(")")
 

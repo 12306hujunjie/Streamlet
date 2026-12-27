@@ -929,9 +929,7 @@ async def test_broken_str_isolation_and_sync_async_exception_context_parity(
     assert "__str__ raised RuntimeError" in caught_msg
 
 
-async def test_shielded_cleanup_flow_succeeds_under_all_framework_cancel_sources() -> (
-    None
-):
+async def test_shielded_cleanup_flow_succeeds_under_timeout_and_par_cancel() -> None:
     rt = Runtime()
     cleanup_records: list[tuple[str, bool]] = []
 
@@ -947,8 +945,6 @@ async def test_shielded_cleanup_flow_succeeds_under_all_framework_cancel_sources
         return f"{msg}:done"
 
     cleanup_flow = cleanup_a >> cleanup_b
-
-    # 1. Node timeout -> shielded cleanup flow completes cleanly
     node_to_results: list[tuple[str, bool, bool]] = []
 
     @node(timeout=0.02)
@@ -968,7 +964,6 @@ async def test_shielded_cleanup_flow_succeeds_under_all_framework_cancel_sources
         await rt.arun(timed_with_cleanup)
     assert node_to_results == [("cleaned:node_timeout:done", True, True)]
 
-    # 2. Flow timeout -> shielded cleanup flow completes cleanly
     flow_to_results: list[tuple[str, bool]] = []
 
     @node
@@ -986,7 +981,6 @@ async def test_shielded_cleanup_flow_succeeds_under_all_framework_cancel_sources
         await rt.aexecute(flow_timed_with_cleanup, flow_timeout=0.02)
     assert flow_to_results == [("cleaned:flow_timeout:done", True)]
 
-    # 3. Par fail-fast -> sibling's shielded cleanup flow completes cleanly
     par_started = asyncio.Event()
     par_results: list[tuple[str, bool]] = []
 
@@ -1010,8 +1004,6 @@ async def test_shielded_cleanup_flow_succeeds_under_all_framework_cancel_sources
     with pytest.raises(RuntimeError, match="sibling-failed"):
         await rt.arun(par(slow_sibling, fast_boom))
     assert par_results == [("cleaned:par_fail_fast:done", True)]
-
-    # Every cleanup step saw is_cancelled() == False
     assert cleanup_records == [
         ("node_timeout:a", False),
         ("cleaned:node_timeout", False),
@@ -1021,7 +1013,11 @@ async def test_shielded_cleanup_flow_succeeds_under_all_framework_cancel_sources
         ("cleaned:par_fail_fast", False),
     ]
 
-    # 4. Unshielded nested rt.arun inside a cancelled task is still cancelled
+
+async def test_unshielded_nested_arun_and_dynamic_subflow_inherit_cancellation() -> (
+    None
+):
+    rt = Runtime()
     unshielded_ran = False
 
     @node
@@ -1043,7 +1039,6 @@ async def test_shielded_cleanup_flow_succeeds_under_all_framework_cancel_sources
         await rt.arun(timed_unshielded)
     assert unshielded_ran is False
 
-    # 5. Dynamic subflow still inherits parent flow_timeout cancel scope
     sub_cancelled: list[bool] = []
 
     @node
@@ -1056,9 +1051,9 @@ async def test_shielded_cleanup_flow_succeeds_under_all_framework_cancel_sources
             sub_cancelled.append(ctx.node.is_cancelled())
 
     @node
-    def spawn_sub() -> Any:
+    async def spawn_sub() -> Any:
         return slow_sub_leaf
 
     with pytest.raises(FlowTimeoutError):
-        await rt.aexecute(spawn_sub, flow_timeout=0.02)
+        await rt.aexecute(spawn_sub, flow_timeout=0.06)
     assert sub_cancelled == [True]

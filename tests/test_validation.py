@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import functools
+import sys
 import warnings
+from collections.abc import Callable, Generator, Iterable
 from dataclasses import dataclass
 from typing import Annotated, Any, TypedDict
 
 import pytest
+from pydantic import AfterValidator, ConfigDict
+from pydantic_core import PydanticCustomError
+
+if sys.version_info >= (3, 11):
+    from typing import Self as SelfType
+else:
+    from typing_extensions import Self as SelfType
 
 from streamlet import Flow, Node, RetryPolicy, Runtime, node
 from streamlet.exceptions import InputValidationError, OutputValidationError
@@ -29,6 +38,72 @@ class DictSchema(TypedDict):
 @dataclass
 class DataBox:
     x: int
+
+
+class _OpaqueHandle:
+    def __init__(self, tag: str) -> None:
+        self.tag = tag
+
+
+def _require_pos(v: int) -> int:
+    if v <= 0:
+        raise PydanticCustomError("non_pos", "must be > 0, got {val}", {"val": v})
+    return v
+
+
+@dataclass
+class _StdDCWithCustom:
+    handle: _OpaqueHandle
+    count: int
+
+
+@dataclass
+class _StdDCWithCustomErr:
+    handle: _OpaqueHandle
+    count: Annotated[int, AfterValidator(_require_pos)]
+
+
+class _StdTDWithCustom(TypedDict):
+    handle: _OpaqueHandle
+    count: int
+
+
+@dataclass
+class _StrictStdDC:
+    __pydantic_config__ = ConfigDict(arbitrary_types_allowed=False)
+    handle: _OpaqueHandle
+    count: int
+
+
+@dataclass
+class _SelfWidget:
+    value: int
+
+    @classmethod
+    def from_value(cls, value: int) -> SelfType:
+        return cls(value=value)
+
+    @classmethod
+    def maybe_build(cls, value: int | None) -> SelfType | None:
+        return None if value is None else cls(value=value)
+
+    @classmethod
+    def build_many(cls, items: list[int]) -> list[SelfType]:
+        return [cls(value=v) for v in items]
+
+    @classmethod
+    def bad_return(cls, value: int) -> SelfType:
+        return f"wrong:{value}"  # type: ignore[return-value]
+
+    def merge(self, other: SelfType) -> SelfType:
+        return _SelfWidget(value=self.value + other.value)
+
+    def transform(
+        self,
+        fn: Callable[[SelfType], SelfType],
+        other: Annotated[SelfType, "meta"],
+    ) -> tuple[SelfType, SelfType]:
+        return fn(self), other
 
 
 _DEFAULT_BOX = DataBox(1)
@@ -582,3 +657,222 @@ def test_unhashable_annotated_unannotated_param_and_forward_ref() -> None:
         warnings.simplefilter("always")
         assert rt.run(node(name="f_missing")(f_missing), "opaque") == "opaque"
     assert any(issubclass(w.category, RuntimeWarning) for w in caught)
+
+
+def test_pep695_generic_functions_and_callable_classes_with_future_annotations() -> (
+    None
+):
+    if sys.version_info < (3, 12):
+        pytest.skip("PEP 695 syntax requires Python 3.12+")
+
+    source = """\
+from __future__ import annotations
+from streamlet import node
+
+@node
+def identity[T](x: T) -> T:
+    return x
+
+@node
+def bounded[T: int](x: T, scale: int) -> tuple[T, int]:
+    return x, scale
+
+class GenericAdder[T]:
+    def __init__(self, bias: int) -> None:
+        self.bias = bias
+
+    def __call__(self, x: T, count: int) -> tuple[T, int]:
+        return x, count + self.bias
+
+    def combine[U](self, first: T, second: U, step: int) -> tuple[T, U, int]:
+        return first, second, step + self.bias
+
+class SubAdder(GenericAdder[str]):
+    pass
+
+adder_node = node(name="generic_adder")(GenericAdder(10))
+method_node = node(name="generic_method")(SubAdder(5).combine)
+"""
+    ns: dict[str, Any] = {}
+    exec(compile(source, "<pep695_test>", "exec"), ns)
+
+    rt = Runtime()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert rt.run(ns["identity"], "hello") == "hello"
+        assert rt.run(ns["bounded"], "3", "4") == (3, 4)
+        assert rt.run(ns["adder_node"], "tag", "2") == ("tag", 12)
+        assert rt.run(ns["method_node"], "a", "b", "3") == ("a", "b", 8)
+    rt_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert rt_warns == []
+
+    with pytest.raises(InputValidationError):
+        rt.run(ns["bounded"], "not-int", 1)
+    with pytest.raises(InputValidationError):
+        rt.run(ns["adder_node"], "tag", "not-int")
+    with pytest.raises(InputValidationError):
+        rt.run(ns["method_node"], "a", "b", "not-int")
+
+
+def test_typing_self_on_classmethod_and_bound_methods() -> None:
+    rt = Runtime()
+    w = rt.run(node(_SelfWidget.from_value), "7")
+    assert isinstance(w, _SelfWidget) and w.value == 7
+
+    assert rt.run(node(_SelfWidget.maybe_build), None) is None
+    w2 = rt.run(node(_SelfWidget.maybe_build), "9")
+    assert isinstance(w2, _SelfWidget) and w2.value == 9
+
+    many = rt.run(node(_SelfWidget.build_many), ["1", "2"])
+    assert many == [_SelfWidget(1), _SelfWidget(2)]
+
+    merged = rt.run(node(w.merge), {"value": "3"})
+    assert isinstance(merged, _SelfWidget) and merged.value == 10
+
+    pair = rt.run(
+        node(w.transform),
+        lambda item: _SelfWidget(item.value * 2),
+        {"value": "4"},
+    )
+    assert pair == (_SelfWidget(14), _SelfWidget(4))
+
+    with pytest.raises(OutputValidationError) as out_err:
+        rt.run(node(name="bad_cls_ret")(_SelfWidget.bad_return), 1)
+    assert out_err.value.node_name == "bad_cls_ret"
+
+    with pytest.raises(InputValidationError):
+        rt.run(node(w.merge), "not-a-widget")
+
+
+def test_std_dataclass_and_typeddict_with_custom_field_validation_parity() -> None:
+    @node
+    def use_dc(item: _StdDCWithCustom) -> _StdDCWithCustom:
+        return item
+
+    @node
+    def use_dc_list(items: list[_StdDCWithCustom]) -> list[_StdDCWithCustom]:
+        return items
+
+    @node
+    def use_td(item: _StdTDWithCustom) -> _StdTDWithCustom:
+        return item
+
+    @node
+    def use_td_list(items: list[_StdTDWithCustom]) -> list[_StdTDWithCustom]:
+        return items
+
+    rt = Runtime()
+    h = _OpaqueHandle("h1")
+
+    # Bare and list[] coerce and validate identically without mutating user classes
+    dc_out = rt.run(use_dc, {"handle": h, "count": "42"})
+    assert isinstance(dc_out, _StdDCWithCustom) and dc_out.handle is h
+    assert dc_out.count == 42
+    assert not hasattr(_StdDCWithCustom, "__pydantic_config__")
+    assert get_type_adapter(_StdDCWithCustom) is None
+
+    dc_list_out = rt.run(use_dc_list, [{"handle": h, "count": "42"}])
+    assert dc_list_out == [_StdDCWithCustom(handle=h, count=42)]
+
+    td_out = rt.run(use_td, {"handle": h, "count": "7"})
+    assert td_out == {"handle": h, "count": 7}
+    assert not hasattr(_StdTDWithCustom, "__pydantic_config__")
+    assert rt.run(use_td_list, [{"handle": h, "count": "7"}]) == [
+        {"handle": h, "count": 7}
+    ]
+
+    # Annotated stdlib dataclass with custom field also validated cleanly
+    ann_out = validate_value(
+        {"handle": h, "count": "5"}, Annotated[_StdDCWithCustom, "meta"]
+    )
+    assert isinstance(ann_out, _StdDCWithCustom) and ann_out.count == 5
+
+    # Error path strips synthetic leading tuple index '0'
+    with pytest.raises(InputValidationError) as dc_err:
+        rt.run(use_dc, {"handle": h, "count": "bad-int"})
+    assert "count" in str(dc_err.value)
+    assert "0.count" not in str(dc_err.value)
+
+    with pytest.raises(InputValidationError) as td_err:
+        rt.run(use_td, {"handle": h, "count": "bad-int"})
+    assert "count" in str(td_err.value)
+    assert "0.count" not in str(td_err.value)
+
+    # Custom PydanticCustomError code also strips leading 0 cleanly
+    with pytest.raises(InputValidationError) as custom_err:
+        validate_value({"handle": h, "count": -3}, _StdDCWithCustomErr)
+    assert "must be > 0, got -3" in str(custom_err.value)
+    assert "0.count" not in str(custom_err.value)
+
+    # Explicit __pydantic_config__ is respected (not bypassed by tuple proxy)
+    raw = _StrictStdDC(handle=h, count="ignored")  # type: ignore[arg-type]
+    assert validate_value(raw, _StrictStdDC) is raw
+
+
+def test_lazy_validator_iterator_translates_errors_and_preserves_laziness() -> None:
+    # 1. Input Iterable[int] stays lazy and translates bad item to InputValidationError
+    produced: list[Any] = []
+
+    def bad_source() -> Generator[Any, None, None]:
+        produced.append(1)
+        yield "1"
+        produced.append("bad")
+        yield "bad"
+        produced.append(3)
+        yield 3
+
+    @node
+    def consume_iter(items: Iterable[int]) -> list[int]:
+        out: list[int] = []
+        for item in items:
+            out.append(item)
+        return out
+
+    rt = Runtime()
+    with pytest.raises(InputValidationError) as in_err:
+        rt.run(consume_iter, bad_source())
+    assert in_err.value.node_name == "consume_iter"
+    assert "consume_iter(items)" in str(in_err.value)
+    assert produced == [1, "bad"]
+
+    # 2. Output Iterable[int] / Generator[int, None, None] stays lazy and raises
+    #    OutputValidationError during consumption (never raw pydantic ValidationError)
+    out_produced: list[Any] = []
+
+    @node
+    def stream_ints() -> Iterable[int]:
+        def _gen() -> Generator[Any, None, None]:
+            out_produced.append(10)
+            yield "10"
+            out_produced.append("oops")
+            yield "oops"
+
+        return _gen()
+
+    @node
+    def stream_gen() -> Generator[int, None, None]:
+        def _gen() -> Generator[Any, None, None]:
+            yield "20"
+            yield "bad-gen"
+
+        return _gen()
+
+    it = iter(rt.run(stream_ints))
+    assert out_produced == []
+    assert "ValidatorIterator" in repr(it)
+    assert next(it) == 10
+    assert out_produced == [10]
+    with pytest.raises(OutputValidationError) as out_err:
+        next(it)
+    assert out_err.value.node_name == "stream_ints"
+    assert "stream_ints -> return" in str(out_err.value)
+
+    gen_it = rt.run(stream_gen)
+    assert next(gen_it) == 20
+    with pytest.raises(OutputValidationError) as gen_err:
+        next(gen_it)
+    assert gen_err.value.node_name == "stream_gen"
+
+    # 3. PydanticValidationMiddleware rejects non-bool validate_outputs
+    with pytest.raises(TypeError, match="validate_outputs must be a bool"):
+        PydanticValidationMiddleware(validate_outputs="false")  # type: ignore[arg-type]

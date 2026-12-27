@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections.abc import Sequence
 from dataclasses import replace
-from typing import Any
+from typing import Any, NoReturn
 
 import anyio
 import anyio.lowlevel
@@ -14,9 +15,11 @@ import anyio.lowlevel
 from streamlet import spi
 from streamlet._concurrency import (
     _ACTIVE_CANCEL_SCOPES,
+    _FLOW_TIMEOUT_CTX,
     _AttemptCancelEvent,
     _build_flow_timeout_error,
     _check_not_cancelled,
+    _has_inner_scope_cancelled,
     _with_cancel_scope,
 )
 from streamlet._primitives import safe_str, validate_bool, validate_positive_finite
@@ -53,15 +56,76 @@ def _build_timeout_error(call: spi.NodeCall, timeout_s: float) -> Exception:
     )
 
 
-def _signal_timeout_error(
-    call: spi.NodeCall, attempt_call: spi.NodeCall, timeout_s: float
-) -> Exception:
-    err = _build_timeout_error(attempt_call, timeout_s)
-    if isinstance(err, FlowTimeoutError) and isinstance(
-        call.cancel_event, _AttemptCancelEvent
+def _latch_cancel_event(
+    cancel_event: threading.Event | None, *, force: bool = False
+) -> None:
+    if isinstance(cancel_event, _AttemptCancelEvent) and (
+        force or cancel_event.is_per_attempt
     ):
-        call.cancel_event.set()
-    return err
+        cancel_event.set()
+
+
+def _resolve_timeout_budget(
+    call: spi.NodeCall, now: float
+) -> tuple[float, float] | None:
+    req_timeout = (
+        validate_positive_finite("timeout_s", call.timeout_s)
+        if call.timeout_s is not None
+        else None
+    )
+    best_timeout: float | None = req_timeout
+    best_deadline: float | None = now + req_timeout if req_timeout is not None else None
+    for deadline in (call._deadline_mono, call._flow_deadline_mono):
+        if deadline is None:
+            continue
+        rem = deadline - now
+        if best_timeout is None or rem < best_timeout:
+            best_timeout = rem
+            best_deadline = deadline
+    if best_timeout is None or best_deadline is None:
+        return None
+    return best_timeout, best_deadline
+
+
+async def _yield_if_externally_cancelled(err: Exception) -> None:
+    flow_ctx = _FLOW_TIMEOUT_CTX.get()
+    if (
+        not isinstance(err, FlowTimeoutError)
+        or flow_ctx is None
+        or flow_ctx.scope is None
+        or not flow_ctx.scope.cancel_called
+        or _has_inner_scope_cancelled(flow_ctx.scope)
+    ):
+        await anyio.lowlevel.checkpoint()
+
+
+async def _raise_timeout_error(
+    call: spi.NodeCall,
+    attempt_call: spi.NodeCall,
+    timeout_s: float,
+    cause: BaseException | None = None,
+) -> NoReturn:
+    err = _build_timeout_error(attempt_call, timeout_s)
+    await _yield_if_externally_cancelled(err)
+    _latch_cancel_event(call.cancel_event, force=isinstance(err, FlowTimeoutError))
+    if cause is None:
+        raise err
+    raise err from cause
+
+
+def _is_active_flow_timeout(call: spi.NodeCall) -> bool:
+    if call._flow_deadline_mono is None:
+        return False
+    flow_ctx = _FLOW_TIMEOUT_CTX.get()
+    if (
+        flow_ctx is None
+        or flow_ctx.scope is None
+        or not flow_ctx.scope.cancel_called
+        or _has_inner_scope_cancelled(flow_ctx.scope)
+    ):
+        return False
+    flow_ctx.record_node(call.spec.name)
+    return True
 
 
 class TimeoutMiddleware:
@@ -69,9 +133,14 @@ class TimeoutMiddleware:
 
     async def __call__(self, call: spi.NodeCall, call_next: spi.NextCall) -> Any:
         """Apply ``call.timeout_s`` via ``anyio.fail_after`` and ``cancel_event``."""
-        if call.timeout_s is None:
+        budget = _resolve_timeout_budget(call, time.monotonic())
+        if budget is None:
             return await call_next(call)
-        timeout_s = validate_positive_finite("timeout_s", call.timeout_s)
+        effective_timeout, effective_deadline = budget
+        if effective_timeout <= 0.0:
+            expired_call = replace(call, _deadline_mono=effective_deadline)
+            reported = call.timeout_s if call.timeout_s is not None else 0.0
+            await _raise_timeout_error(call, expired_call, reported)
         attempt_event = _AttemptCancelEvent(
             parent=call.cancel_event,
             scopes=_ACTIVE_CANCEL_SCOPES.get(),
@@ -79,35 +148,35 @@ class TimeoutMiddleware:
         )
         attempt_call = replace(
             call,
+            timeout_s=effective_timeout,
             cancel_event=attempt_event,
-            _deadline_mono=time.monotonic() + timeout_s,
+            _deadline_mono=effective_deadline,
         )
         try:
-            with anyio.fail_after(timeout_s) as scope, _with_cancel_scope(scope):
+            with (
+                anyio.fail_after(effective_timeout) as scope,
+                _with_cancel_scope(scope),
+            ):
                 attempt_event.attach_scope(scope)
                 result = await call_next(attempt_call)
         except FlowTimeoutError:
+            attempt_event.set()
+            _latch_cancel_event(call.cancel_event, force=True)
             raise
         except TimeoutError as exc:
             if not scope.cancelled_caught and not scope.cancel_called:
                 raise
             attempt_event.set()
-            await anyio.lowlevel.checkpoint()
-            raise _signal_timeout_error(call, attempt_call, timeout_s) from exc
+            await _raise_timeout_error(call, attempt_call, effective_timeout, exc)
         except anyio.get_cancelled_exc_class():
             attempt_event.set()
-            if (
-                isinstance(call.cancel_event, _AttemptCancelEvent)
-                and call.cancel_event.is_per_attempt
-            ):
-                call.cancel_event.set()
+            _latch_cancel_event(call.cancel_event, force=_is_active_flow_timeout(call))
             raise
         finally:
             attempt_event.mark_finished()
         if scope.cancel_called:
             attempt_event.set()
-            await anyio.lowlevel.checkpoint()
-            raise _signal_timeout_error(call, attempt_call, timeout_s)
+            await _raise_timeout_error(call, attempt_call, effective_timeout)
         return result
 
 

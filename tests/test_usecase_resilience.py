@@ -24,6 +24,8 @@ from streamlet import (
     StreamletError,
     WiringError,
     current_flow,
+    each,
+    loop,
     node,
     par,
     safe,
@@ -1102,3 +1104,185 @@ async def test_flow_timeout_during_retry_backoff_preserves_node_name() -> None:
     assert ft_tm.value.node_name == "retrying_node"
     assert "during retry backoff" in str(ft_tm.value)
     assert not isinstance(ft_tm.value.__cause__, FlowTimeoutError)
+
+
+async def test_flow_timeout_attribution_across_combinators_and_pre_expired_mw() -> None:
+    @node(name="slow_single")
+    async def slow_single() -> str:
+        await anyio.sleep(5.0)
+        return "never"
+
+    rt = Runtime()
+    for _ in range(5):
+        with pytest.raises(FlowTimeoutError) as single_err:
+            await rt.aexecute(slow_single, flow_timeout=0.02)
+        assert single_err.value.node_name == "slow_single"
+        assert single_err.value.timeout_seconds == 0.02
+
+    with pytest.raises(FlowTimeoutError) as bare_err:
+        await Runtime(middlewares=()).aexecute(slow_single, flow_timeout=0.02)
+    assert bare_err.value.node_name == "slow_single"
+
+    # Pre-expired flow budget at TimeoutMiddleware latches cancel and preserves node
+    attempt_cancelled: list[bool] = []
+
+    class SlowAttemptMW:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            deadline = time.monotonic() + 0.03
+            while time.monotonic() < deadline:
+                pass
+            try:
+                return await call_next(call)
+            finally:
+                attempt_cancelled.append(call.is_cancelled())
+
+    rt_pre = Runtime(middlewares=default_middlewares(attempt=[SlowAttemptMW()]))
+    with pytest.raises(FlowTimeoutError) as pre_err:
+        await rt_pre.aexecute(slow_single, flow_timeout=0.015)
+    assert pre_err.value.node_name == "slow_single"
+    assert attempt_cancelled == [True]
+
+    # Catch, Safe, Loop, and dynamic subflow preserve exact executing node_name
+    fallback_ran = False
+
+    @node
+    def fallback() -> str:
+        nonlocal fallback_ran
+        fallback_ran = True
+        return "fallback"
+
+    @node
+    def fast_step(x: int) -> int:
+        return x + 1
+
+    @node(name="slow_loop_leaf")
+    async def slow_loop_leaf(x: int) -> int:
+        await anyio.sleep(5.0)
+        return x
+
+    @node(name="slow_sub_leaf")
+    async def slow_sub_leaf() -> str:
+        await anyio.sleep(5.0)
+        return "never"
+
+    @node
+    def spawn_sub() -> Any:
+        return slow_sub_leaf
+
+    with pytest.raises(FlowTimeoutError) as catch_err:
+        await rt.aexecute(slow_single | fallback, flow_timeout=0.02)
+    assert catch_err.value.node_name == "slow_single"
+    assert fallback_ran is False
+
+    with pytest.raises(FlowTimeoutError) as safe_err:
+        await rt.aexecute(safe(slow_single), flow_timeout=0.02)
+    assert safe_err.value.node_name == "slow_single"
+
+    with pytest.raises(FlowTimeoutError) as loop_err:
+        await rt.aexecute(
+            loop(fast_step >> slow_loop_leaf, max_steps=5),
+            args=(1,),
+            flow_timeout=0.02,
+        )
+    assert loop_err.value.node_name == "slow_loop_leaf"
+
+    with pytest.raises(FlowTimeoutError) as sub_err:
+        await rt.aexecute(spawn_sub, flow_timeout=0.02)
+    assert sub_err.value.node_name == "slow_sub_leaf"
+
+
+async def test_flow_timeout_in_par_map_race_unwraps_and_yields_to_external_cancel() -> (
+    None
+):
+    @node(name="slow_p1")
+    async def slow_p1() -> int:
+        await anyio.sleep(5.0)
+        return 1
+
+    @node(name="slow_p2")
+    async def slow_p2() -> int:
+        await anyio.sleep(5.0)
+        return 2
+
+    @node
+    def items_seed() -> list[int]:
+        return [1, 2, 3]
+
+    @node(name="slow_map_item")
+    async def slow_map_item(x: int) -> int:
+        await anyio.sleep(5.0)
+        return x
+
+    async def race_handler(ctx: Any) -> Any:
+        winner: Any = None
+
+        async def _run(idx: int) -> None:
+            nonlocal winner
+            winner = await ctx.eval_child(idx)
+            tg.cancel_scope.cancel()
+
+        async with anyio.create_task_group() as tg:
+            for idx in range(len(ctx.expr.children)):
+                tg.start_soon(_run, idx)
+        return winner
+
+    rt = Runtime(extensions={"race": race_handler})
+
+    with pytest.raises(FlowTimeoutError) as par_err:
+        await rt.aexecute(par(slow_p1, slow_p2), flow_timeout=0.02)
+    assert par_err.value.node_name in {"slow_p1", "slow_p2"}
+
+    with pytest.raises(FlowTimeoutError) as map_err:
+        await rt.aexecute(items_seed >> each(slow_map_item), flow_timeout=0.02)
+    assert map_err.value.node_name == "slow_map_item"
+
+    with pytest.raises(FlowTimeoutError) as race_err:
+        await rt.aexecute(
+            ext("race", "r", children=[slow_p1, slow_p2]), flow_timeout=0.02
+        )
+    assert race_err.value.node_name in {"slow_p1", "slow_p2"}
+
+    # Child raising FlowTimeoutError inside TaskGroup still unwraps cleanly
+    class PreExpireMW:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            deadline = time.monotonic() + 0.025
+            while time.monotonic() < deadline:
+                pass
+            return await call_next(call)
+
+    rt_race_pre = Runtime(
+        extensions={"race": race_handler},
+        middlewares=default_middlewares(attempt=[PreExpireMW()]),
+    )
+    with pytest.raises(FlowTimeoutError) as race_pre_err:
+        await rt_race_pre.aexecute(
+            ext("race", "rp", children=[slow_p1, slow_p2]), flow_timeout=0.015
+        )
+    assert race_pre_err.value.node_name in {"slow_p1", "slow_p2"}
+
+    # External cancel (wait_for / asyncio.timeout / task.cancel) wins over flow_timeout
+    @node(name="shielded_swallow")
+    async def shielded_swallow() -> str:
+        try:
+            await anyio.sleep(5.0)
+        except anyio.get_cancelled_exc_class():
+            return "swallowed"
+        finally:
+            with anyio.CancelScope(shield=True):
+                await anyio.sleep(0.04)
+        return "done"
+
+    if sys.version_info >= (3, 11):
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(
+                rt.aexecute(shielded_swallow, flow_timeout=0.015), timeout=0.02
+            )
+        with pytest.raises(TimeoutError) as ato_err:
+            async with asyncio.timeout(0.02):
+                await rt.aexecute(shielded_swallow, flow_timeout=0.015)
+        assert not isinstance(ato_err.value, FlowTimeoutError)
+        task = asyncio.create_task(rt.aexecute(shielded_swallow, flow_timeout=0.015))
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task

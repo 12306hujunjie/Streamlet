@@ -9,6 +9,7 @@ import time
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any, Final, TypeVar
 
 import anyio
@@ -33,6 +34,21 @@ _BOUNDED_RUNNERS: ContextVar[frozenset[int]] = ContextVar(
 )
 
 
+@dataclass(slots=True)
+class _FlowTimeoutContext:
+    scope: anyio.CancelScope | None = None
+    timed_out_node: str | None = None
+
+    def record_node(self, node_name: str) -> None:
+        if self.timed_out_node is None:
+            self.timed_out_node = node_name
+
+
+_FLOW_TIMEOUT_CTX: ContextVar[_FlowTimeoutContext | None] = ContextVar(
+    "streamlet_flow_timeout_ctx", default=None
+)
+
+
 @contextmanager
 def _with_cancel_scope(scope: anyio.CancelScope) -> Iterator[None]:
     token = _ACTIVE_CANCEL_SCOPES.set((*_ACTIVE_CANCEL_SCOPES.get(), scope))
@@ -43,12 +59,34 @@ def _with_cancel_scope(scope: anyio.CancelScope) -> Iterator[None]:
 
 
 @contextmanager
-def _reset_cancel_scopes() -> Iterator[None]:
-    token = _ACTIVE_CANCEL_SCOPES.set(())
+def _with_flow_timeout_ctx(ctx: _FlowTimeoutContext) -> Iterator[None]:
+    token = _FLOW_TIMEOUT_CTX.set(ctx)
     try:
         yield
     finally:
-        _ACTIVE_CANCEL_SCOPES.reset(token)
+        _FLOW_TIMEOUT_CTX.reset(token)
+
+
+@contextmanager
+def _reset_cancel_scopes() -> Iterator[None]:
+    scopes_token = _ACTIVE_CANCEL_SCOPES.set(())
+    flow_token = _FLOW_TIMEOUT_CTX.set(None)
+    try:
+        yield
+    finally:
+        _FLOW_TIMEOUT_CTX.reset(flow_token)
+        _ACTIVE_CANCEL_SCOPES.reset(scopes_token)
+
+
+def _has_inner_scope_cancelled(flow_scope: anyio.CancelScope) -> bool:
+    seen_flow = False
+    for scope in _ACTIVE_CANCEL_SCOPES.get():
+        if scope is flow_scope:
+            seen_flow = True
+            continue
+        if seen_flow and scope.cancel_called:
+            return True
+    return False
 
 
 @contextmanager
@@ -100,6 +138,16 @@ def _is_current_task_cancelled(
     current_task = _current_asyncio_task()
     baseline = cancelling_baseline if current_task is owner_task else 0
     return _task_cancelling_count(current_task) > baseline
+
+
+async def _check_external_cancel(owner_task: Any, cancelling_baseline: int) -> None:
+    await anyio.lowlevel.checkpoint()
+    current_task = _current_asyncio_task()
+    baseline = cancelling_baseline if current_task is owner_task else 0
+    if _task_cancelling_count(current_task) > baseline:
+        current_task.uncancel()
+        current_task.cancel()
+        await anyio.lowlevel.checkpoint()
 
 
 class _AttemptCancelEvent(threading.Event):

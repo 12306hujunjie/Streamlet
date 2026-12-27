@@ -1318,7 +1318,7 @@ async def test_middlewares_observe_retry_isolation_and_live_timeout_budgets() ->
     assert retry_attempts == 2
     assert outer_seen == [("timeout_then_recover", False, False)]
     assert attempt_seen == [
-        ("timeout_then_recover", 1, False, False),
+        ("timeout_then_recover", 1, True, True),
         ("timeout_then_recover", 2, False, False),
     ]
     assert attempt_budgets[0][2] is False and attempt_budgets[1][2] is False
@@ -1593,3 +1593,158 @@ async def test_shielded_cleanup_flow_with_outer_hedging_observes_cancel(
     assert (False, False) in attempt_seen
     ext_shield = sys.version_info >= (3, 11)
     assert outer_slow_seen == [(True, ext_shield)]
+
+
+async def test_node_timeout_latches_attempt_cancel_without_polluting_outer() -> None:
+    external_ev = threading.Event()
+    outer_seen: list[tuple[str, bool, bool]] = []
+    attempt_seen: list[tuple[str, int, bool, bool]] = []
+    attempt_starts: list[tuple[int, bool]] = []
+    calls = 0
+
+    class InjectExternalMW:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            return await call_next(replace(call, cancel_event=external_ev))
+
+    class StartProbeMW:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            attempt_starts.append((call.attempt, call.is_cancelled()))
+            return await call_next(call)
+
+    @node(timeout=0.02, retry=RetryPolicy(max_attempts=2, backoff_s=0.0))
+    async def silent_timeout_node() -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await anyio.sleep(1.0)
+        return "ok"
+
+    rt = Runtime(
+        middlewares=default_middlewares(
+            outer=[
+                _CancelProbeMW("outer", outer_seen, attempt_seen),
+                InjectExternalMW(),
+            ],
+            attempt=[
+                _CancelProbeMW("attempt", outer_seen, attempt_seen),
+                StartProbeMW(),
+            ],
+        )
+    )
+    assert await rt.arun(silent_timeout_node) == "ok"
+    assert calls == 2
+    assert attempt_starts == [(1, False), (2, False)]
+    assert attempt_seen == [
+        ("silent_timeout_node", 1, True, True),
+        ("silent_timeout_node", 2, False, False),
+    ]
+    assert outer_seen == [("silent_timeout_node", False, False)]
+    assert external_ev.is_set() is False
+
+    # Without RetryMiddleware, TimeoutMiddleware never mutates shared node cancel event
+    shared_outer: list[tuple[str, bool, bool]] = []
+    rt_no_retry = Runtime(
+        middlewares=[
+            _CancelProbeMW("outer", shared_outer, []),
+            TimeoutMiddleware(),
+        ]
+    )
+
+    @node(timeout=0.02, name="single_timed")
+    async def single_timed() -> str:
+        await anyio.sleep(1.0)
+        return "never"
+
+    with pytest.raises(NodeTimeoutError):
+        await rt_no_retry.arun(single_timed)
+    assert shared_outer == [("single_timed", False, False)]
+
+
+async def test_timeout_budget_monotonic_upper_bound_and_nested_clamping() -> None:
+    class OverrideTimeoutMW:
+        def __init__(
+            self,
+            new_timeout: float | None,
+            observed: list[float | None] | None = None,
+        ) -> None:
+            self._new_timeout = new_timeout
+            self._observed = observed
+
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            updated = replace(call, timeout_s=self._new_timeout)
+            if self._observed is not None:
+                self._observed.append(updated.remaining_timeout())
+            return await call_next(updated)
+
+    # 1. Inside TimeoutMiddleware, shortening timeout_s tightens remaining_timeout()
+    short_mw_obs: list[float | None] = []
+    short_node_obs: list[float | None] = []
+
+    @node(timeout=5.0)
+    async def read_budget() -> str:
+        short_node_obs.append(current_flow().node.remaining_timeout())
+        return "ok"
+
+    rt_shorten = Runtime(
+        middlewares=[TimeoutMiddleware(), OverrideTimeoutMW(0.05, short_mw_obs)]
+    )
+    assert await rt_shorten.aexecute(read_budget, flow_timeout=10.0) == "ok"
+    assert short_mw_obs[0] is not None and 0.0 < short_mw_obs[0] <= 0.05
+    assert short_node_obs[0] is not None and 0.0 < short_node_obs[0] <= 0.05
+
+    # 2. Nested TimeoutMiddleware cannot enlarge outer deadline
+    enlarge_obs: list[float | None] = []
+
+    @node(timeout=0.03)
+    async def slow_nested() -> str:
+        enlarge_obs.append(current_flow().node.remaining_timeout())
+        await anyio.sleep(1.0)
+        return "never"
+
+    rt_nested_enlarge = Runtime(
+        middlewares=[
+            TimeoutMiddleware(),
+            OverrideTimeoutMW(5.0, enlarge_obs),
+            TimeoutMiddleware(),
+        ]
+    )
+    start = time.monotonic()
+    with pytest.raises(NodeTimeoutError) as nested_err:
+        await rt_nested_enlarge.aexecute(slow_nested, flow_timeout=5.0)
+    elapsed = time.monotonic() - start
+    assert nested_err.value.node_name == "slow_nested"
+    assert elapsed < 0.5
+    assert all(rem is not None and 0.0 <= rem <= 0.035 for rem in enlarge_obs)
+
+    # 3. Nested TimeoutMiddleware CAN tighten outer deadline
+    rt_nested_shrink = Runtime(
+        middlewares=[
+            TimeoutMiddleware(),
+            OverrideTimeoutMW(0.02),
+            TimeoutMiddleware(),
+        ]
+    )
+
+    @node(timeout=5.0)
+    async def slow_shrunk() -> str:
+        await anyio.sleep(1.0)
+        return "never"
+
+    with pytest.raises(NodeTimeoutError) as shrunk_err:
+        await rt_nested_shrink.aexecute(slow_shrunk, flow_timeout=5.0)
+    assert shrunk_err.value.node_name == "slow_shrunk"
+    assert shrunk_err.value.timeout_seconds == 0.02
+
+    # 4. Pre-TimeoutMiddleware may enlarge timeout_s, still capped by flow_timeout
+    @node(timeout=0.01)
+    async def medium_work() -> str:
+        await anyio.sleep(0.04)
+        return "done"
+
+    rt_pre_enlarge = Runtime(
+        middlewares=default_middlewares(outer=[OverrideTimeoutMW(0.5)])
+    )
+    assert await rt_pre_enlarge.aexecute(medium_work, flow_timeout=5.0) == "done"
+    with pytest.raises(FlowTimeoutError) as flow_capped:
+        await rt_pre_enlarge.aexecute(medium_work, flow_timeout=0.02)
+    assert flow_capped.value.node_name == "medium_work"

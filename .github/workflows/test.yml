@@ -49,12 +49,22 @@ jobs:
     - name: Verify core isolated runtime and acyclic DAG
       run: |
         uv run --frozen --no-dev --isolated python -W error -c '
+        import re
+        from pathlib import Path
         import streamlet
         from pydantic import BaseModel
         from immutables import Map as FrozenMap
         from streamlet import RetryPolicy, Runtime, node, par
         from streamlet.exceptions import OutputValidationError
         from streamlet.spi import dumps, loads
+
+        pyproject_text = Path("pyproject.toml").read_text(encoding="utf-8")
+        match = re.search(r"(?m)^version\s*=\s*\"([^\"]+)\"", pyproject_text)
+        assert match is not None, "Could not find version in pyproject.toml"
+        assert match.group(1) == streamlet.__version__, (
+            f"Version mismatch: pyproject.toml={match.group(1)!r} != "
+            f"streamlet.__version__={streamlet.__version__!r}"
+        )
 
         assert len(streamlet.__all__) == 15
         for mod in (
@@ -151,6 +161,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: test
     if: always()
+    permissions: {}
 
     steps:
     - name: Check test results

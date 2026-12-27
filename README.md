@@ -1,6 +1,6 @@
 # Streamlet
 
-[![Tests](https://github.com/12306hujunjie/Streamlet/actions/workflows/test.yml/badge.svg)](https://github.com/12306hujunjie/Streamlet/actions/workflows/test.yml) [![codecov](https://codecov.io/gh/12306hujunjie/Streamlet/branch/main/graph/badge.svg)](https://codecov.io/gh/12306hujunjie/Streamlet) [![PyPI](https://img.shields.io/pypi/v/streamlet-py.svg)](https://pypi.org/project/streamlet-py/) [![Python](https://img.shields.io/pypi/pyversions/streamlet-py.svg)](https://pypi.org/project/streamlet-py/) [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Tests](https://github.com/12306hujunjie/Streamlet/actions/workflows/test.yml/badge.svg)](https://github.com/12306hujunjie/Streamlet/actions/workflows/test.yml) [![codecov](https://codecov.io/gh/12306hujunjie/Streamlet/branch/main/graph/badge.svg)](https://codecov.io/gh/12306hujunjie/Streamlet) [![PyPI](https://img.shields.io/pypi/v/streamlet-py.svg)](https://pypi.org/project/streamlet-py/) [![Python](https://img.shields.io/pypi/pyversions/streamlet-py.svg)](https://pypi.org/project/streamlet-py/) [![License](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/12306hujunjie/Streamlet/blob/main/LICENSE)
 
 **用自然 Python 表达式编排工作流，本地脚本开箱即跑，按需平滑扩展到并发集群。**
 
@@ -290,7 +290,7 @@ assert "check_a" in diagram and "check_b" in diagram
 
 ## 完整场景示例：订单风控与批量履约流水线
 
-下面用约 35 行代码串起一个真实业务场景：接收原始订单字典自动做 Pydantic 校验 -> 并行计算风控分和 VIP 状态 -> 按规则分流审批 -> 并发履约每个商品并容错汇总：
+下面用一个完整示例串起真实业务场景：接收原始订单字典自动做 Pydantic 校验 -> 并行计算风控分和 VIP 资格 -> 按规则分流审批 -> 并发履约每个商品并容错汇总：
 
 ```python
 from pydantic import BaseModel
@@ -316,8 +316,13 @@ def risk_score(order: Order) -> int:
 
 
 @node
-def decide(score: int, order: Order) -> str:
-    return "approve" if score < 50 or order.vip else "reject"
+def check_vip(order: Order) -> bool:
+    return order.vip
+
+
+@node
+def decide(score: int, is_vip: bool, order: Order) -> str:
+    return "approve" if score < 50 or is_vip else "reject"
 
 
 @node
@@ -349,7 +354,7 @@ def reject_order(order: Order) -> dict[str, object]:
 parsed = named("order", parse_order)
 order_pipeline = (
     parsed
-    >> risk_score
+    >> [risk_score, check_vip]
     >> decide(order=parsed.out)
     >> {
         "approve": (
@@ -378,9 +383,9 @@ assert rt.run(
 
 ## 文档导航
 
-- **[API 参考手册](docs/API参考.md)**：全部功能与参数速查——`@node`、全套流程编排语法、`Runtime` 与运行期上下文、重试/超时/校验、完整异常表。
-- **[插件开发指南](docs/插件开发指南.md)**：手把手编写中间件（追踪/缓存）、自定义执行器（多进程/GPU/零拷贝句柄）、自定义整图运行器、导出器与人工审批等扩展语法。
-- **[核心架构设计文档](docs/核心架构设计文档.md)**：底层 IR、静态编译原理与微内核设计契约（供框架贡献者与深度定制者查阅）。
+- **[API 参考手册](https://github.com/12306hujunjie/Streamlet/blob/main/docs/API%E5%8F%82%E8%80%83.md)**：全部功能与参数速查——`@node`、全套流程编排语法、`Runtime` 与运行期上下文、重试/超时/校验、完整异常表。
+- **[插件开发指南](https://github.com/12306hujunjie/Streamlet/blob/main/docs/%E6%8F%92%E4%BB%B6%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97.md)**：手把手编写中间件（追踪/缓存）、自定义执行器（多进程/GPU/零拷贝句柄）、自定义整图运行器、导出器与人工审批等扩展语法。
+- **[核心架构设计文档](https://github.com/12306hujunjie/Streamlet/blob/main/docs/%E6%A0%B8%E5%BF%83%E6%9E%B6%E6%9E%84%E8%AE%BE%E8%AE%A1%E6%96%87%E6%A1%A3.md)**：底层 IR、静态编译原理与微内核设计契约（供框架贡献者与深度定制者查阅）。
 
 ## 本地开发与测试
 
@@ -392,4 +397,4 @@ uv run --frozen ruff check src/ tests/ && uv run --frozen mypy src/streamlet/ te
 
 ## 许可证
 
-MIT — 详见 [LICENSE](LICENSE)。
+MIT — 详见 [LICENSE](https://github.com/12306hujunjie/Streamlet/blob/main/LICENSE)。

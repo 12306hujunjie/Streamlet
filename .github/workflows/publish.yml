@@ -15,10 +15,8 @@ on:
           - pypi
 
 jobs:
-  # Run the full test matrix for manual workflow_dispatch publishes.
-  # GitHub Releases created from a v* tag are already gated by tag-build.yml on tag push.
+  # Always run the full test matrix for both release and manual workflow_dispatch publishes.
   test:
-    if: github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/test.yml
     permissions:
       contents: read
@@ -31,9 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: release
     needs: [test]
-    if: always() && (github.event_name == 'release' || needs.test.result == 'success')
     permissions:
-      id-token: write
       contents: write
 
     steps:
@@ -48,8 +44,47 @@ jobs:
         with:
           enable-cache: true
 
+      - name: Validate package version consistency
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || '' }}
+        run: |
+          uv run --frozen python - "$RELEASE_TAG" <<'PY'
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          import streamlet
+
+          release_tag = sys.argv[1]
+          data = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          project_version = data["project"]["version"]
+          package_version = streamlet.__version__
+
+          if project_version != package_version:
+              raise SystemExit(
+                  f"pyproject.toml version {project_version} does not match "
+                  f"streamlet.__version__ {package_version}."
+              )
+          if release_tag:
+              tag_version = release_tag.removeprefix("v")
+              if tag_version != project_version:
+                  raise SystemExit(
+                      f"Release tag version {tag_version} does not match "
+                      f"pyproject.toml version {project_version}."
+                  )
+          PY
+
       - name: Build package
         run: uv build
+
+      - name: Smoke-test built wheel
+        run: |
+          WHEEL=$(ls dist/*.whl)
+          uv run --no-project --isolated --with "$WHEEL" python -W error -c '
+          import streamlet
+          assert len(streamlet.__all__) == 15
+          print(streamlet.__version__)
+          '
 
       - name: Publish to TestPyPI
         if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'

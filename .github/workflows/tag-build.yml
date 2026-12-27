@@ -20,7 +20,6 @@ jobs:
     environment: release
     needs: test
     permissions:
-      actions: write
       contents: read
 
     steps:
@@ -66,6 +65,15 @@ jobs:
 
       - name: Build package
         run: uv build
+
+      - name: Smoke-test built wheel
+        run: |
+          WHEEL=$(ls dist/*.whl)
+          uv run --no-project --isolated --with "$WHEEL" python -W error -c '
+          import streamlet
+          assert len(streamlet.__all__) == 15
+          print(streamlet.__version__)
+          '
 
       - name: Publish package to PyPI
         run: uv publish --token "${{ secrets.PYPI_API_TOKEN }}"

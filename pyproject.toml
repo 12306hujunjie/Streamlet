@@ -42,6 +42,12 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/streamlet"]
 
+[tool.hatch.build.targets.sdist]
+exclude = [
+    "/CLAUDE.md",
+    "/uv.lock",
+]
+
 [dependency-groups]
 dev = [
     "pytest>=8.4.1",

@@ -56,7 +56,7 @@ def fn(...) -> R: ...
 
 | 参数 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `id` | `str \| None` | `"{module}.{qualname}"` | 节点唯一标识。同一流程内若两个不同节点共享相同 `id` 会报 `WiringError`。 |
+| `id` | `str \| None` | `"{module}.{qualname}"` | 节点唯一标识。同一流程内若两个不同节点共享相同 `id` 会报 `WiringError`（同一流程内多个 `lambda` 或同一可调用类的多个实例会生成相同默认 `id`，务必显式传入不同 `id=`）。 |
 | `name` | `str \| None` | 函数名 / 类名 | 显示名，用于 Mermaid 流程图、日志和执行路径（`step_path`）。 |
 | `tags` | `str \| Iterable[str] \| None` | `None` | 能力标签（如 `"gpu"`、`{"gpu", "cuda12"}`），用于把节点派发给匹配的自定义执行器。 |
 | `retry` | `int \| RetryPolicy \| None` | `None` | 重试策略。传整数 `n` 等价于 `RetryPolicy(max_attempts=n)`；传 `RetryPolicy` 可细调退避、抖动与可重试异常类型。 |
@@ -68,7 +68,8 @@ def fn(...) -> R: ...
 
 - **直接调用原函数做单测**：`step(x=1)` 是**声明式绑定参数**（返回新的 `Flow`），执行流程请用 `step.run(...)` / `await step.arun(...)`；如果要在单元测试里绕开框架直接调原始函数，调用 `step.fn(...)`。
 - **常用只读属性**：`step.fn`（原始可调用对象）、`step.id`、`step.name`、`step.out`（上游输出引用）、`step.spec`（节点配置）。
-- **不支持的对象**：`functools.partial`（请直接用 `step(k=v)` 绑定）、非可调用对象、生成器函数和异步生成器函数（装饰时立即抛 `WiringError`）。
+- **不支持的对象**：`functools.partial`（请直接用 `step(k=v)` 绑定）、已有 `Flow`/`Node` 实例（直接组合即可，禁止重复 `@node` 包装）、非可调用对象、无可检签名内建对象（如 `int`/`range`/`getattr`）、生成器函数和异步生成器函数（装饰时立即抛 `WiringError`）。
+- **多个 `lambda` 或同类可调用实例**：由于默认 `id` 取自 `"{module}.{qualname}"`，在同一流程内放入多个 `lambda` 或同一个可调用类的多个不同实例（例如 `node(id="mul2")(Multiplier(2)) >> node(id="mul3")(Multiplier(3))`）时，请务必显式传入不同的 `id=`，否则编译期会抛出 `Duplicate node id` 的 `WiringError`。
 
 ```python
 import asyncio
@@ -464,7 +465,7 @@ assert planner.run("single", "hi") == "A(hi)"
 | `flow.run(*args, **kwargs)` | 使用当前活跃的 `Runtime` 同步运行流程（不能在已有事件循环线程内调用）。 |
 | `await flow.arun(*args, **kwargs)` | 使用当前活跃的 `Runtime` 异步运行流程。 |
 | `flow.compile()` | 提前执行静态接线校验并返回不可变的 `CompiledFlow`（可缓存复用，避免重复编译）。 |
-| `flow.to_mermaid(direction="LR")` | 生成 Mermaid 流程图文本，`direction` 支持 `"LR"`、`"RL"`、`"TB"`、`"TD"`、`"BT"`。 |
+| `flow.to_mermaid(*, direction="LR")` | 生成 Mermaid 流程图文本，`direction` 为仅关键字参数，支持 `"LR"`、`"RL"`、`"TB"`、`"TD"`、`"BT"`。 |
 
 ### 3.2 `Runtime` 全部构造参数与方法
 
@@ -478,7 +479,7 @@ class Runtime:
         *,
         concurrency: int | None = None,
         resources: Mapping[str, Any] | None = None,
-        validate: bool = True,
+        validate: bool | None = None,
         middlewares: Sequence[Middleware] | None = None,
         executors: Sequence[Executor] = (),
         default_executor: Executor | None = None,
@@ -492,7 +493,7 @@ class Runtime:
 |---|---|---|---|
 | `concurrency` | `int \| None` | `None` | 单次运行内的最大并发上限（同时作用于并行分支、批量映射和叶子节点执行）；`None` 表示不限流。 |
 | `resources` | `Mapping[str, Any] \| None` | `None` | 注入给节点的共享资源字典（如数据库连接池、API 客户端、配置），在节点内通过 `current_flow().resource(key)` 读取。 |
-| `validate` | `bool` | `True` | 是否启用默认的 Pydantic 输入/输出类型校验（仅在未传 `middlewares` 时生效）。 |
+| `validate` | `bool \| None` | `None`（等价 `True`） | 是否启用默认的 Pydantic 输入/输出类型校验；不能与 `middlewares` 或自定义 `runner` 同时显式传入（否则抛 `WiringError`）。 |
 | `middlewares` | `Sequence[Middleware] \| None` | `None` | 完全自定义中间件栈（从外到内执行）；传 `()` 可清空全部中间件；推荐用 `default_middlewares(outer=..., attempt=...)` 在默认栈基础上增删。 |
 | `executors` | `Sequence[Executor]` | `()` | 按 `@node(tags=...)` 路由的扩展执行器列表（详见[插件开发指南](插件开发指南.md)）。 |
 | `default_executor` | `Executor \| None` | `LocalExecutor()` | 无标签节点或未命中特定执行器时的兜底执行器。 |
@@ -504,7 +505,7 @@ class Runtime:
 ### 3.3 `with rt:`、`rt.with_(...)` 与 `execute()` / `aexecute()`
 
 - **`with rt:`**：在 `with` 代码块内将 `rt` 设为当前默认运行时，代码块内直接调 `flow.run()` / `await flow.arun()` 即使用 `rt`（支持嵌套切换）。
-- **`rt.with_(...)`**：基于已有 `Runtime` 不可变派生新实例，只覆盖指定选项（注意不能在同一次 `with_()` 中同时传 `middlewares` 和 `validate`）。
+- **`rt.with_(...)`**：基于已有 `Runtime` 不可变派生新实例，只覆盖指定选项（不能在同一次 `with_()` 中同时传 `middlewares` 和 `validate`）。其中 `with_(default_executor=None)` 会恢复为默认 `LocalExecutor()`；`with_(validate=False/True)` 会精准移除或按默认顺序插入 `PydanticValidationMiddleware`，保留当前已配置的自定义中间件。
 - **`rt.run(flow, *args, **kwargs)` / `await rt.arun(...)`**：最简洁的运行入口，所有参数全部透传给业务流程，不会与框架选项重名冲突。
 - **`rt.execute(flow, args=(), kwargs=None, *, run_id=None, flow_name=None, metadata=None, flow_timeout=None)`**（及异步版 **`aexecute()`**）：需要指定 `run_id`、`flow_name`、业务 `metadata` 或整条流的 `flow_timeout` 时使用。
 
@@ -597,7 +598,7 @@ class RetryPolicy:
 | `backoff_factor` | `float` | `2.0` | 指数退避倍率（`>= 1.0`），第 `k` 次失败等待 `min(backoff_s * backoff_factor**(k-1), max_backoff_s)`。 |
 | `max_backoff_s` | `float` | `30.0` | 单次退避等待上限秒数（`>= 0`）。 |
 | `max_duration` | `float \| None` | `None` | 整个重试过程允许消耗的总时长上限秒数；超过后立即抛 `RetryExhaustedError`。 |
-| `retry_on` | `tuple[type[Exception], ...]` | `(Exception,)` | 允许重试的异常类型元组（仅接受 `Exception` 子类）。注意框架不可重试异常（如 `OutputValidationError`）需**显式写入**此元组才会重试。 |
+| `retry_on` | `tuple[type[Exception], ...]` | `(Exception,)` | 允许重试的异常类型元组（仅接受 `Exception` 子类）。注意非硬禁用的框架异常（如 `OutputValidationError`）需**显式写入**此元组才会重试；而硬不可重试异常（`WiringError`、`InputValidationError`、`FlowTimeoutError`、`RetryExhaustedError`、`SyncAwaitableError`）即使写入 `retry_on` 也绝不重试。 |
 | `jitter` | `float` | `0.0` | 随机抖动比例（`[0.0, 1.0]`），在基准延迟上下浮动 `±jitter`，缓解并发雪崩。 |
 
 ### 4.2 开箱 Pydantic 校验与输出自愈
@@ -620,7 +621,7 @@ class RetryPolicy:
 |---|---|
 | `default_middlewares(outer=(), attempt=(), *, validate=True)` | 构建默认中间件栈，可方便地往重试环外层（`outer`）或单次尝试内层（`attempt`）插入自定义中间件。 |
 | `RetryMiddleware()` | 执行节点 `RetryPolicy`，管理重试次数、指数退避、总时长和 `flow_timeout` 预算。 |
-| `PydanticValidationMiddleware(validate_outputs=True, skip_value=None)` | 校验并转换节点入参/出参；`skip_value` 可跳过特定句柄对象。 |
+| `PydanticValidationMiddleware(*, validate_outputs=True, skip_value=None)` | 校验并转换节点入参/出参（仅关键字参数）；`skip_value` 可跳过特定句柄对象。 |
 | `TimeoutMiddleware()` | 执行单次尝试超时（`timeout`）并协作设置取消信号；不吞没业务代码自己抛出的 `TimeoutError`。 |
 | `LoggingMiddleware(logger_name="streamlet", level=logging.INFO)` | 用标准库 `logging` 记录每个节点的开始、完成耗时、挂起、取消或失败日志（按需放进 `outer` 或 `attempt`）。 |
 
@@ -680,7 +681,7 @@ assert Runtime(validate=False).run(structured_call, "300") == {"code": "300"}
 | `OutputValidationError` | `StreamletError` | 节点返回值 Pydantic 校验失败 | 是 | 仅当显式写入 `retry_on` 时 |
 | `NodeTimeoutError` | `StreamletError, TimeoutError` | 单次节点尝试超出 `@node(timeout=...)` | 是 | **是（默认 `retryable=True`）** |
 | `FlowTimeoutError` | `StreamletError, TimeoutError` | 整条流超出 `execute(..., flow_timeout=...)` | **否（直接穿透）** | **否（硬不可重试）** |
-| `RetryExhaustedError` | `StreamletError` | 节点耗尽 `max_attempts` 或 `max_duration`（`.last_exception` 保留末次异常） | 是（且自动匹配根因类型） | 否 |
+| `RetryExhaustedError` | `StreamletError` | 节点耗尽 `max_attempts` 或 `max_duration`（`.last_exception` 保留末次异常） | 是（且自动匹配根因类型） | **否（硬不可重试）** |
 | `SyncAwaitableError` | `StreamletError, TypeError` | 同步 `@node` 错误地返回了协程/awaitable 对象 | 是 | **否（硬不可重试）** |
 | `FlowControlSignal` | `BaseException` | 自定义扩展发出的非故障控制流信号（如人工审批暂停挂起） | **否（直接穿透）** | **否（绕过重试环）** |
 

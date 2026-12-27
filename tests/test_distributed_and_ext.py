@@ -9,6 +9,7 @@ import multiprocessing
 import threading
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -766,3 +767,108 @@ def test_module_dependency_graph_is_strictly_acyclic() -> None:
                 f"Layer violation: {mod!r} (L{expected_layers[mod]}) "
                 f"imports {dep!r} (L{expected_layers[dep]})"
             )
+
+
+@dataclass
+class _DomainQuery:
+    expr: Any
+    label: str = "q"
+
+
+def test_extract_subflow_expr_no_duck_typing_hijack() -> None:
+    from streamlet.exceptions import OutputValidationError
+    from streamlet.ir import extract_subflow_expr
+    from streamlet.mermaid import render_mermaid
+
+    @node
+    def leaf(x: int) -> int:
+        return x + 1
+
+    compiled = leaf.compile()
+    query = _DomainQuery(expr=leaf.expr)
+    assert extract_subflow_expr(compiled) is None
+    assert extract_subflow_expr(query) is None
+    assert extract_subflow_expr(leaf) is leaf.expr
+
+    @node
+    def return_compiled() -> CompiledFlow:
+        return compiled
+
+    @node
+    def return_query() -> _DomainQuery:
+        return query
+
+    @node
+    def return_query_bad_type() -> int:
+        return query  # type: ignore[return-value]
+
+    rt = Runtime()
+    assert rt.run(return_compiled) is compiled
+    assert rt.run(return_query) is query
+    with pytest.raises(OutputValidationError):
+        rt.run(return_query_bad_type)
+
+    with pytest.raises(WiringError, match="Expected Flow/CompiledFlow/Expr"):
+        rt.run(query)  # type: ignore[arg-type]
+    with pytest.raises(WiringError, match="Expected Flow/CompiledFlow/Expr"):
+        render_mermaid(query)
+
+
+async def test_ext_entry_inherit_kwargs_no_pipe_and_context_helpers() -> None:
+    import streamlet
+    from streamlet import spi
+    from streamlet.exceptions import FlowTimeoutError
+
+    # A-14: spi.NO_PIPE public export (NOT in top-level streamlet.__all__)
+    assert "NO_PIPE" in spi.__all__
+    assert "NO_PIPE" not in streamlet.__all__
+    assert repr(spi.NO_PIPE) == "NO_PIPE"
+
+    @node
+    def scaled(x: int, *, factor: int = 1) -> int:
+        return x * factor
+
+    async def override_handler(ctx: ExtensionContext) -> Any:
+        if "override" in ctx.expr.config:
+            return await ctx.eval_child(0, ctx.expr.config["override"])
+        return await ctx.eval_child(0, spi.NO_PIPE)
+
+    rt = Runtime(extensions={"ovr": override_handler})
+    # A-10: entry ExtExpr(child_pipe='inherit') forwards entry_kwargs with pipe_override
+    e_ovr = ext("ovr", "e1", config={"override": 7}, children=[scaled])
+    assert await rt.arun(e_ovr, 999, factor=6) == 42
+    # Passing spi.NO_PIPE explicitly behaves identically to omitting pipe_override
+    e_no = ext("ovr", "e2", children=[scaled])
+    assert await rt.arun(e_no, 5, factor=3) == 15
+
+    # A-18(5): ExtensionContext.remaining_timeout() and is_cancelled()
+    observed: dict[str, Any] = {}
+
+    async def inspect_timeout_handler(ctx: ExtensionContext) -> Any:
+        observed["rem"] = ctx.remaining_timeout()
+        observed["cancelled"] = ctx.is_cancelled()
+        return "ok"
+
+    rt_obs = Runtime(extensions={"obs": inspect_timeout_handler})
+    assert await rt_obs.arun(ext("obs", "unbounded")) == "ok"
+    assert observed == {"rem": None, "cancelled": False}
+
+    assert await rt_obs.aexecute(ext("obs", "bounded"), flow_timeout=5.0) == "ok"
+    assert observed["rem"] is not None and 0.0 < observed["rem"] <= 5.0
+    assert observed["cancelled"] is False
+
+    # ExtensionContext.is_cancelled() turns True on flow_timeout
+    ext_cancel_seen: list[bool] = []
+
+    async def slow_ext_handler(ctx: ExtensionContext) -> Any:
+        try:
+            await anyio.sleep(5.0)
+        except anyio.get_cancelled_exc_class():
+            ext_cancel_seen.append(ctx.is_cancelled())
+            raise
+        return "never"
+
+    rt_slow = Runtime(extensions={"slow": slow_ext_handler})
+    with pytest.raises(FlowTimeoutError):
+        await rt_slow.aexecute(ext("slow", "s"), flow_timeout=0.03)
+    assert ext_cancel_seen == [True]

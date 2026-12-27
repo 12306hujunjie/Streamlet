@@ -783,3 +783,257 @@ def test_mermaid_compiler_all_11_ast_nodes_and_direction_validation() -> None:
 
     with pytest.raises(WiringError, match="Expected Flow/CompiledFlow/Expr"):
         render_mermaid(123)  # type: ignore[arg-type]
+
+    # A-17: Escape unicode line separators, vertical tab/form feed, and %% comments
+    @node(name="bad\u2028\u2029\x85\x0b\x0c%%comment")
+    def exotic_name() -> int:
+        return 1
+
+    exotic_mmd = render_mermaid(exotic_name)
+    assert "%%" not in exotic_mmd
+    assert "#37;#37;" in exotic_mmd
+    for sep in ("\u2028", "\u2029", "\x85", "\x0b", "\x0c"):
+        assert sep not in exotic_mmd
+
+
+async def test_a01_cancel_event_wait_custom_executor_swallow_and_jitter() -> None:
+    from streamlet.local import (
+        _AttemptCancelEvent,
+        _build_timeout_error,
+        toggle_validation_middleware,
+    )
+
+    # 1. _AttemptCancelEvent.wait(): immediate set, direct set, parent set, timeout
+    ev_plain = _AttemptCancelEvent()
+    assert ev_plain.wait(timeout=0.005) is False
+    ev_plain.set()
+    assert ev_plain.wait(timeout=0.0) is True
+
+    parent_ev = threading.Event()
+    ev_parent = _AttemptCancelEvent(parent=parent_ev)
+    assert ev_parent.wait(timeout=0.01) is False
+
+    def _set_later() -> None:
+        time.sleep(0.015)
+        parent_ev.set()
+
+    setter = threading.Thread(target=_set_later)
+    setter.start()
+    try:
+        assert ev_parent.wait(timeout=0.5) is True
+    finally:
+        setter.join()
+
+    # 2. Custom third-party Executor gets identical cancel_event.wait() semantics
+    thread_woke = threading.Event()
+    external_cancel = threading.Event()
+
+    class BlockingCustomExecutor:
+        tags = frozenset({"custom"})
+
+        async def execute(self, call: NodeCall) -> Any:
+            def _block() -> str:
+                assert call.cancel_event is not None
+                if call.cancel_event.wait(timeout=2.0):
+                    thread_woke.set()
+                    return "cancelled-in-thread"
+                return "timed-out-in-thread"
+
+            return await anyio.to_thread.run_sync(_block, abandon_on_cancel=True)
+
+    class InjectExtCancelMW:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            return await call_next(replace(call, cancel_event=external_cancel))
+
+    @node(tags="custom", timeout=0.03)
+    def custom_blocking() -> str:
+        return "unused"
+
+    rt_custom = Runtime(
+        executors=[BlockingCustomExecutor()],
+        middlewares=default_middlewares(outer=[InjectExtCancelMW()]),
+    )
+    with pytest.raises(NodeTimeoutError):
+        await rt_custom.arun(custom_blocking)
+    assert thread_woke.wait(timeout=1.0)
+    assert external_cancel.is_set() is False
+
+    # 3. Inner node swallowing CancelledError still raises Node/FlowTimeoutError
+    @node(timeout=0.03)
+    async def swallow_cancel_node() -> str:
+        try:
+            await asyncio.sleep(1.0)
+        except asyncio.CancelledError:
+            return "swallowed"
+        return "done"
+
+    with pytest.raises(NodeTimeoutError):
+        await Runtime().arun(swallow_cancel_node)
+
+    @node
+    async def swallow_cancel_flow() -> str:
+        try:
+            await asyncio.sleep(1.0)
+        except asyncio.CancelledError:
+            return "swallowed"
+        return "done"
+
+    with pytest.raises(FlowTimeoutError):
+        await Runtime().aexecute(swallow_cancel_flow, flow_timeout=0.03)
+
+    # 4. BS-01: Node without timeout under flow_timeout never becomes NodeTimeoutError
+    @node
+    def no_timeout_node() -> int:
+        return 1
+
+    jitter_call = NodeCall(
+        run_id="r",
+        flow_name="f",
+        step_path="/@no_timeout_node",
+        spec=no_timeout_node.spec,
+        timeout_s=0.05,
+        flow_deadline_mono=time.monotonic() + 10.0,
+        flow_timeout_s=0.05,
+    )
+    built_err = _build_timeout_error(jitter_call, 0.05)
+    assert isinstance(built_err, FlowTimeoutError)
+
+    # 5. Par branch raising CancelledError never returns (None, ok)
+    sibling_cancelled = False
+    sibling_started = asyncio.Event()
+
+    @node
+    async def raise_cancel_branch() -> int:
+        await sibling_started.wait()
+        raise asyncio.CancelledError("branch-cancel")
+
+    @node
+    async def slow_ok_branch() -> int:
+        nonlocal sibling_cancelled
+        sibling_started.set()
+        try:
+            await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            sibling_cancelled = True
+            raise
+        return 42
+
+    with pytest.raises(asyncio.CancelledError):
+        await Runtime().arun(par(raise_cancel_branch, slow_ok_branch))
+    assert sibling_cancelled is True
+
+    # 6. LocalRunner.arun accepts kwargs=None and metadata=None (A-18(6)) & Node.arun
+    @node
+    def id_node(x: int) -> int:
+        return x
+
+    assert await id_node.arun(9) == 9
+    assert (
+        await LocalRunner().arun(
+            id_node.compile(), args=(7,), kwargs=None, metadata=None
+        )
+        == 7
+    )
+    assert toggle_validation_middleware((), False) == ()
+
+
+async def test_parallel_timeout_retry_chaos_no_silent_none() -> None:
+    from streamlet.ir import flatten_exception_group
+
+    @node(
+        timeout=0.003,
+        retry=RetryPolicy(max_attempts=3, backoff_s=0.001),
+    )
+    async def jittery(val: int) -> int:
+        delay = 0.0045 if (val % 3 == 0) else 0.001
+        await anyio.sleep(delay)
+        return val + 100
+
+    rt = Runtime(concurrency=2)
+    flow = par(jittery(1), jittery(2), jittery(3), jittery(4)).compile()
+    successes = 0
+    timeouts = 0
+    for _ in range(180):
+        try:
+            res = await rt.arun(flow)
+        except Exception as exc:
+            leaves = flatten_exception_group(exc)
+            assert leaves and all(
+                isinstance(leaf, (RetryExhaustedError, NodeTimeoutError))
+                for leaf in leaves
+            )
+            timeouts += 1
+        else:
+            successes += 1
+            assert isinstance(res, tuple) and len(res) == 4
+            assert all(isinstance(item, int) for item in res)
+    assert successes + timeouts == 180
+
+
+async def test_sync_run_context_parity_broken_str_and_lifo_guards(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # A-02: Runtime.run() has zero NoEventLoopError __context__ pollution vs arun()
+    @node
+    def boom() -> int:
+        raise ValueError("clean-err")
+
+    sync_exc_holder: list[BaseException] = []
+
+    def _run_in_fresh_thread() -> None:
+        try:
+            Runtime().run(boom)
+        except ValueError as exc:
+            sync_exc_holder.append(exc)
+
+    t = threading.Thread(target=_run_in_fresh_thread)
+    t.start()
+    t.join()
+    assert len(sync_exc_holder) == 1
+    assert sync_exc_holder[0].__context__ is None
+
+    with pytest.raises(ValueError, match="clean-err") as async_exc:
+        await Runtime().arun(boom)
+    assert async_exc.value.__context__ is None
+
+    # A-03: Broken __str__() isolated across ErrorRecord, Safe, Catch, Retry, Log
+    class BrokenStrError(Exception):
+        def __str__(self) -> str:
+            raise RuntimeError("str exploded")
+
+    @node(retry=RetryPolicy(max_attempts=2, backoff_s=0.0))
+    def raise_broken() -> int:
+        raise BrokenStrError()
+
+    @node
+    def recover(err: Any) -> str:
+        return err.message
+
+    log_mw = LoggingMiddleware(logger_name="streamlet.broken_str", level=logging.INFO)
+    rt_log = Runtime(middlewares=default_middlewares(outer=[log_mw]))
+    with caplog.at_level(logging.INFO, logger="streamlet.broken_str"):
+        res_safe = await rt_log.arun(safe(raise_broken))
+    assert not res_safe.ok and res_safe.error is not None
+    assert "BrokenStrError" in res_safe.error.message
+    assert "__str__ raised RuntimeError" in res_safe.error.message
+    assert "Node failed:" in caplog.text
+
+    from streamlet import Error
+
+    caught_msg = await rt_log.arun(raise_broken | recover(err=Error))
+    assert "__str__ raised RuntimeError" in caught_msg
+
+    # A-13: Runtime.__exit__() empty-stack and LIFO order checks
+    rt_a = Runtime(resources={"r": "a"})
+    rt_b = Runtime(resources={"r": "b"})
+    with pytest.raises(RuntimeError, match="without matching __enter__"):
+        rt_a.__exit__(None, None, None)
+
+    rt_a.__enter__()
+    rt_b.__enter__()
+    try:
+        with pytest.raises(RuntimeError, match="LIFO order"):
+            rt_a.__exit__(None, None, None)
+    finally:
+        rt_b.__exit__(None, None, None)
+        rt_a.__exit__(None, None, None)

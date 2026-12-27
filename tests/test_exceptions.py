@@ -18,7 +18,31 @@ from streamlet.exceptions import (
     RetryExhaustedError,
     SyncAwaitableError,
 )
-from streamlet.spi import dumps, loads
+from streamlet.spi import NodeCall, dumps, loads
+from tests.conftest import ExcGroup
+
+
+class _CustomSlottedError(StreamletError):
+    __slots__ = ("code", "__secret")
+
+    def __init__(self, code: int, *, detail: str, secret: str) -> None:
+        self.code = code
+        self.__secret = secret
+        self.detail = detail
+        super().__init__(f"{code}: {detail}")
+
+    @property
+    def secret(self) -> str:
+        return self.__secret
+
+
+class _CustomSlottedSignal(FlowControlSignal):
+    __slots__ = ("ticket",)
+
+    def __init__(self, ticket: str, *, ttl: int) -> None:
+        self.ticket = ticket
+        self.ttl = ttl
+        super().__init__(f"ticket:{ticket}", step_path="/x[hitl:wait]")
 
 
 def test_top_level_exports_exact_15() -> None:
@@ -163,3 +187,77 @@ def test_result_invariants_and_unwrap() -> None:
         Result(ok=False, value=None, error=None)
     with pytest.raises(ValueError, match="cannot carry a value"):
         Result(ok=False, value=1, error=err)
+
+
+def test_custom_exception_and_signal_subclass_serialization() -> None:
+    err = _CustomSlottedError(503, detail="upstream down", secret="tok-1")
+    sig = _CustomSlottedSignal("t-42", ttl=60)
+    for obj in (err, sig):
+        for cloned in (
+            pickle.loads(pickle.dumps(obj)),
+            loads(dumps(obj)),
+            copy.deepcopy(obj),
+        ):
+            assert type(cloned) is type(obj)
+            assert str(cloned) == str(obj)
+            if isinstance(obj, _CustomSlottedError):
+                assert isinstance(cloned, _CustomSlottedError)
+                assert cloned.code == 503
+                assert cloned.detail == "upstream down"
+                assert cloned.secret == "tok-1"
+            else:
+                assert isinstance(cloned, _CustomSlottedSignal)
+                assert cloned.ticket == "t-42"
+                assert cloned.ttl == 60
+                assert cloned.step_path == "/x[hitl:wait]"
+
+
+def test_error_record_unified_retryable_sub_errors_and_unwrap() -> None:
+    # Unified retryable via is_exception_retryable (A-15)
+    eg_blocked = ExcGroup("eg", [ValueError("ok"), InputValidationError("bad-in")])
+    rec_blocked = ErrorRecord.from_exception(eg_blocked)
+    assert rec_blocked.retryable is False
+    assert len(rec_blocked.sub_errors) == 2
+    assert rec_blocked.sub_errors[0].matches(ValueError)
+    assert rec_blocked.sub_errors[1].matches(InputValidationError)
+    assert not rec_blocked.matches(ValueError)
+    assert rec_blocked.matches(ValueError, InputValidationError)
+
+    eg_same = ExcGroup("eg", [ValueError("v1"), ExcGroup("sub", [ValueError("v2")])])
+    rec_same = ErrorRecord.from_exception(eg_same)
+    assert rec_same.retryable is True
+    assert len(rec_same.sub_errors) == 2
+    assert rec_same.matches(ValueError)
+    assert rec_same.cause is not None
+
+    # node_name & step_path capture + structured Result.unwrap() (A-15)
+    sig = FlowControlSignal("wait", step_path="/x[hitl:a]")
+    rec_sig = ErrorRecord.from_exception(sig)
+    assert rec_sig.retryable is False
+    assert rec_sig.step_path == "/x[hitl:a]"
+
+    in_err = InputValidationError("bad input", node_name="parse_step")
+    rec_in = ErrorRecord.from_exception(in_err)
+    assert rec_in.retryable is False
+    assert rec_in.node_name == "parse_step"
+    with pytest.raises(StreamletError) as unwrapped:
+        Result.failure(rec_in).unwrap()
+    assert unwrapped.value.node_name == "parse_step"
+    assert unwrapped.value.retryable is False
+    assert unwrapped.value.context == {"error": rec_in}
+
+    # NodeCall strips flow_timeout_s as transient on serialization (A-18)
+    @streamlet.node
+    def identity(x: int) -> int:
+        return x
+
+    call = NodeCall(
+        run_id="r",
+        flow_name="f",
+        step_path="/@identity",
+        spec=identity.spec,
+        args=(1,),
+        flow_timeout_s=12.5,
+    )
+    restored_call = loads(dumps(call))
+    assert restored_call.flow_timeout_s is None

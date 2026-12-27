@@ -37,6 +37,7 @@ from streamlet.local import (
 )
 from streamlet.mermaid import MermaidCompiler
 from streamlet.spi import (
+    NO_PIPE,
     Executor,
     ExtensionContext,
     ExtensionHandler,
@@ -131,8 +132,25 @@ async def check_dsl_inference() -> None:
     f_loop = loop(inc, max_steps=3)
     assert_type(f_loop, Flow[int])
 
-    f_par = par(inc, to_str)
-    assert_type(f_par, Flow[tuple[Any, ...]])
+    f_par1 = par(inc)
+    assert_type(f_par1, Flow[tuple[int]])
+    f_par2 = par(inc, to_str)
+    assert_type(f_par2, Flow[tuple[int, str]])
+    f_par3 = par(inc, to_str, log_void)
+    assert_type(f_par3, Flow[tuple[int, str, None]])
+    f_par4 = par(inc, to_str, log_void, make_sub)
+    assert_type(f_par4, Flow[tuple[int, str, None, str]])
+    f_par5 = par(inc, to_str, log_void, make_sub, inc)
+    assert_type(f_par5, Flow[tuple[Any, ...]])
+    assert_type(f_par2.run(1), tuple[int, str])
+
+    # Node.run / Node.arun bind ParamSpec P (A-07)
+    @node
+    def kw_node(a: int, *, flag: bool = False) -> str:
+        return f"{a}:{flag}"
+
+    assert_type(kw_node.run(1, flag=True), str)
+    assert_type(await kw_node.arun(1, flag=True), str)
 
     f_fb = inc | to_str
     assert_type(f_fb, Flow[int | str])
@@ -161,6 +179,9 @@ class _MyMiddleware:
 class _MyExtHandler:
     async def __call__(self, ctx: ExtensionContext) -> Any:
         assert_type(ctx.active_error, ErrorRecord | None)
+        assert_type(ctx.remaining_timeout(), float | None)
+        assert_type(ctx.is_cancelled(), bool)
+        _ = NO_PIPE
         return await ctx.eval_child(0)
 
 
@@ -218,4 +239,6 @@ def check_spi_conformance() -> None:
     assert_type(rt.with_(validate=False), Runtime)
     rt_custom = Runtime(runner=wrapped)
     assert_type(rt_custom.runner, FlowRunner)
+    rt_pos = Runtime(wrapped)
+    assert_type(rt_pos.runner, FlowRunner)
     del runner, compiler

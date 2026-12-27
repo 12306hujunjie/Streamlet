@@ -784,3 +784,127 @@ def test_positional_only_with_var_kwargs_bind() -> None:
 
     with pytest.raises(WiringError, match="Invalid binding"):
         (inc >> posonly_no_kw(x=99)).compile()
+
+
+def test_importable_node_cloudpickle_roundtrip_equality_and_hash() -> None:
+    compiled = wf.build_ref_flow().compile()
+    restored = loads(dumps(compiled))
+    assert restored == compiled
+    assert hash(restored) == hash(compiled)
+    assert restored.node_specs[wf.double_value.id].fn is wf.double_value.fn
+
+    restored_node = loads(dumps(wf.double_value))
+    assert restored_node == wf.double_value
+    assert hash(restored_node) == hash(wf.double_value)
+    assert restored_node.spec.fn is wf.double_value.fn
+
+
+def test_all_ir_flow_node_and_compiled_flow_hashable_with_unhashable_fields() -> None:
+    class UnhashableBox:
+        __hash__ = None  # type: ignore[assignment]
+
+        def __init__(self, v: int) -> None:
+            self.v = v
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, UnhashableBox) and self.v == other.v
+
+    box = UnhashableBox(1)
+
+    @node(meta={"box": box})
+    def meta_node(x: int) -> int:
+        return x + 1
+
+    ext_flow = ext("k", "e", config={"box": box})
+    route_expr = Route(branches=(([1, 2], meta_node.expr),), default=ext_flow.expr)
+    route_expr_2 = Route(branches=(([1, 2], meta_node.expr),), default=ext_flow.expr)
+    assert route_expr == route_expr_2
+    assert hash(route_expr) == hash(route_expr_2)
+
+    from streamlet import Flow
+
+    as_flow = Flow(meta_node.expr)
+    assert meta_node == as_flow
+    assert hash(meta_node) == hash(as_flow)
+
+    composed = meta_node >> ext_flow
+    compiled = composed.compile()
+    assert isinstance(hash(meta_node), int)
+    assert isinstance(hash(ext_flow), int)
+    assert isinstance(hash(composed), int)
+    assert isinstance(hash(compiled), int)
+    assert {composed, meta_node, compiled} == {composed, meta_node, compiled}
+
+
+def test_freeze_mapping_depth_two_and_boundary_guards() -> None:
+    # A-12: depth >= 2 mutable mapping inside FrozenMap is recursively frozen
+    already_frozen = FrozenMap({"a": FrozenMap({"b": FrozenMap({"c": 1})})})
+    assert freeze_mapping(already_frozen) is already_frozen
+
+    nested_mutable = FrozenMap({"a": FrozenMap({"b": {"c": 1}, "items": [1, 2]})})
+    frozen = freeze_mapping(nested_mutable)
+    assert frozen is not nested_mutable
+    assert isinstance(frozen["a"]["b"], FrozenMap)
+    assert frozen["a"]["b"]["c"] == 1
+    assert isinstance(frozen["a"]["items"], list)
+
+    # A-17: Route rejects NaN key
+    spec = NodeSpec(id="nan.n", name="n", fn=lambda x: x, is_async=False)
+    ne = NodeExpr(spec)
+    with pytest.raises(WiringError, match="NaN"):
+        Route(branches=((float("nan"), ne),))
+
+    # A-17: to_static_path only normalizes ASCII digits
+    assert to_static_path(("m²", "i٣", "c0#²", "c²#1", "m12", "i3", "c0#2")) == (
+        "m²",
+        "i٣",
+        "c0#²",
+        "c²#1",
+        "m*",
+        "i*",
+        "c0",
+    )
+
+    # A-17: _digest_route uses module-qualified type names
+    class KeyType:
+        def __repr__(self) -> str:
+            return "K"
+
+    KeyA = type("KeyType", (KeyType,), {"__module__": "mod_a"})
+    KeyB = type("KeyType", (KeyType,), {"__module__": "mod_b"})
+    assert topology_digest(Route(branches=((KeyA(), ne),))) != topology_digest(
+        Route(branches=((KeyB(), ne),))
+    )
+
+    # A-18: OutputRef rejects void NodeExpr and pipe_out='empty' ExtExpr + alias hint
+    @node(void=True)
+    def void_n() -> None:
+        return None
+
+    with pytest.raises(WiringError, match="void node"):
+        _ = void_n.out
+    with pytest.raises(WiringError, match="pipe_out='empty'"):
+        _ = ext("k", "e", pipe_out="empty").out
+    with pytest.raises(WiringError, match=r"wrap with named\('alias', flow\)"):
+        OutputRef(Seq((ne, ne)))
+
+    # A-16: PASSTHROUGH_ERRORS, path/site helpers, cycle-safe flatten_exception_group
+    from streamlet import ir
+
+    assert "PASSTHROUGH_ERRORS" in ir.__all__
+    assert ir.ext_child_segment(2) == "c2"
+    assert ir.ext_child_segment(2, 3) == "c2#3"
+    assert ir.bind_arg_site(("s0",), 2, 1) == ("s0", "$bind", "$bind", "$arg[1]")
+    assert ir.bind_kw_site(("s0",), 1, "k") == ("s0", "$bind", "$kw[k]")
+
+    class CyclicGroup(Exception):
+        def __init__(self) -> None:
+            super().__init__("cyclic")
+            self.exceptions: tuple[BaseException, ...] = ()
+
+    g1 = CyclicGroup()
+    g2 = CyclicGroup()
+    leaf = ValueError("leaf")
+    g1.exceptions = (g2, leaf)
+    g2.exceptions = (g1,)
+    assert ir.flatten_exception_group(g1) == [leaf]

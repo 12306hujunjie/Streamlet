@@ -418,3 +418,99 @@ def test_posonly_optional_with_var_kwargs_validation_parity() -> None:
     # Without **kw, pos-only passed by keyword still raises InputValidationError
     with pytest.raises(InputValidationError, match="Binding failed"):
         rt_val.run(no_var_kw, x=99)
+
+
+def test_explicit_signature_and_basemodel_custom_init_reflection() -> None:
+    import inspect
+
+    from pydantic import BaseModel
+
+    # A-04: Wrapper with __wrapped__ + explicit __signature__ stops at __signature__
+    def orig_fn(x: str) -> str:
+        return x
+
+    @functools.wraps(orig_fn)
+    def sig_override(*args: Any, **kwargs: Any) -> Any:
+        return args[0] + 10
+
+    sig_override.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
+        parameters=[
+            inspect.Parameter(
+                "n",
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                annotation="int",
+            )
+        ],
+        return_annotation="int",
+    )
+
+    rt = Runtime()
+    sig_node = node(name="sig_override")(sig_override)
+    assert rt.run(sig_node, "5") == 15
+    with pytest.raises(InputValidationError):
+        rt.run(sig_node, "not-an-int")
+
+    @functools.wraps(orig_fn)
+    def bad_ret_sig(*args: Any, **kwargs: Any) -> Any:
+        return "not-an-int"
+
+    bad_ret_sig.__signature__ = sig_override.__signature__  # type: ignore[attr-defined]
+    with pytest.raises(OutputValidationError):
+        rt.run(node(name="bad_ret")(bad_ret_sig), "3")
+
+    # A-04: BaseModel with custom __init__ validates __init__ params, not -> None
+    class CustomInitModel(BaseModel):
+        total: int
+
+        def __init__(self, raw: int) -> None:
+            super().__init__(total=raw * 2)
+
+    custom_model_node = node(CustomInitModel)
+    inst = rt.run(custom_model_node, "21")
+    assert isinstance(inst, CustomInitModel) and inst.total == 42
+    with pytest.raises(InputValidationError):
+        rt.run(custom_model_node, "bad")
+
+    # Plain class with explicit __signature__
+    class SigClass:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.value = args[0]
+
+    SigClass.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
+        parameters=[
+            inspect.Parameter(
+                "val", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=int
+            )
+        ]
+    )
+    sc_inst = rt.run(node(SigClass), "8")
+    assert isinstance(sc_inst, SigClass) and sc_inst.value == 8
+
+
+def test_warned_unresolvable_cache_is_bounded_and_thread_safe() -> None:
+    import threading
+
+    from streamlet import validation
+
+    clear_adapter_cache()
+    barrier = threading.Barrier(4)
+
+    def worker(worker_id: int) -> None:
+        barrier.wait()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            for idx in range(300):
+                validation._warn_unresolvable(
+                    f"fn_{worker_id}_{idx}", "MissingType", NameError("missing")
+                )
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(validation._WARNED_UNRESOLVABLE) <= validation._ADAPTER_CACHE_SIZE
+    assert len(validation._WARNED_UNRESOLVABLE) == validation._ADAPTER_CACHE_SIZE
+    clear_adapter_cache()
+    assert len(validation._WARNED_UNRESOLVABLE) == 0

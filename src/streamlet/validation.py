@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import inspect
 import warnings
 from collections.abc import Callable, Mapping
@@ -91,15 +92,62 @@ def clear_adapter_cache() -> None:
     _WARNED_UNRESOLVABLE.clear()
 
 
+def _callable_label(fn: Any, node_name: str | None = None) -> str:
+    if node_name:
+        return node_name
+    qualname = getattr(fn, "__qualname__", None)
+    if isinstance(qualname, str) and qualname:
+        return qualname
+    return type(fn).__qualname__
+
+
+def _unwrap_callable(fn: Any) -> Any:
+    target = fn
+    while True:
+        if isinstance(target, functools.partial):
+            target = target.func
+        elif isinstance(target, staticmethod):
+            target = target.__func__
+        elif hasattr(target, "__wrapped__"):
+            unwrapped = inspect.unwrap(target)
+            if unwrapped is target:
+                return target
+            target = unwrapped
+        else:
+            return target
+
+
 def _hint_target(fn: Callable[..., Any]) -> Any:
-    if inspect.isroutine(fn) or isinstance(fn, type):
-        return fn
-    target: Any = fn
-    return target.__call__
+    target = _unwrap_callable(fn)
+    if isinstance(target, type):
+        if issubclass(target, BaseModel):
+            return target
+        init_fn = target.__init__
+        if init_fn is object.__init__:
+            return (
+                _unwrap_callable(target.__new__)
+                if target.__new__ is not object.__new__
+                else None
+            )
+        return _unwrap_callable(init_fn)
+    if inspect.isroutine(target):
+        return target
+    if not callable(target):
+        return None
+    return _unwrap_callable(target.__call__)
 
 
-def _extract_globals(fn: Callable[..., Any]) -> dict[str, Any] | None:
-    target_globals = getattr(_hint_target(fn), "__globals__", None)
+def _uses_init_hints(fn: Callable[..., Any]) -> bool:
+    target = _unwrap_callable(fn)
+    return (
+        isinstance(target, type)
+        and not issubclass(target, BaseModel)
+        and target.__init__ is not object.__init__
+    )
+
+
+def _extract_globals(target: Any) -> dict[str, Any] | None:
+    target_globals = getattr(target, "__globals__", None)
     return target_globals if isinstance(target_globals, dict) else None
 
 
@@ -136,14 +184,19 @@ def _resolve_single_annotation(
 
 
 def _resolve_hints(
-    fn: Callable[..., Any], signature: inspect.Signature
+    fn: Callable[..., Any],
+    signature: inspect.Signature,
+    *,
+    node_name: str | None = None,
 ) -> dict[str, Any]:
     target = _hint_target(fn)
+    if target is None:
+        return {}
     try:
-        return get_type_hints(target, include_extras=True)
+        resolved = dict(get_type_hints(target, include_extras=True))
     except Exception:
-        globalns = _extract_globals(fn)
-        fn_name = getattr(target, "__qualname__", repr(fn))
+        globalns = _extract_globals(target)
+        fn_name = _callable_label(target, node_name)
         resolved = {
             name: _resolve_single_annotation(param.annotation, globalns, fn_name)
             for name, param in signature.parameters.items()
@@ -153,11 +206,18 @@ def _resolve_hints(
             resolved["return"] = _resolve_single_annotation(
                 signature.return_annotation, globalns, fn_name
             )
-        return resolved
+    if _uses_init_hints(fn):
+        resolved.pop("return", None)
+    return resolved
 
 
 def validate_value(
-    value: Any, annotation: Any, *, is_output: bool = False, context: str = ""
+    value: Any,
+    annotation: Any,
+    *,
+    is_output: bool = False,
+    context: str = "",
+    node_name: str | None = None,
 ) -> Any:
     """Validate and coerce ``value`` against ``annotation`` using Pydantic v2."""
     adapter = get_type_adapter(annotation)
@@ -168,7 +228,7 @@ def validate_value(
     except ValidationError as exc:
         error_cls = OutputValidationError if is_output else InputValidationError
         message = f"{context}: {exc}" if context else str(exc)
-        raise error_cls(message) from exc
+        raise error_cls(message, node_name=node_name) from exc
 
 
 def _should_skip(value: Any, skip_value: Callable[[Any], bool] | None) -> bool:
@@ -181,11 +241,12 @@ def _validate_param(
     annotation: Any,
     fn_name: str,
     skip_value: Callable[[Any], bool] | None,
+    node_name: str | None = None,
 ) -> Any:
     def _validate_one(value: Any, context: str) -> Any:
         if _should_skip(value, skip_value):
             return value
-        return validate_value(value, annotation, context=context)
+        return validate_value(value, annotation, context=context, node_name=node_name)
 
     if param.kind is inspect.Parameter.VAR_POSITIONAL:
         return tuple(
@@ -205,19 +266,23 @@ def _validate_inputs(
     args: tuple[Any, ...],
     kwargs: Mapping[str, Any],
     skip_value: Callable[[Any], bool] | None,
+    *,
+    node_name: str | None = None,
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-    signature = inspect_signature(fn)
-    fn_name = getattr(fn, "__qualname__", repr(fn))
+    signature = inspect_signature(fn, node_name=node_name)
+    fn_name = _callable_label(fn, node_name)
     try:
         bound = signature.bind(*args, **kwargs)
     except TypeError as exc:
-        raise InputValidationError(f"Binding failed for {fn_name}: {exc}") from exc
-    hints = _resolve_hints(fn, signature)
+        raise InputValidationError(
+            f"Binding failed for {fn_name}: {exc}", node_name=node_name
+        ) from exc
+    hints = _resolve_hints(fn, signature, node_name=node_name)
     for name, raw_value in list(bound.arguments.items()):
         if name in hints:
             param = signature.parameters[name]
             bound.arguments[name] = _validate_param(
-                param, raw_value, hints[name], fn_name, skip_value
+                param, raw_value, hints[name], fn_name, skip_value, node_name
             )
     return bound.args, dict(bound.kwargs)
 
@@ -226,21 +291,24 @@ def _validate_output(
     fn: Callable[..., Any],
     value: Any,
     skip_value: Callable[[Any], bool] | None,
+    *,
+    node_name: str | None = None,
 ) -> Any:
     if _should_skip(value, skip_value):
         return value
-    signature = inspect_signature(fn)
+    signature = inspect_signature(fn, node_name=node_name)
     if signature.return_annotation is inspect.Parameter.empty:
         return value
-    return_annotation = _resolve_hints(fn, signature).get(
+    return_annotation = _resolve_hints(fn, signature, node_name=node_name).get(
         "return", inspect.Parameter.empty
     )
-    fn_name = getattr(fn, "__qualname__", repr(fn))
+    fn_name = _callable_label(fn, node_name)
     return validate_value(
         value,
         return_annotation,
         is_output=True,
         context=f"{fn_name} -> return",
+        node_name=node_name,
     )
 
 
@@ -260,12 +328,19 @@ class PydanticValidationMiddleware:
         """Validate inputs before ``call_next`` and outputs afterward."""
         if call.spec.meta.get("validate") is False:
             return await call_next(call)
+        node_name = call.spec.name
         validated_args, validated_kwargs = _validate_inputs(
-            call.spec.fn, call.args, call.kwargs, self._skip_value
+            call.spec.fn,
+            call.args,
+            call.kwargs,
+            self._skip_value,
+            node_name=node_name,
         )
         result = await call_next(
             replace(call, args=validated_args, kwargs=validated_kwargs)
         )
         if not self._validate_outputs or extract_subflow_expr(result) is not None:
             return result
-        return _validate_output(call.spec.fn, result, self._skip_value)
+        return _validate_output(
+            call.spec.fn, result, self._skip_value, node_name=node_name
+        )

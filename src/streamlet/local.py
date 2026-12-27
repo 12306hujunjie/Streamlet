@@ -83,21 +83,30 @@ def _guard_bounded_runner(runner_id: int, concurrency: int | None) -> Iterator[N
         _BOUNDED_RUNNERS.reset(token)
 
 
-def _is_current_task_cancelled() -> bool:
+def _current_asyncio_cancelling() -> int:
+    # AnyIO only balances Task.cancel() with Task.uncancel() on Python 3.11+,
+    # so backported Task.cancelling() on Python 3.10 (e.g. backports.asyncio.runner)
+    # stays permanently > 0 after any cancelled CancelScope exits.
+    if sys.version_info >= (3, 11):
+        asyncio_mod = sys.modules.get("asyncio")
+        if asyncio_mod is not None:
+            try:
+                task = asyncio_mod.current_task()
+            except RuntimeError:
+                task = None
+            cancelling = getattr(task, "cancelling", None)
+            if callable(cancelling):
+                return int(cancelling())
+    return 0
+
+
+def _is_current_task_cancelled(cancelling_baseline: int = 0) -> bool:
     try:
         if anyio.current_effective_deadline() == -math.inf:
             return True
     except RuntimeError:
         return False
-    asyncio_mod = sys.modules.get("asyncio")
-    if asyncio_mod is None:
-        return False
-    try:
-        task = asyncio_mod.current_task()
-    except RuntimeError:
-        return False
-    cancelling = getattr(task, "cancelling", None)
-    return callable(cancelling) and bool(cancelling() > 0)
+    return _current_asyncio_cancelling() > cancelling_baseline
 
 
 class _AttemptCancelEvent(threading.Event):
@@ -114,6 +123,7 @@ class _AttemptCancelEvent(threading.Event):
         self._scopes = scopes
         self._deadline_mono = deadline_mono
         self._owner_thread = threading.get_ident()
+        self._cancelling_at_enter = _current_asyncio_cancelling()
         self._finished = False
 
     def mark_finished(self) -> None:
@@ -129,8 +139,8 @@ class _AttemptCancelEvent(threading.Event):
             return True
         if self._deadline_mono is not None and time.monotonic() >= self._deadline_mono:
             return True
-        return (
-            threading.get_ident() == self._owner_thread and _is_current_task_cancelled()
+        return threading.get_ident() == self._owner_thread and (
+            _is_current_task_cancelled(self._cancelling_at_enter)
         )
 
     def is_set(self) -> bool:

@@ -1574,3 +1574,43 @@ async def test_unified_cancellation_across_scopes_race_and_asyncio(
 
     soon = _AttemptCancelEvent(deadline_mono=time.monotonic() + 0.03)
     assert soon.wait(timeout=0.5) is True
+
+    # 5. Cleanup flow inside CancelScope(shield=True) after outer cancellation
+    #    must not false-positive in _check_not_cancelled despite task.cancelling() > 0;
+    #    and leaked backported Task.cancelling() on Python < 3.11 must be ignored.
+    cleanup_seen: list[bool] = []
+
+    @node(timeout=1.0)
+    async def cleanup_node() -> str:
+        cleanup_seen.append(current_flow().node.is_cancelled())
+        return "cleaned"
+
+    @node
+    async def outer_with_shielded_cleanup() -> str:
+        try:
+            await anyio.sleep(5.0)
+        finally:
+            with anyio.CancelScope(shield=True):
+                res = await Runtime().arun(cleanup_node)
+                assert res == "cleaned"
+        return "unreachable"
+
+    with anyio.move_on_after(0.02):
+        await Runtime().arun(outer_with_shielded_cleanup)
+    assert cleanup_seen == [False]
+
+    class _LeakedBackportTask:
+        @staticmethod
+        def cancelling() -> int:
+            return 3
+
+    class _FakeAsyncioWithLeakedTask:
+        @staticmethod
+        def current_task() -> Any:
+            return _LeakedBackportTask()
+
+    monkeypatch.setattr(anyio, "current_effective_deadline", lambda: math.inf)
+    monkeypatch.setitem(sys.modules, "asyncio", _FakeAsyncioWithLeakedTask())  # type: ignore[arg-type]
+    monkeypatch.setattr(sys, "version_info", (3, 10, 22, "final", 0))
+    assert _is_current_task_cancelled() is False
+    monkeypatch.undo()

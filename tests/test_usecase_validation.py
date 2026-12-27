@@ -828,6 +828,71 @@ def test_unresolvable_warning_cache_is_bounded_and_thread_safe() -> None:
     assert len([w for w in reset_warn if issubclass(w.category, RuntimeWarning)]) == 1
 
 
+def test_unresolvable_warning_lock_reentrant_under_gc_and_sync_eviction() -> None:
+    clear_adapter_cache()
+    mw = PydanticValidationMiddleware()
+    del_calls = 0
+
+    async def _noop(call: NodeCall) -> Any:
+        return call.args[0]
+
+    class _ReentrantStr(str):
+        def __del__(self) -> None:
+            nonlocal del_calls
+            del_calls += 1
+            clear_adapter_cache()
+
+    class _CyclicCleaner:
+        peer: Any = None
+
+        def __del__(self) -> None:
+            nonlocal del_calls
+            del_calls += 1
+            clear_adapter_cache()
+
+    def _run_missing(node_name: str, missing_type: str) -> None:
+        def _fn(x: Any) -> Any:
+            return x
+
+        _fn.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
+            parameters=[
+                inspect.Parameter(
+                    "x",
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    annotation=ForwardRef(missing_type),
+                )
+            ]
+        )
+        spec = NodeSpec(id=f"reent.{node_name}", name=node_name, fn=_fn, is_async=False)
+        call = NodeCall("r", "f", f"/@{node_name}", spec, args=("v",))
+        assert anyio.run(mw, call, _noop) == "v"
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        _run_missing(_ReentrantStr("evict_first"), "MissingFirst")
+        clear_adapter_cache()
+        assert del_calls >= 1
+
+        before_evict = del_calls
+        _run_missing(_ReentrantStr("evict_lru"), "MissingLru")
+        for idx in range(1050):
+            _run_missing(f"fill_{idx}", f"MissingFill_{idx}")
+        assert del_calls > before_evict
+
+        old_thresholds = gc.get_threshold()
+        try:
+            gc.set_threshold(1, 1, 1)
+            for idx in range(60):
+                a, b = _CyclicCleaner(), _CyclicCleaner()
+                a.peer = b
+                b.peer = a
+                del a, b
+                _run_missing(f"gc_warn_{idx}", f"MissingGc_{idx}")
+        finally:
+            gc.set_threshold(*old_thresholds)
+            clear_adapter_cache()
+
+
 def test_pep695_generic_functions_and_callable_classes_with_future_annotations() -> (
     None
 ):
@@ -1042,6 +1107,91 @@ local_child_node, local_sub_node = make_local_cases()
     ):
         with pytest.raises(InputValidationError):
             rt.run(bad_node, *bad_args)
+
+
+def test_pep695_local_lexical_ownership_cross_class_and_same_name_wraps() -> None:
+    if sys.version_info < (3, 12):
+        pytest.skip("PEP 695 syntax requires Python 3.12+")
+
+    source = """\
+from __future__ import annotations
+import functools
+from typing import Any, Self
+from streamlet import node
+
+T = int
+def _dec(fn: Any) -> Any:
+    @functools.wraps(fn)
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        return fn(*args, **kwargs)
+    return _wrapped
+
+def make_cases() -> dict[str, Any]:
+    def local_free(_self: Any, x: T) -> T: return x
+    class LocalHelper:
+        def helper_m(self, x: T) -> T: return x
+    class LocalCrossBox[T: str]:
+        @functools.wraps(LocalHelper.helper_m)
+        def m(self, *a: Any, **kw: Any) -> Any:
+            return LocalHelper.helper_m(self, *a, **kw)
+        @functools.wraps(local_free)
+        def free_m(self, *a: Any, **kw: Any) -> Any:
+            return local_free(self, *a, **kw)
+    class LocalBase:
+        @_dec
+        def m(self, x: T) -> T: return x
+    class LocalSub[T: str](LocalBase):
+        @functools.wraps(LocalBase.m)
+        def m(self, *a: Any, **kw: Any) -> Any: return LocalBase.m(self, *a, **kw)
+    class SameName:
+        @_dec
+        def m(self, x: T) -> T: return x
+    BaseSame = SameName
+    class SameName[T: str](BaseSame):
+        @functools.wraps(BaseSame.m)
+        def m(self, *a: Any, **kw: Any) -> Any: return BaseSame.m(self, *a, **kw)
+        def own(self, x: T) -> T: return x
+    class LocalGenBase[T: int]:
+        def __init__(self, value: T) -> None: self.value = value
+        @classmethod
+        def make(cls, x: T) -> Self: return cls(x)
+    class LocalGenSub[T: str](LocalGenBase): pass
+    return {
+        "cross": node(name="local_cross")(LocalCrossBox().m),
+        "free": node(name="local_free_wrap")(LocalCrossBox().free_m),
+        "sub_dec": node(name="local_sub_dec")(LocalSub().m),
+        "same_base": node(name="local_same_base")(SameName().m),
+        "same_own": node(name="local_same_own")(SameName().own),
+        "gen_make": node(name="local_gen_make")(LocalGenSub.make),
+        "gen_sub_cls": LocalGenSub,
+    }
+cases = make_cases()
+"""
+    rt = Runtime()
+    for base_ns in ({}, {"__name__": __name__}):
+        ns: dict[str, Any] = dict(base_ns)
+        exec(compile(source, "<pep695_local_ownership>", "exec"), ns)
+        cases = ns["cases"]
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            assert rt.run(cases["cross"], "11") == 11
+            assert rt.run(cases["free"], "12") == 12
+            assert rt.run(cases["sub_dec"], "13") == 13
+            assert rt.run(cases["same_base"], "14") == 14
+            assert rt.run(cases["same_own"], "hello") == "hello"
+            made = rt.run(cases["gen_make"], "15")
+            assert isinstance(made, cases["gen_sub_cls"]) and made.value == 15
+        assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
+        for bad_key, bad_val in (
+            ("cross", "not-int"),
+            ("free", "not-int"),
+            ("sub_dec", "not-int"),
+            ("same_base", "not-int"),
+            ("same_own", 123),
+            ("gen_make", "not-int"),
+        ):
+            with pytest.raises(InputValidationError):
+                rt.run(cases[bad_key], bad_val)
 
 
 async def test_typing_self_on_classmethod_bound_wrapped_and_partial_callables() -> None:

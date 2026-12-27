@@ -60,7 +60,7 @@ _REFLECTION_CACHE_SIZE: Final[int] = _ADAPTER_CACHE_SIZE
 _DEFAULT_ADAPTER_CONFIG: Final[ConfigDict] = ConfigDict(arbitrary_types_allowed=True)
 _TYPING_SELF: Final[Any] = getattr(typing, "Self", None)
 _WARNED_UNRESOLVABLE: OrderedDict[tuple[str, str], None] = OrderedDict()
-_WARNED_LOCK: Final[threading.Lock] = threading.Lock()
+_WARNED_LOCK: Final = threading.RLock()
 _ReflectionEntry: TypeAlias = tuple[
     weakref.ref[Any], inspect.Signature, Mapping[str, Any]
 ]
@@ -204,7 +204,9 @@ def clear_adapter_cache() -> None:
     """Clear the Pydantic adapter, reflection, and warning deduplication caches."""
     _cached_adapter.cache_clear()
     with _WARNED_LOCK:
+        stale_warned = list(_WARNED_UNRESOLVABLE.items())
         _WARNED_UNRESOLVABLE.clear()
+    stale_warned.clear()
     with _REFLECTION_LOCK:
         stale = list(_REFLECTION_CACHE.values())
         _REFLECTION_CACHE.clear()
@@ -300,17 +302,52 @@ def _member_matches_fn(attr: Any, raw_fn: Any, *, unwrap: bool) -> bool:
     return unwrap and inspect.isfunction(attr) and _unwrap_callable(attr) is raw_fn
 
 
+def _is_lexically_enclosed_by(raw_fn: Any, cls: type[Any]) -> bool:
+    raw_mod = getattr(raw_fn, "__module__", None)
+    if cls.__module__ != raw_mod and not (
+        raw_mod is None and cls.__module__ == "builtins"
+    ):
+        return False
+    if cls is raw_fn:
+        return True
+    raw_qualname = getattr(raw_fn, "__qualname__", None)
+    cls_qualname = getattr(cls, "__qualname__", None)
+    return (
+        isinstance(raw_qualname, str)
+        and isinstance(cls_qualname, str)
+        and raw_qualname.startswith(f"{cls_qualname}.")
+    )
+
+
 def _defining_class(owner: type[Any], raw_fn: Any) -> type[Any] | None:
     if isinstance(raw_fn, type) and raw_fn in owner.__mro__:
         return raw_fn
     for unwrap in (False, True):
-        for cls in owner.__mro__:
-            if any(
+        for cls in reversed(owner.__mro__):
+            if _is_lexically_enclosed_by(raw_fn, cls) and any(
                 _member_matches_fn(val, raw_fn, unwrap=unwrap)
                 for val in cls.__dict__.values()
             ):
                 return cls
     return None
+
+
+def _mro_enclosing_classes(owner: type[Any], raw_fn: Any) -> tuple[type[Any], ...]:
+    definer = _defining_class(owner, raw_fn)
+    if definer is None:
+        return ()
+    outers: list[type[Any]] = []
+    seen_qualnames: set[str] = {definer.__qualname__}
+    for cls in reversed(owner.__mro__):
+        if (
+            cls is not definer
+            and cls.__qualname__ not in seen_qualnames
+            and _is_lexically_enclosed_by(definer, cls)
+        ):
+            seen_qualnames.add(cls.__qualname__)
+            outers.append(cls)
+    outers.sort(key=lambda cls: len(cls.__qualname__))
+    return (*outers, definer)
 
 
 def _resolve_module_classes(
@@ -328,6 +365,21 @@ def _resolve_module_classes(
     return tuple(classes)
 
 
+def _resolve_module_enclosing(
+    raw_fn: Any, parts: list[str], owner: type[Any] | None
+) -> tuple[type[Any], ...]:
+    namespace = _extract_globals(raw_fn)
+    if namespace is None:
+        return ()
+    resolved = _resolve_module_classes(parts, namespace)
+    if not resolved or owner is None:
+        return resolved
+    definer = _defining_class(owner, raw_fn)
+    if definer is not None and definer is not resolved[-1]:
+        return (*resolved[:-1], definer)
+    return resolved
+
+
 def _enclosing_classes(raw_fn: Any, owner: type[Any] | None) -> tuple[type[Any], ...]:
     qualname = getattr(raw_fn, "__qualname__", None)
     if isinstance(qualname, str):
@@ -335,15 +387,10 @@ def _enclosing_classes(raw_fn: Any, owner: type[Any] | None) -> tuple[type[Any],
         if not parts:
             return ()
         if "<locals>" not in parts:
-            namespace = _extract_globals(raw_fn)
-            if namespace is not None:
-                resolved = _resolve_module_classes(parts, namespace)
-                if resolved:
-                    return resolved
-    if owner is None:
-        return ()
-    definer = _defining_class(owner, raw_fn)
-    return (definer,) if definer is not None else ()
+            resolved = _resolve_module_enclosing(raw_fn, parts, owner)
+            if resolved:
+                return resolved
+    return () if owner is None else _mro_enclosing_classes(owner, raw_fn)
 
 
 def _extract_type_params(target: Any, owner: type[Any] | None) -> dict[str, Any] | None:
@@ -413,12 +460,14 @@ def _substitute_self(annotation: Any, owner_cls: type[Any]) -> Any:
 def _warn_unresolvable(fn_name: str, raw_annotation: str, exc: Exception) -> None:
     cache_key = (fn_name, raw_annotation)
     should_warn = False
+    evicted: tuple[tuple[str, str], None] | None = None
     with _WARNED_LOCK:
         if cache_key not in _WARNED_UNRESOLVABLE:
             if len(_WARNED_UNRESOLVABLE) >= _ADAPTER_CACHE_SIZE:
-                _WARNED_UNRESOLVABLE.popitem(last=False)
+                evicted = _WARNED_UNRESOLVABLE.popitem(last=False)
             _WARNED_UNRESOLVABLE[cache_key] = None
             should_warn = True
+    del evicted
     if should_warn:
         warnings.warn(
             f"Pydantic skipped unresolvable forward ref {raw_annotation!r} "

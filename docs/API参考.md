@@ -167,7 +167,7 @@ assert (ten >> sub(b=3)).run() == 7
 
 - `[a, b]` 与 `par(a, b)` 都会把同一份上游输出（或入口参数）并发广播给每个分支，返回分支结果组成的 `tuple`。
 - **自动解包规则（严格保护可选默认参数）**：
-  - 仅当下游**必填**位置参数个数精确等于并行分支数（`min_pos == arity`，例如 `def merge(a, b, tag="ok")` 接 2 路 `Par`），或下游为纯变参（`def collect(*items)`，`min_pos == 0` 且含 `*args`）时，自动解包调用 `downstream(res_a, res_b)`；**绝不借用下游带默认值的可选位置参数位凑数**；
+  - 仅当下游**必填**位置参数个数精确等于并行分支数（`min_pos == arity`，例如 `def merge(a, b, tag="ok")` 接 2 路 `Par`），或下游为纯 `*args`（无自由命名位置参数且含 `*args`，如 `def collect(*items)`）时，自动解包调用 `downstream(res_a, res_b)`；**绝不借用下游带默认值的可选位置参数位凑数**；
   - 否则若下游允许接收 1 个位置参数（例如 `def summarize(pair, title="default")` 或 `def f(a, *rest)`），则把整个元组 `(res_a, res_b)` 作为单个参数传入，完整保留可选默认参数不被覆盖；
   - 否则若下游不接收任何位置参数，则丢弃上游值；其余不匹配场景在编译期抛出 `WiringError`。
 - `par(a, b)` 本身就是 `Flow`，适合直接作为入口执行、绑定参数 `par(a, b)(k=v)` 或配合 `|` 做兜底；`[a, b]` 是语法糖，适合放在 `>>` 管道中间。
@@ -207,7 +207,7 @@ assert (par(double, square) >> add_two).run(3) == 15
 # 可选参数不凑数（min_pos == 1）：整体接收元组，保留 title="default"
 assert (par(double, square) >> summarize).run(3) == "default:6+9"
 
-# 纯 *args（min_pos == 0）：自动解包任意分支数
+# 纯 *args（无自由命名位置参数）：自动解包任意分支数
 assert (par(double, square) >> collect).run(3) == [6, 9]
 
 # 终端并行：直接返回 tuple

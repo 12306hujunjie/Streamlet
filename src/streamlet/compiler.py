@@ -244,7 +244,7 @@ def _find_free_positional(
 
 def _remaining_arity(
     signature: inspect.Signature, spec: NodeSpec, bind: _PendingBind
-) -> tuple[int, int | None]:
+) -> tuple[int, int | None, bool]:
     _validate_partial_bind(signature, spec, bind)
     params = list(signature.parameters.values())
     _check_required_kwonly(params, spec, bind)
@@ -256,7 +256,8 @@ def _remaining_arity(
         1 for param in free_params if param.default is inspect.Parameter.empty
     )
     max_positional = None if (has_varargs and not blocked) else len(free_params)
-    return min_positional, max_positional
+    pure_varargs = has_varargs and not blocked and not free_params
+    return min_positional, max_positional, pure_varargs
 
 
 def _arity_fits(arity: int, min_pos: int, max_pos: int | None) -> bool:
@@ -264,7 +265,11 @@ def _arity_fits(arity: int, min_pos: int, max_pos: int | None) -> bool:
 
 
 def _select_pipe_mode(
-    spec: NodeSpec, pipe: _PipeShape, min_pos: int, max_pos: int | None
+    spec: NodeSpec,
+    pipe: _PipeShape,
+    min_pos: int,
+    max_pos: int | None,
+    pure_varargs: bool = False,
 ) -> PipeMode:
     if pipe.kind == "empty":
         if min_pos > 0:
@@ -283,7 +288,7 @@ def _select_pipe_mode(
     if max_pos == 0:
         return PipeMode.DISCARD
     if pipe.kind == "par":
-        if min_pos == pipe.arity or (max_pos is None and min_pos == 0):
+        if min_pos == pipe.arity or pure_varargs:
             return PipeMode.UNPACK_PAR
         if _arity_fits(1, min_pos, max_pos):
             return PipeMode.SINGLE
@@ -363,8 +368,10 @@ def _compile_node(
         _validate_partial_bind(signature, spec, ctx.pending_bind)
         mode = PipeMode.NONE
     else:
-        min_pos, max_pos = _remaining_arity(signature, spec, ctx.pending_bind)
-        mode = _select_pipe_mode(spec, ctx.pipe, min_pos, max_pos)
+        min_pos, max_pos, pure_varargs = _remaining_arity(
+            signature, spec, ctx.pending_bind
+        )
+        mode = _select_pipe_mode(spec, ctx.pipe, min_pos, max_pos, pure_varargs)
     _register_spec(spec, state)
     state.pipe_modes[leaf_static] = mode
     output_shape = _PIPE_EMPTY if spec.void else _PIPE_SINGLE
@@ -534,11 +541,11 @@ def _repeat_entry_node(
 ) -> None:
     spec = expr.spec
     leaf_static = (*static_path, ir.node_segment(spec.name))
-    min_pos, max_pos = _remaining_arity(
+    min_pos, max_pos, pure_varargs = _remaining_arity(
         ir.inspect_signature(spec.fn, node_name=spec.name), spec, pending_bind
     )
     out_modes[(loop_path, leaf_static)] = _select_pipe_mode(
-        spec, pipe, min_pos, max_pos
+        spec, pipe, min_pos, max_pos, pure_varargs
     )
 
 

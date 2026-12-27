@@ -974,10 +974,46 @@ def test_par_strict_unpacking_preserves_optional_defaults() -> None:
     with pytest.raises(WiringError, match=r"rejects Par\(3\)"):
         (par(inc, dbl, sqr) >> merge).compile()
 
-    # Pure *args (min_pos == 0, has_varargs) unpacks any Par arity
+    # Pure *args (no free named positional params + *args) unpacks any Par arity
+    c_collect = (par(inc, dbl) >> collect).compile()
+    assert PipeMode.UNPACK_PAR in c_collect.pipe_modes.values()
     assert rt.run(par(inc) >> collect, 3) == (4,)
     assert rt.run(par(inc, dbl) >> collect, 3) == (4, 6)
     assert rt.run(par(inc, dbl, sqr) >> collect, 3) == (4, 6, 9)
+
+    # Optional named positional params + *args MUST NOT unpack (preserves defaults)
+    @node
+    def opt_varargs(
+        pair: Any = None, title: str = "default", *rest: Any
+    ) -> tuple[Any, str, tuple[Any, ...]]:
+        return pair, title, rest
+
+    @node
+    def opt_one_varargs(x: Any = 1, *rest: Any) -> tuple[Any, tuple[Any, ...]]:
+        return x, rest
+
+    @node
+    def prebound_opt_varargs(
+        prefix: str, pair: Any = None, title: str = "default", *rest: Any
+    ) -> tuple[str, Any, str, tuple[Any, ...]]:
+        return prefix, pair, title, rest
+
+    c_opt_var = (par(inc, dbl) >> opt_varargs).compile()
+    assert PipeMode.SINGLE in c_opt_var.pipe_modes.values()
+    assert rt.run(par(inc, dbl) >> opt_varargs, 3) == ((4, 6), "default", ())
+
+    c_opt_one = (par(inc, dbl) >> opt_one_varargs).compile()
+    assert PipeMode.SINGLE in c_opt_one.pipe_modes.values()
+    assert rt.run(par(inc, dbl) >> opt_one_varargs, 3) == ((4, 6), ())
+
+    c_prebound = (par(inc, dbl) >> prebound_opt_varargs("hdr")).compile()
+    assert PipeMode.SINGLE in c_prebound.pipe_modes.values()
+    assert rt.run(par(inc, dbl) >> prebound_opt_varargs("hdr"), 3) == (
+        "hdr",
+        (4, 6),
+        "default",
+        (),
+    )
 
     # Ambiguous (a, *rest) with 2-way Par receives tuple as single arg
     c_rest = (par(inc, dbl) >> first_and_rest).compile()

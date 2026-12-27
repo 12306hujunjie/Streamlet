@@ -270,14 +270,23 @@ def _is_explicitly_opted_in(
     )
 
 
-def _is_leaf_blocked(
-    leaf: BaseException, retry_on: tuple[type[Exception], ...]
-) -> bool:
-    if not isinstance(leaf, Exception) or isinstance(leaf, _HARD_NON_RETRYABLE):
+def _is_node_blocked(exc: BaseException, retry_on: tuple[type[Exception], ...]) -> bool:
+    if not isinstance(exc, Exception) or isinstance(exc, _HARD_NON_RETRYABLE):
         return True
-    if isinstance(leaf, StreamletError) and not leaf.retryable:
-        return not _is_explicitly_opted_in(leaf, retry_on)
-    return getattr(leaf, "retryable", None) is False
+    if isinstance(exc, StreamletError) and not exc.retryable:
+        return not _is_explicitly_opted_in(exc, retry_on)
+    return getattr(exc, "retryable", None) is False
+
+
+def _has_blocked_node(
+    exc: BaseException, retry_on: tuple[type[Exception], ...]
+) -> bool:
+    if _is_node_blocked(exc, retry_on):
+        return True
+    sub_exceptions = getattr(exc, "exceptions", None)
+    if not isinstance(sub_exceptions, tuple):
+        return False
+    return any(_has_blocked_node(sub, retry_on) for sub in sub_exceptions)
 
 
 @dataclass(frozen=True, slots=True)
@@ -319,12 +328,12 @@ class RetryPolicy:
 
     def should_retry(self, exc: BaseException) -> bool:
         """Return ``True`` when ``exc`` is eligible for another attempt."""
-        if not isinstance(exc, Exception):
+        if _has_blocked_node(exc, self.retry_on):
             return False
+        if isinstance(exc, self.retry_on):
+            return True
         leaves = flatten_exception_group(exc)
-        if any(_is_leaf_blocked(leaf, self.retry_on) for leaf in leaves):
-            return False
-        return isinstance(exc, self.retry_on)
+        return bool(leaves) and all(isinstance(leaf, self.retry_on) for leaf in leaves)
 
     def compute_delay(self, attempt: int) -> float:
         """Compute bounded exponential backoff delay in seconds for ``attempt``."""

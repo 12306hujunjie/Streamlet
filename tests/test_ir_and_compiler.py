@@ -217,9 +217,12 @@ def test_retry_policy_validation_should_retry_and_delay() -> None:
     class NonRetryErr(Exception):
         retryable = False
 
+    class NonRetryGroup(ExcGroup):
+        retryable = False
+
     assert p.should_retry(NonRetryErr("x")) is False
 
-    # ExceptionGroup with non-retryable leaves must not be retried unless opted in
+    # ExceptionGroup with non-retryable outer, middle, or leaf nodes must not retry
     assert p.should_retry(ExcGroup("eg", [OutputValidationError("o")])) is False
     assert (
         p.should_retry(ExcGroup("eg", [ValueError("ok"), OutputValidationError("o")]))
@@ -229,13 +232,26 @@ def test_retry_policy_validation_should_retry_and_delay() -> None:
     assert (
         p.should_retry(ExcGroup("eg", [ValueError("ok"), NonRetryErr("no")])) is False
     )
+    assert p.should_retry(NonRetryGroup("ng", [ValueError("v")])) is False
+    assert (
+        p.should_retry(ExcGroup("outer", [NonRetryGroup("mid", [ValueError("v")])]))
+        is False
+    )
     assert p.should_retry(ExcGroup("eg", [ValueError("ok")])) is True
 
+    # Narrow retry_on matches ExceptionGroup when all leaves match retry_on
     p_out = RetryPolicy(retry_on=(OutputValidationError,))
     assert p_out.should_retry(OutputValidationError("o")) is True
     assert p_out.should_retry(StreamletError("s")) is False
-    p_eg_out = RetryPolicy(retry_on=(Exception, OutputValidationError))
-    assert p_eg_out.should_retry(ExcGroup("eg", [OutputValidationError("o")])) is True
+    assert p_out.should_retry(ExcGroup("eg", [OutputValidationError("o")])) is True
+
+    p_val = RetryPolicy(retry_on=(ValueError,))
+    assert (
+        p_val.should_retry(ExcGroup("eg", [ValueError("v1"), ValueError("v2")])) is True
+    )
+    assert (
+        p_val.should_retry(ExcGroup("eg", [ValueError("v1"), TypeError("t")])) is False
+    )
 
     assert 0.0 <= p.compute_delay(1) <= 0.5
     assert 0.0 <= p.compute_delay(10000) <= 0.5

@@ -1423,3 +1423,154 @@ async def test_runtime_local_mermaid_validation_serialization_and_normalization(
             render_mermaid(add_one, direction=bad_dir)  # type: ignore[arg-type]
         with pytest.raises(WiringError, match="Unsupported Mermaid direction"):
             MermaidCompiler(direction=bad_dir)  # type: ignore[arg-type]
+
+
+async def test_unified_cancellation_across_scopes_race_and_asyncio(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import math
+    import sys
+
+    import anyio.lowlevel
+
+    from streamlet.dsl import ext
+    from streamlet.local import _AttemptCancelEvent, _is_current_task_cancelled
+    from streamlet.spi import ExtensionContext
+
+    # 1. Async @node sees is_cancelled() == True in except & CancelScope(shield=True)
+    #    & worker thread under anyio.move_on_after
+    move_states: list[tuple[bool, bool, bool]] = []
+    move_ctxs: list[Any] = []
+
+    @node
+    async def slow_async() -> str:
+        ctx = current_flow()
+        move_ctxs.append(ctx)
+        try:
+            await anyio.sleep(5.0)
+        except anyio.get_cancelled_exc_class():
+            before = ctx.node.is_cancelled()
+            with anyio.CancelScope(shield=True):
+                await anyio.lowlevel.checkpoint()
+                in_shield = ctx.node.is_cancelled()
+                in_worker = await anyio.to_thread.run_sync(ctx.node.is_cancelled)
+            move_states.append((before, in_shield, in_worker))
+            raise
+        return "done"
+
+    with anyio.move_on_after(0.02):
+        await Runtime().arun(slow_async)
+    assert move_states == [(True, True, True)]
+    assert move_ctxs[-1].node.is_cancelled() is True
+
+    # 2. Third-party Race ExtensionHandler cancelling losing async @node and ExtExpr
+    race_node_states: list[tuple[bool, bool]] = []
+    race_ext_states: list[tuple[bool, bool]] = []
+    winner_ctx_holder: list[Any] = []
+    loser_ready = anyio.Event()
+    ext_loser_ready = anyio.Event()
+
+    async def race_handler(ctx: ExtensionContext) -> Any:
+        winner: list[Any] = []
+        async with anyio.create_task_group() as tg:
+
+            async def _run(idx: int) -> None:
+                val = await ctx.eval_child(idx)
+                winner.append(val)
+                tg.cancel_scope.cancel()
+
+            for i in range(len(ctx.expr.children)):
+                tg.start_soon(_run, i)
+        return winner[0]
+
+    async def slow_ext_loser(ctx: ExtensionContext) -> Any:
+        ext_loser_ready.set()
+        try:
+            await anyio.sleep(5.0)
+        except anyio.get_cancelled_exc_class():
+            before = ctx.is_cancelled()
+            with anyio.CancelScope(shield=True):
+                await anyio.lowlevel.checkpoint()
+                in_shield = ctx.is_cancelled()
+            race_ext_states.append((before, in_shield))
+            raise
+        return "slow-ext"
+
+    @node
+    async def fast_winner() -> str:
+        winner_ctx_holder.append(current_flow())
+        await loser_ready.wait()
+        await ext_loser_ready.wait()
+        return "won"
+
+    @node
+    async def slow_loser() -> str:
+        ctx = current_flow()
+        loser_ready.set()
+        try:
+            await anyio.sleep(5.0)
+        except anyio.get_cancelled_exc_class():
+            before = ctx.node.is_cancelled()
+            with anyio.CancelScope(shield=True):
+                await anyio.lowlevel.checkpoint()
+                in_shield = ctx.node.is_cancelled()
+            race_node_states.append((before, in_shield))
+            raise
+        return "lost"
+
+    rt_race = Runtime(extensions={"race": race_handler, "slow_ext": slow_ext_loser})
+    race_flow = ext(
+        "race",
+        "r",
+        children=[fast_winner, slow_loser, ext("slow_ext", "se")],
+    )
+    assert await rt_race.arun(race_flow) == "won"
+    assert race_node_states == [(True, True)]
+    assert race_ext_states == [(True, True)]
+    assert winner_ctx_holder[0].node.is_cancelled() is False
+
+    # 3. asyncio.wait_for, asyncio.timeout, and task.cancel() on Python 3.11+
+    if sys.version_info >= (3, 11):
+        move_states.clear()
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(Runtime().arun(slow_async), timeout=0.02)
+        assert move_states == [(True, True, True)]
+
+        move_states.clear()
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.02):
+                await Runtime().arun(slow_async)
+        assert move_states == [(True, True, True)]
+
+        move_states.clear()
+        task = asyncio.create_task(Runtime().arun(slow_async))
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert move_states == [(True, True, True)]
+
+    # 4. Non-async context, missing asyncio module, and deadline _AttemptCancelEvent
+    assert await anyio.to_thread.run_sync(_is_current_task_cancelled) is False
+
+    monkeypatch.setattr(anyio, "current_effective_deadline", lambda: math.inf)
+    monkeypatch.delitem(sys.modules, "asyncio", raising=False)
+    assert _is_current_task_cancelled() is False
+    monkeypatch.undo()
+
+    class _NoLoopAsyncio:
+        @staticmethod
+        def current_task() -> Any:
+            raise RuntimeError("no running event loop")
+
+    monkeypatch.setattr(anyio, "current_effective_deadline", lambda: math.inf)
+    monkeypatch.setitem(sys.modules, "asyncio", _NoLoopAsyncio())  # type: ignore[arg-type]
+    assert _is_current_task_cancelled() is False
+    monkeypatch.undo()
+
+    expired = _AttemptCancelEvent(deadline_mono=time.monotonic() - 1.0)
+    assert expired.is_set() is True
+    assert expired.wait(timeout=0.0) is True
+
+    soon = _AttemptCancelEvent(deadline_mono=time.monotonic() + 0.03)
+    assert soon.wait(timeout=0.5) is True

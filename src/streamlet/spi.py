@@ -29,6 +29,7 @@ from streamlet.ir import (
     ExtExpr,
     NodeSpec,
     RetryPolicy,
+    exception_group_children,
     flatten_exception_group,
     freeze_mapping,
     is_exception_retryable,
@@ -181,16 +182,15 @@ def _extract_cause(exc: BaseException) -> BaseException | None:
     if cause is None and not exc.__suppress_context__:
         cause = exc.__context__
     if cause is None:
-        sub_exceptions = getattr(exc, "exceptions", None)
-        if isinstance(sub_exceptions, tuple) and sub_exceptions:
+        sub_exceptions = exception_group_children(exc)
+        if sub_exceptions is not None:
             cause = sub_exceptions[0]
     return cause if isinstance(cause, BaseException) else None
 
 
 def _format_exception_message(exc: BaseException) -> str:
     base_msg = safe_str(exc)
-    sub_exceptions = getattr(exc, "exceptions", None)
-    if not isinstance(sub_exceptions, tuple) or not sub_exceptions:
+    if exception_group_children(exc) is None:
         return base_msg
     leaves = flatten_exception_group(exc)
     parts: list[str] = []
@@ -266,8 +266,7 @@ class ErrorRecord:
         node_name = raw_node_name if isinstance(raw_node_name, str) else None
         raw_step_path = getattr(exc, "step_path", None)
         step_path = raw_step_path if isinstance(raw_step_path, str) else None
-        sub_exceptions = getattr(exc, "exceptions", None)
-        if isinstance(sub_exceptions, tuple) and sub_exceptions:
+        if exception_group_children(exc) is not None:
             sub_errors = tuple(
                 cls.from_exception(leaf, _seen=next_seen)
                 for leaf in flatten_exception_group(exc)

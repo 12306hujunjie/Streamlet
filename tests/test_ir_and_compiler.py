@@ -15,6 +15,7 @@ from immutables import Map as FrozenMap
 
 from streamlet import (
     Error,
+    ErrorRecord,
     RetryPolicy,
     Runtime,
     StreamletError,
@@ -1576,3 +1577,228 @@ def test_ir_and_spi_ssot_validation_invariants_and_singletons() -> None:
             lambda o: loads(dumps(o)),
         ):
             assert clone(target) == target
+
+
+def test_entry_catch_par_discard_matrix() -> None:
+    @node
+    def fail(x: int) -> int:
+        raise ValueError(f"boom:{x}")
+
+    @node
+    def fail_kw(*, env: str) -> str:
+        raise ValueError(f"boom:{env}")
+
+    @node
+    def fail_b(*, b: int) -> tuple[int, int]:
+        raise ValueError(f"boom:{b}")
+
+    @node
+    def inc(x: int) -> int:
+        return x + 1
+
+    @node
+    def fb_zero() -> str:
+        return "zero"
+
+    @node
+    def fallback(err: ErrorRecord, *, tag: str = "default") -> str:
+        return f"{tag}:{err.message}"
+
+    @node
+    def health(*, verbose: bool = False) -> str:
+        return "ok-v" if verbose else "ok"
+
+    @node
+    def fb_ab(a: int, b: int = 0) -> tuple[int, int]:
+        return (a, b)
+
+    @node
+    def fb_ab_req(a: int, b: int) -> tuple[int, int]:
+        return (a, b)
+
+    @node
+    def fb_opt(x: int = 0) -> int:
+        return x
+
+    @node
+    def fb_req_kw(*, env: str) -> str:
+        return env
+
+    @node
+    def fb_varargs(*args: int) -> tuple[int, ...]:
+        return args
+
+    @node
+    def fb_varkw(**kwargs: Any) -> dict[str, Any]:
+        return kwargs
+
+    rt = Runtime()
+    # Positive discard matrix in entry Catch and Par
+    assert rt.run(fail | fb_zero, 5) == "zero"
+    assert rt.run(par(inc, fb_zero), 5) == (6, "zero")
+    assert rt.run(fail | fallback(err=Error), 5) == "default:boom:5"
+    assert rt.run(par(inc, health), 5) == (6, "ok")
+    assert rt.run(fail | health, 5) == "ok"
+    assert rt.run(fail | fb_ab(a=1), 5) == (1, 0)
+    assert rt.run(par(inc, fb_ab(a=1)), 5) == (6, (1, 0))
+
+    # Negative matrix: optional positional, required kw, blocked required, varargs/kw
+    assert rt.run(fail | fb_opt, 5) == 5
+    assert rt.run(fail_kw | fb_req_kw, env="prod") == "prod"
+    assert rt.run(fail_b | fb_ab_req(a=1), b=2) == (1, 2)
+    assert rt.run(fail | fb_varargs, 5) == (5,)
+    assert rt.run(fail_kw | fb_varkw, env="staging") == {"env": "staging"}
+
+    # Direct single node and safe() do NOT discard extra entry args
+    with pytest.raises(InputValidationError):
+        rt.run(fb_zero, 5)
+    safe_res = rt.run(safe(fb_zero), 5)
+    assert safe_res.ok is False
+    assert safe_res.error is not None
+    assert safe_res.error.matches(InputValidationError)
+
+
+def test_route_compound_key_equality_nan_and_cycles() -> None:
+    from dataclasses import dataclass, field
+
+    from streamlet import Flow, route
+    from streamlet.ir import Seq, route_key_equals
+
+    @dataclass(frozen=True)
+    class Box:
+        val: Any
+        note: str = field(default="x", compare=False)
+
+    @dataclass(frozen=True)
+    class OtherBox:
+        val: Any
+
+    @dataclass
+    class MutBox:
+        val: Any
+        nxt: Any = None
+
+    @node
+    def leaf(label: str = "ok") -> str:
+        return label
+
+    # 1. NaN guard across frozenset, set, list, Mapping/FrozenMap, dataclass, and cycles
+    cyc_nan: list[Any] = [float("nan")]
+    cyc_nan.append(cyc_nan)
+    for bad_key in (
+        frozenset({float("nan")}),
+        {float("nan")},
+        [1, float("nan")],
+        FrozenMap({"x": float("nan")}),
+        FrozenMap({float("nan"): 1}),
+        {"x": [float("nan")]},
+        Box(float("nan")),
+        cyc_nan,
+    ):
+        with pytest.raises(WiringError, match="NaN"):
+            Route(branches=((bad_key, leaf.expr),))
+
+    # Cyclic container without NaN is accepted cleanly
+    cyc_ok: list[Any] = [1]
+    cyc_ok.append(cyc_ok)
+    assert Route(branches=((cyc_ok, leaf.expr),)) is not None
+
+    # 2. bool vs int distinction across frozenset/set, Mapping, list, and dataclass
+    assert route_key_equals(frozenset({True}), frozenset({1})) is False
+    assert route_key_equals(frozenset({True}), frozenset({True})) is True
+    assert route_key_equals(frozenset({True}), {True}) is True
+    assert route_key_equals(frozenset({True}), {1}) is False
+    assert route_key_equals(frozenset({1}), frozenset({1, 2})) is False
+
+    assert route_key_equals(FrozenMap({"a": True}), FrozenMap({"a": 1})) is False
+    assert route_key_equals(FrozenMap({"a": True}), FrozenMap({"a": True})) is True
+    assert route_key_equals(FrozenMap({True: "x"}), FrozenMap({1: "x"})) is False
+    assert route_key_equals(FrozenMap({"a": True}), {"a": True}) is True
+    assert route_key_equals({"a": True}, {"a": 1}) is False
+    assert route_key_equals({"a": 1}, {"a": 1, "b": 2}) is False
+
+    assert route_key_equals([True, 1], [1, 1]) is False
+    assert route_key_equals([True, 1], [True, 1]) is True
+    assert route_key_equals([True, 1], (True, 1)) is False
+
+    assert route_key_equals(Box(True, note="a"), Box(True, note="b")) is True
+    assert route_key_equals(Box(True), Box(1)) is False
+    assert route_key_equals(Box(True), OtherBox(True)) is False
+
+    # 3. Runtime Route dispatch with frozenset, FrozenMap, and dataclass bool/int keys
+    @node
+    def identity(k: Any) -> Any:
+        return k
+
+    rt = Runtime()
+    r_set = identity >> route(
+        {
+            frozenset({True}): leaf("bool-set"),
+            frozenset({1}): leaf("int-set"),
+        }
+    )
+    # Note: Python dict collapses equal hash/eq keys, so build via Route directly
+    r_set_ir = Flow(
+        Seq(
+            (
+                identity.expr,
+                Route(
+                    branches=(
+                        (frozenset({True}), leaf("bool-set").expr),
+                        (frozenset({1}), leaf("int-set").expr),
+                    )
+                ),
+            )
+        )
+    )
+    assert r_set is not None
+    assert rt.run(r_set_ir, frozenset({True})) == "bool-set"
+    assert rt.run(r_set_ir, frozenset({1})) == "int-set"
+
+    r_map_ir = Flow(
+        Seq(
+            (
+                identity.expr,
+                Route(
+                    branches=(
+                        (FrozenMap({"a": True}), leaf("bool-map").expr),
+                        (FrozenMap({"a": 1}), leaf("int-map").expr),
+                    )
+                ),
+            )
+        )
+    )
+    assert rt.run(r_map_ir, FrozenMap({"a": True})) == "bool-map"
+    assert rt.run(r_map_ir, FrozenMap({"a": 1})) == "int-map"
+
+    # 4. Cyclic container equality without RecursionError
+    c1: list[Any] = [True]
+    c1.append(c1)
+    c2: list[Any] = [True]
+    c2.append(c2)
+    c3: list[Any] = [1]
+    c3.append(c3)
+    assert route_key_equals(c1, c2) is True
+    assert route_key_equals(c1, c3) is False
+
+    cyc_empty: list[Any] = []
+    cyc_empty.append(cyc_empty)
+    assert route_key_equals(cyc_empty, [[1]]) is False
+
+    d1: dict[str, Any] = {"v": True}
+    d1["self"] = d1
+    d2: dict[str, Any] = {"v": True}
+    d2["self"] = d2
+    d3: dict[str, Any] = {"v": 1}
+    d3["self"] = d3
+    assert route_key_equals(d1, d2) is True
+    assert route_key_equals(d1, d3) is False
+
+    m1 = MutBox(val=True)
+    m1.nxt = m1
+    m2 = MutBox(val=True)
+    m2.nxt = m2
+    m3 = MutBox(val=1)
+    m3.nxt = m3
+    assert route_key_equals(m1, m2) is True
+    assert route_key_equals(m1, m3) is False

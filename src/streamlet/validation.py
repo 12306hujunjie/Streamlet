@@ -192,15 +192,6 @@ def clear_adapter_cache() -> None:
         _WARNED_UNRESOLVABLE.clear()
 
 
-def _callable_label(fn: Any, node_name: str | None = None) -> str:
-    if node_name:
-        return node_name
-    qualname = getattr(fn, "__qualname__", None)
-    if isinstance(qualname, str) and qualname:
-        return qualname
-    return type(fn).__qualname__
-
-
 def _has_explicit_signature(obj: Any) -> bool:
     if "__signature__" in getattr(obj, "__dict__", ()):
         return True
@@ -276,15 +267,15 @@ def _extract_globals(target: Any) -> dict[str, Any] | None:
     return None
 
 
-def _candidate_owner_class(
-    candidate: Any, *, include_instance: bool = False
-) -> type[Any] | None:
+def _candidate_owner_class(candidate: Any) -> type[Any] | None:
     bound_self = getattr(candidate, "__self__", None)
     if bound_self is not None:
         return bound_self if isinstance(bound_self, type) else type(bound_self)
     if isinstance(candidate, type):
         return candidate
-    if include_instance and not inspect.isroutine(candidate):
+    if not inspect.isroutine(candidate) and not isinstance(
+        candidate, (functools.partial, staticmethod, classmethod)
+    ):
         return type(candidate)
     return None
 
@@ -301,7 +292,7 @@ def _extract_type_params(fn: Any, unwrapped: Any, target: Any) -> dict[str, Any]
     params: dict[str, Any] = {}
     seen_owners: set[type[Any]] = set()
     for candidate in (fn, unwrapped, target):
-        owner = _candidate_owner_class(candidate, include_instance=True)
+        owner = _candidate_owner_class(candidate)
         if owner is None or owner in seen_owners:
             continue
         seen_owners.add(owner)
@@ -416,23 +407,22 @@ def _merge_resolved_hints(
     raw_hints: Mapping[str, Any],
     *,
     localns: dict[str, Any] | None = None,
-    node_name: str | None = None,
+    node_name: str,
 ) -> dict[str, Any]:
     globalns = _extract_globals(target)
-    fn_name = _callable_label(target, node_name)
     resolved: dict[str, Any] = {}
     for name, param in signature.parameters.items():
         if name in raw_hints:
             resolved[name] = raw_hints[name]
         elif param.annotation is not inspect.Parameter.empty:
             resolved[name] = _resolve_single_annotation(
-                param.annotation, globalns, localns, fn_name
+                param.annotation, globalns, localns, node_name
             )
     if "return" in raw_hints:
         resolved["return"] = raw_hints["return"]
     elif signature.return_annotation is not inspect.Parameter.empty:
         resolved["return"] = _resolve_single_annotation(
-            signature.return_annotation, globalns, localns, fn_name
+            signature.return_annotation, globalns, localns, node_name
         )
     return resolved
 
@@ -441,7 +431,7 @@ def _resolve_hints(
     fn: Callable[..., Any],
     signature: inspect.Signature,
     *,
-    node_name: str | None = None,
+    node_name: str,
 ) -> dict[str, Any]:
     unwrapped = _unwrap_callable(fn)
     target = _hint_target(unwrapped)
@@ -543,15 +533,14 @@ def _validate_param(
     param: inspect.Parameter,
     raw_value: Any,
     annotation: Any,
-    fn_name: str,
-    node_name: str | None = None,
+    node_name: str,
 ) -> Any:
     if param.kind is inspect.Parameter.VAR_POSITIONAL:
         return tuple(
             validate_value(
                 item,
                 annotation,
-                context=f"{fn_name}(*{param.name}[{index}])",
+                context=f"{node_name}(*{param.name}[{index}])",
                 node_name=node_name,
             )
             for index, item in enumerate(raw_value)
@@ -561,7 +550,7 @@ def _validate_param(
             key: validate_value(
                 val,
                 annotation,
-                context=f"{fn_name}(**{param.name}[{key!r}])",
+                context=f"{node_name}(**{param.name}[{key!r}])",
                 node_name=node_name,
             )
             for key, val in raw_value.items()
@@ -569,7 +558,7 @@ def _validate_param(
     return validate_value(
         raw_value,
         annotation,
-        context=f"{fn_name}({param.name})",
+        context=f"{node_name}({param.name})",
         node_name=node_name,
     )
 
@@ -579,22 +568,21 @@ def _validate_inputs(
     args: tuple[Any, ...],
     kwargs: Mapping[str, Any],
     *,
-    node_name: str | None = None,
+    node_name: str,
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
     signature = inspect_signature(fn, node_name=node_name)
-    fn_name = _callable_label(fn, node_name)
     try:
         bound = bind_signature(signature, args, kwargs)
     except TypeError as exc:
         raise InputValidationError(
-            f"Binding failed for {fn_name}: {exc}", node_name=node_name
+            f"Binding failed for {node_name}: {exc}", node_name=node_name
         ) from exc
     hints = _resolve_hints(fn, signature, node_name=node_name)
     for name, raw_value in list(bound.arguments.items()):
         if name in hints:
             param = signature.parameters[name]
             bound.arguments[name] = _validate_param(
-                param, raw_value, hints[name], fn_name, node_name
+                param, raw_value, hints[name], node_name
             )
     return bound.args, dict(bound.kwargs)
 
@@ -603,7 +591,7 @@ def _validate_output(
     fn: Callable[..., Any],
     value: Any,
     *,
-    node_name: str | None = None,
+    node_name: str,
 ) -> Any:
     signature = inspect_signature(fn, node_name=node_name)
     if signature.return_annotation is inspect.Parameter.empty:
@@ -611,12 +599,11 @@ def _validate_output(
     return_annotation = _resolve_hints(fn, signature, node_name=node_name).get(
         "return", inspect.Parameter.empty
     )
-    fn_name = _callable_label(fn, node_name)
     return validate_value(
         value,
         return_annotation,
         is_output=True,
-        context=f"{fn_name} -> return",
+        context=f"{node_name} -> return",
         node_name=node_name,
     )
 

@@ -64,6 +64,7 @@ __all__ = [
     "canonical_route_key",
     "catch_handler_segment",
     "default_flow_name",
+    "exception_group_children",
     "ext_child_segment",
     "ext_segment",
     "extract_subflow_expr",
@@ -128,6 +129,16 @@ def safe_str(obj: Any) -> str:
         return f"<{type(obj).__name__}: __str__ raised {type(exc).__name__}>"
 
 
+def exception_group_children(
+    exc: BaseException,
+) -> tuple[BaseException, ...] | None:
+    """Return non-empty child exceptions of an exception group, or ``None``."""
+    sub = getattr(exc, "exceptions", None)
+    if isinstance(sub, tuple) and sub:
+        return cast(tuple[BaseException, ...], sub)
+    return None
+
+
 def flatten_exception_group(exc: BaseException) -> list[BaseException]:
     """Flatten nested ``BaseExceptionGroup`` / ``ExceptionGroup`` into leaves."""
     flattened: list[BaseException] = []
@@ -138,8 +149,8 @@ def flatten_exception_group(exc: BaseException) -> list[BaseException]:
         if current_id in seen:
             return
         seen.add(current_id)
-        sub_exceptions = getattr(current, "exceptions", None)
-        if isinstance(sub_exceptions, tuple) and sub_exceptions:
+        sub_exceptions = exception_group_children(current)
+        if sub_exceptions is not None:
             for sub in sub_exceptions:
                 _walk(sub)
             return
@@ -370,8 +381,8 @@ def _has_blocked_node(
     visited.add(exc_id)
     if _is_node_blocked(exc, retry_on):
         return True
-    sub_exceptions = getattr(exc, "exceptions", None)
-    if not isinstance(sub_exceptions, tuple):
+    sub_exceptions = exception_group_children(exc)
+    if sub_exceptions is None:
         return False
     return any(_has_blocked_node(sub, retry_on, visited) for sub in sub_exceptions)
 
@@ -726,27 +737,148 @@ class Map:
             object.__setattr__(self, "concurrency", validated)
 
 
-def _contains_nan(value: Any) -> bool:
+def _is_nan_scalar(value: Any) -> bool:
     if isinstance(value, float):
         return math.isnan(value)
     if isinstance(value, complex):
         return math.isnan(value.real) or math.isnan(value.imag)
-    if isinstance(value, Decimal):
-        return value.is_nan()
-    if isinstance(value, tuple):
-        return any(_contains_nan(item) for item in value)
+    return isinstance(value, Decimal) and value.is_nan()
+
+
+def _contains_nan(value: Any, active: frozenset[int] = frozenset()) -> bool:
+    if _is_nan_scalar(value):
+        return True
+    obj_id = id(value)
+    if obj_id in active:
+        return False
+    next_active = active | {obj_id}
+    if isinstance(value, (tuple, list, frozenset, set)):
+        return any(_contains_nan(item, next_active) for item in value)
+    if isinstance(value, Mapping):
+        return any(
+            _contains_nan(k, next_active) or _contains_nan(v, next_active)
+            for k, v in value.items()
+        )
+    if is_dataclass(value) and not isinstance(value, type):
+        return any(
+            _contains_nan(getattr(value, dc_field.name), next_active)
+            for dc_field in fields(value)
+        )
     return False
+
+
+def _route_seq_equals(
+    left: tuple[Any, ...] | list[Any],
+    right: tuple[Any, ...] | list[Any],
+    active: frozenset[tuple[int, int]],
+) -> bool:
+    return len(left) == len(right) and all(
+        _route_key_equals(lhs, rhs, active)
+        for lhs, rhs in zip(left, right, strict=True)
+    )
+
+
+def _route_set_equals(
+    left: frozenset[Any] | set[Any],
+    right: frozenset[Any] | set[Any],
+    active: frozenset[tuple[int, int]],
+) -> bool:
+    if len(left) != len(right):
+        return False
+    remaining = list(right)
+    for lhs in left:
+        match_idx = next(
+            (
+                idx
+                for idx, rhs in enumerate(remaining)
+                if _route_key_equals(lhs, rhs, active)
+            ),
+            None,
+        )
+        if match_idx is None:
+            return False
+        remaining.pop(match_idx)
+    return True
+
+
+def _route_mapping_equals(
+    left: Mapping[Any, Any],
+    right: Mapping[Any, Any],
+    active: frozenset[tuple[int, int]],
+) -> bool:
+    if len(left) != len(right):
+        return False
+    remaining = list(right.items())
+    for lk, lv in left.items():
+        match_idx = next(
+            (
+                idx
+                for idx, (rk, rv) in enumerate(remaining)
+                if _route_key_equals(lk, rk, active)
+                and _route_key_equals(lv, rv, active)
+            ),
+            None,
+        )
+        if match_idx is None:
+            return False
+        remaining.pop(match_idx)
+    return True
+
+
+def _route_dataclass_equals(
+    left: Any,
+    right: Any,
+    active: frozenset[tuple[int, int]],
+) -> bool:
+    return type(left) is type(right) and all(
+        _route_key_equals(getattr(left, f.name), getattr(right, f.name), active)
+        for f in fields(left)
+        if f.compare
+    )
+
+
+def _route_compound_equals(
+    left: Any,
+    right: Any,
+    active: frozenset[tuple[int, int]],
+) -> bool | None:
+    if (isinstance(left, tuple) and isinstance(right, tuple)) or (
+        isinstance(left, list) and isinstance(right, list)
+    ):
+        return _route_seq_equals(left, right, active)
+    if isinstance(left, (frozenset, set)) and isinstance(right, (frozenset, set)):
+        return _route_set_equals(left, right, active)
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        return _route_mapping_equals(left, right, active)
+    if (
+        is_dataclass(left)
+        and not isinstance(left, type)
+        and is_dataclass(right)
+        and not isinstance(right, type)
+    ):
+        return _route_dataclass_equals(left, right, active)
+    return None
+
+
+def _route_key_equals(
+    left: Any,
+    right: Any,
+    active: frozenset[tuple[int, int]],
+) -> bool:
+    if isinstance(left, bool) != isinstance(right, bool):
+        return False
+    pair = (id(left), id(right))
+    if pair in active:
+        return True
+    compound = _route_compound_equals(left, right, active | {pair})
+    if compound is not None:
+        return compound
+    return bool(left == right)
 
 
 def route_key_equals(left: Any, right: Any) -> bool:
     """Compare ``Route`` keys while distinguishing ``bool`` from ``int`` recursively."""
-    if isinstance(left, bool) != isinstance(right, bool):
-        return False
-    if isinstance(left, tuple) and isinstance(right, tuple):
-        return len(left) == len(right) and all(
-            route_key_equals(lhs, rhs) for lhs, rhs in zip(left, right, strict=True)
-        )
-    return bool(left == right)
+    return _route_key_equals(left, right, frozenset())
 
 
 @dataclass(frozen=True, slots=True)

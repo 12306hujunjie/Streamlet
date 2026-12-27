@@ -777,6 +777,66 @@ def test_typing_self_on_classmethod_and_bound_methods() -> None:
     lit_ann = Literal["a", 1]
     assert _substitute_self(lit_ann, _SelfWidget) is lit_ann
 
+    # Wrapped callable instance __call__ with @functools.wraps resolves typing.Self
+    from streamlet.validation import _resolve_owner_class
+
+    def _pass_through(fn: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(fn)
+        def _inner(*args: Any, **kwargs: Any) -> Any:
+            return fn(*args, **kwargs)
+
+        return _inner
+
+    @dataclass
+    class _WrappedSelfCallable:
+        value: int
+
+        @_pass_through
+        def __call__(self, other: SelfType) -> SelfType:
+            return type(self)(value=self.value + other.value)
+
+    class _SubWrappedSelfCallable(_WrappedSelfCallable):
+        pass
+
+    @dataclass
+    class _BadWrappedSelfCallable:
+        value: int
+
+        @_pass_through
+        def __call__(self, x: int) -> SelfType:
+            return "not-self"  # type: ignore[return-value]
+
+    inst = _WrappedSelfCallable(10)
+    merged_w = rt.run(node(name="wrapped_self")(inst), {"value": "5"})
+    assert isinstance(merged_w, _WrappedSelfCallable) and merged_w.value == 15
+
+    with pytest.raises(InputValidationError):
+        rt.run(node(name="wrapped_self_bad_in")(inst), "not-a-dict")
+
+    with pytest.raises(OutputValidationError):
+        rt.run(node(name="wrapped_self_bad_out")(_BadWrappedSelfCallable(1)), 2)
+
+    sub_inst = _SubWrappedSelfCallable(20)
+    merged_sub = rt.run(node(name="sub_wrapped_self")(sub_inst), {"value": "7"})
+    assert isinstance(merged_sub, _SubWrappedSelfCallable) and merged_sub.value == 27
+
+    # functools.partial around wrapped callable instance resolves instance class,
+    # whereas functools.partial around a plain function resolves owner to None
+    part_inst = functools.partial(inst)
+    part_args, part_kwargs = _validate_inputs(
+        part_inst, ({"value": "3"},), {}, node_name="partial_wrapped_self"
+    )
+    assert part_args == (_WrappedSelfCallable(3),) and part_kwargs == {}
+    assert _validate_output(
+        part_inst, {"value": "13"}, node_name="partial_wrapped_self"
+    ) == _WrappedSelfCallable(13)
+
+    def _plain_fn(x: int) -> int:
+        return x
+
+    part_plain = functools.partial(_plain_fn, 1)
+    assert _resolve_owner_class(part_plain, _plain_fn, _plain_fn) is None
+
 
 def test_std_dataclass_and_typeddict_with_custom_field_validation_parity() -> None:
     @node

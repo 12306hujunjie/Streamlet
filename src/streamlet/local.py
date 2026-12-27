@@ -7,6 +7,7 @@ import hashlib
 import inspect
 import logging
 import math
+import sys
 import threading
 import time
 import uuid
@@ -82,6 +83,23 @@ def _guard_bounded_runner(runner_id: int, concurrency: int | None) -> Iterator[N
         _BOUNDED_RUNNERS.reset(token)
 
 
+def _is_current_task_cancelled() -> bool:
+    try:
+        if anyio.current_effective_deadline() == -math.inf:
+            return True
+    except RuntimeError:
+        return False
+    asyncio_mod = sys.modules.get("asyncio")
+    if asyncio_mod is None:
+        return False
+    try:
+        task = asyncio_mod.current_task()
+    except RuntimeError:
+        return False
+    cancelling = getattr(task, "cancelling", None)
+    return callable(cancelling) and bool(cancelling() > 0)
+
+
 class _AttemptCancelEvent(threading.Event):
     """Attempt-local cancel event isolated from outer events and post-return state."""
 
@@ -89,10 +107,13 @@ class _AttemptCancelEvent(threading.Event):
         self,
         parent: threading.Event | None = None,
         scopes: tuple[anyio.CancelScope, ...] = (),
+        deadline_mono: float | None = None,
     ) -> None:
         super().__init__()
         self._parent = parent
         self._scopes = scopes
+        self._deadline_mono = deadline_mono
+        self._owner_thread = threading.get_ident()
         self._finished = False
 
     def mark_finished(self) -> None:
@@ -101,19 +122,31 @@ class _AttemptCancelEvent(threading.Event):
     def attach_scope(self, scope: anyio.CancelScope) -> None:
         self._scopes = (*self._scopes, scope)
 
+    def _poll_cancelled(self) -> bool:
+        if self._parent is not None and self._parent.is_set():
+            return True
+        if any(scope.cancel_called for scope in self._scopes):
+            return True
+        if self._deadline_mono is not None and time.monotonic() >= self._deadline_mono:
+            return True
+        return (
+            threading.get_ident() == self._owner_thread and _is_current_task_cancelled()
+        )
+
     def is_set(self) -> bool:
         if super().is_set():
             return True
         if self._finished:
             return False
-        if self._parent is not None and self._parent.is_set():
+        if self._poll_cancelled():
+            super().set()
             return True
-        return any(scope.cancel_called for scope in self._scopes)
+        return False
 
     def wait(self, timeout: float | None = None) -> bool:
         if self.is_set():
             return True
-        if self._parent is None and not self._scopes:
+        if self._parent is None and not self._scopes and self._deadline_mono is None:
             return super().wait(timeout)
         deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
         while True:
@@ -623,8 +656,7 @@ def _leaf_matches_types(
 
 
 def _extract_group_leaves(exc: Exception) -> list[BaseException] | None:
-    sub_exceptions = getattr(exc, "exceptions", None)
-    if not isinstance(sub_exceptions, tuple) or not sub_exceptions:
+    if ir.exception_group_children(exc) is None:
         return None
     return ir.flatten_exception_group(exc)
 
@@ -757,20 +789,6 @@ def _clamp_timeout(
 
 def _unwrap_pipe_sentinel(value: Any) -> Any:
     return None if value is spi.NO_PIPE else value
-
-
-def _ext_is_cancelled(
-    active_scopes: tuple[anyio.CancelScope, ...],
-    flow_deadline: float | None,
-) -> bool:
-    if any(scope.cancel_called for scope in active_scopes):
-        return True
-    if flow_deadline is not None and time.monotonic() >= flow_deadline:
-        return True
-    try:
-        return anyio.current_effective_deadline() == -math.inf
-    except RuntimeError:
-        return False
 
 
 def _ext_remaining_timeout(flow_deadline: float | None) -> float | None:
@@ -1300,9 +1318,11 @@ class LocalRunner:
             )
             return _unwrap_pipe_sentinel(child_result)
 
-        active_scopes = _ACTIVE_CANCEL_SCOPES.get()
         flow_deadline = state.flow_deadline_mono
-
+        cancel_event = _AttemptCancelEvent(
+            scopes=_ACTIVE_CANCEL_SCOPES.get(),
+            deadline_mono=flow_deadline,
+        )
         ext_context = spi.ExtensionContext(
             expr=expr,
             step_path=ir.format_step_path(ext_path),
@@ -1319,11 +1339,15 @@ class LocalRunner:
             flow_deadline_mono=flow_deadline,
             active_error=frame.active_error,
             _remaining_timeout=functools.partial(_ext_remaining_timeout, flow_deadline),
-            _is_cancelled=functools.partial(
-                _ext_is_cancelled, active_scopes, flow_deadline
-            ),
+            _is_cancelled=cancel_event.is_set,
         )
-        result = await handler(ext_context)
+        try:
+            result = await handler(ext_context)
+        except anyio.get_cancelled_exc_class():
+            cancel_event.set()
+            raise
+        finally:
+            cancel_event.mark_finished()
         if ext_static in state.compiled.retained_paths:
             outputs[ext_path] = result
         return spi.NO_PIPE if expr.pipe_out == "empty" else result

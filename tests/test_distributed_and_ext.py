@@ -920,11 +920,65 @@ async def test_ext_entry_inherit_kwargs_no_pipe_and_context_helpers() -> None:
     )
     assert tg_cancelled == [True]
 
-    # Calling captured ctx.is_cancelled() outside an event loop returns False safely
+    # Captured ctx from cancelled handler stays True even in a worker thread
+    import asyncio
+    import sys
+
+    from anyio.lowlevel import checkpoint
+
     sync_ctx_result: list[bool] = []
 
-    def _check_outside_loop() -> None:
+    def _check_cancelled_outside_loop() -> None:
         sync_ctx_result.append(captured_ctx[0].is_cancelled())
 
-    await anyio.to_thread.run_sync(_check_outside_loop)
-    assert sync_ctx_result == [False]
+    await anyio.to_thread.run_sync(_check_cancelled_outside_loop)
+    assert sync_ctx_result == [True]
+
+    # Uncancelled handler ctx returns False during worker-thread call & post-return
+    uncancelled_ctx: list[ExtensionContext] = []
+    worker_during: list[bool] = []
+
+    async def uncancelled_handler(ctx: ExtensionContext) -> Any:
+        uncancelled_ctx.append(ctx)
+        worker_during.append(await anyio.to_thread.run_sync(ctx.is_cancelled))
+        return "ok"
+
+    rt_unc = Runtime(extensions={"unc": uncancelled_handler})
+    assert await rt_unc.arun(ext("unc", "u")) == "ok"
+    assert worker_during == [False]
+    assert await anyio.to_thread.run_sync(uncancelled_ctx[0].is_cancelled) is False
+
+    # ExtensionContext.is_cancelled() stays True across CancelScope(shield=True)
+    # under anyio.move_on_after, third-party Race CancelScope, and asyncio cancellation
+    ext_shield_states: list[tuple[bool, bool]] = []
+
+    async def shield_ext_handler(ctx: ExtensionContext) -> Any:
+        try:
+            await anyio.sleep(5.0)
+        except anyio.get_cancelled_exc_class():
+            before_shield = ctx.is_cancelled()
+            with anyio.CancelScope(shield=True):
+                await checkpoint()
+                in_shield = ctx.is_cancelled()
+            ext_shield_states.append((before_shield, in_shield))
+            raise
+        return "never"
+
+    rt_shield = Runtime(extensions={"sh": shield_ext_handler})
+    with anyio.move_on_after(0.02):
+        await rt_shield.arun(ext("sh", "m"))
+    assert ext_shield_states == [(True, True)]
+
+    if sys.version_info >= (3, 11):
+        ext_shield_states.clear()
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(rt_shield.arun(ext("sh", "w")), timeout=0.02)
+        assert ext_shield_states == [(True, True)]
+
+        ext_shield_states.clear()
+        task = asyncio.create_task(rt_shield.arun(ext("sh", "t")))
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert ext_shield_states == [(True, True)]

@@ -205,26 +205,35 @@ def _validate_partial_bind(
         ) from exc
 
 
+def _missing_required_kwonly(
+    params: list[inspect.Parameter], bind: _PendingBind
+) -> list[inspect.Parameter]:
+    return [
+        param
+        for param in params
+        if param.kind is inspect.Parameter.KEYWORD_ONLY
+        and param.default is inspect.Parameter.empty
+        and param.name not in bind.kwargs
+    ]
+
+
 def _check_required_kwonly(
     params: list[inspect.Parameter], spec: NodeSpec, bind: _PendingBind
 ) -> None:
-    for param in params:
-        if (
-            param.kind is inspect.Parameter.KEYWORD_ONLY
-            and param.default is inspect.Parameter.empty
-            and param.name not in bind.kwargs
-        ):
-            raise WiringError(
-                f"Node {spec.id!r} missing kwonly {param.name!r}",
-                node_name=spec.name,
-            )
+    missing = _missing_required_kwonly(params, bind)
+    if missing:
+        raise WiringError(
+            f"Node {spec.id!r} missing kwonly {missing[0].name!r}",
+            node_name=spec.name,
+        )
 
 
-def _find_free_positional(
-    params: list[inspect.Parameter], spec: NodeSpec, bind: _PendingBind
-) -> tuple[list[inspect.Parameter], bool]:
+def _analyze_positional(
+    params: list[inspect.Parameter], bind: _PendingBind
+) -> tuple[list[inspect.Parameter], list[inspect.Parameter], bool]:
     positional = [param for param in params if param.kind in _POSITIONAL_KINDS]
     free: list[inspect.Parameter] = []
+    blocked_required: list[inspect.Parameter] = []
     blocked = False
     for param in positional[len(bind.args) :]:
         if (
@@ -234,12 +243,21 @@ def _find_free_positional(
             blocked = True
         elif blocked:
             if param.default is inspect.Parameter.empty:
-                raise WiringError(
-                    f"Node {spec.id!r} param {param.name!r} blocked by kwarg",
-                    node_name=spec.name,
-                )
+                blocked_required.append(param)
         else:
             free.append(param)
+    return free, blocked_required, blocked
+
+
+def _find_free_positional(
+    params: list[inspect.Parameter], spec: NodeSpec, bind: _PendingBind
+) -> tuple[list[inspect.Parameter], bool]:
+    free, blocked_required, blocked = _analyze_positional(params, bind)
+    if blocked_required:
+        raise WiringError(
+            f"Node {spec.id!r} param {blocked_required[0].name!r} blocked by kwarg",
+            node_name=spec.name,
+        )
     return free, blocked
 
 
@@ -250,17 +268,9 @@ def _has_no_free_params(signature: inspect.Signature, bind: _PendingBind) -> boo
         for param in params
     ):
         return False
-    positional = [param for param in params if param.kind in _POSITIONAL_KINDS]
-    for param in positional[len(bind.args) :]:
-        if (
-            param.kind is inspect.Parameter.POSITIONAL_ONLY
-            or param.name not in bind.kwargs
-        ):
-            return False
-    return all(
-        param.name in bind.kwargs
-        for param in params
-        if param.kind is inspect.Parameter.KEYWORD_ONLY
+    free, blocked_required, _ = _analyze_positional(params, bind)
+    return (
+        not free and not blocked_required and not _missing_required_kwonly(params, bind)
     )
 
 

@@ -55,12 +55,15 @@ def _extract_error_state(
 def _allocate_exception(
     cls: type[BaseException], args: tuple[Any, ...]
 ) -> BaseException:
-    for base in cls.__mro__:
-        if base.__module__ == "builtins" and issubclass(base, BaseException):
-            inst: BaseException = base.__new__(cls)
-            BaseException.__init__(inst, *args)
-            return inst
-    inst = BaseException.__new__(cls)
+    base = next(
+        (
+            b
+            for b in cls.__mro__
+            if b.__module__ == "builtins" and issubclass(b, BaseException)
+        ),
+        BaseException,
+    )
+    inst: BaseException = base.__new__(cls)
     BaseException.__init__(inst, *args)
     return inst
 

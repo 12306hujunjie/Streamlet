@@ -52,7 +52,7 @@ _U = TypeVar("_U")
 TargetT_co = TypeVar("TargetT_co", covariant=True)
 
 _TRANSIENT_CALL_FIELDS: Final[frozenset[str]] = frozenset(
-    {"cancel_event", "deadline_mono", "flow_deadline_mono"}
+    {"resources", "cancel_event", "deadline_mono", "flow_deadline_mono"}
 )
 
 
@@ -346,6 +346,7 @@ class ExtensionContext:
     eval_child: _EvalChildFn = field(repr=False, compare=False)
     topology_digest: str = ""
     flow_deadline_mono: float | None = None
+    active_error: ErrorRecord | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import hashlib
 import inspect
 import logging
 import threading
@@ -44,6 +45,9 @@ _PASSTHROUGH_ERRORS: Final[tuple[type[Exception], ...]] = ir._PASSTHROUGH_ERRORS
 _ACTIVE_CANCEL_SCOPES: ContextVar[tuple[anyio.CancelScope, ...]] = ContextVar(
     "streamlet_active_cancel_scopes", default=()
 )
+_BOUNDED_RUNNERS: ContextVar[frozenset[int]] = ContextVar(
+    "streamlet_bounded_runners", default=frozenset()
+)
 
 
 @contextmanager
@@ -53,6 +57,23 @@ def _with_cancel_scope(scope: anyio.CancelScope) -> Iterator[None]:
         yield
     finally:
         _ACTIVE_CANCEL_SCOPES.reset(token)
+
+
+@contextmanager
+def _guard_bounded_runner(runner_id: int, concurrency: int | None) -> Iterator[None]:
+    if concurrency is None:
+        yield
+        return
+    active = _BOUNDED_RUNNERS.get()
+    if runner_id in active:
+        raise WiringError(
+            f"Cannot re-enter bounded Runtime/LocalRunner (concurrency={concurrency})"
+        )
+    token = _BOUNDED_RUNNERS.set(active | {runner_id})
+    try:
+        yield
+    finally:
+        _BOUNDED_RUNNERS.reset(token)
 
 
 class _AttemptCancelEvent(threading.Event):
@@ -341,13 +362,12 @@ def default_middlewares(
     """Build the default explicit onion middleware stack in outer-to-inner order.
 
     Default order:
-    ``(*outer, RetryMiddleware(), [PydanticValidationMiddleware()], *attempt,
+    ``(*outer, RetryMiddleware(), *attempt, [PydanticValidationMiddleware()],
     TimeoutMiddleware())``.
     """
-    stack: list[spi.Middleware] = [*outer, RetryMiddleware()]
+    stack: list[spi.Middleware] = [*outer, RetryMiddleware(), *attempt]
     if validate:
         stack.append(PydanticValidationMiddleware())
-    stack.extend(attempt)
     stack.append(TimeoutMiddleware())
     return tuple(stack)
 
@@ -385,6 +405,7 @@ class _RunState:
     run_id: str
     flow_name: str
     compiled: CompiledFlow
+    topology_digest: str
     metadata: Mapping[str, Any]
     flow_deadline_mono: float | None
     flow_timeout_s: float | None
@@ -429,12 +450,9 @@ def _normalize_extensions(
     return ir.freeze_mapping(validated, recursive=False)
 
 
-def _default_flow_name(expr: Expr) -> str:
-    if isinstance(expr, ir.Named):
-        return expr.alias
-    if isinstance(expr, ir.NodeExpr):
-        return expr.spec.name
-    return "flow"
+def _derive_subflow_digest(parent_digest: str, subflow_digest: str) -> str:
+    payload = f"{parent_digest}\x1f{subflow_digest}".encode()
+    return hashlib.sha256(payload).hexdigest()
 
 
 def _contains_passthrough(exc: BaseException) -> bool:
@@ -656,15 +674,16 @@ def _ext_child_frame(
     expr: ir.ExtExpr,
     parent_frame: _Frame,
     segment: str,
-    index: int,
+    child_segment: str,
     pipe_override: Any,
 ) -> _Frame:
-    child_path = (*parent_frame.step_path, segment, f"c{index}")
+    child_path = (*parent_frame.step_path, segment, child_segment)
+    child_scopes = (*parent_frame.scope_prefixes, child_path)
     if pipe_override is _NO_PIPE:
         if expr.child_pipe == "empty":
             return _Frame(
                 step_path=child_path,
-                scope_prefixes=parent_frame.scope_prefixes,
+                scope_prefixes=child_scopes,
                 active_error=parent_frame.active_error,
             )
         if expr.child_pipe == "single":
@@ -676,11 +695,11 @@ def _ext_child_frame(
                 )
             return _Frame(
                 step_path=child_path,
-                scope_prefixes=parent_frame.scope_prefixes,
+                scope_prefixes=child_scopes,
                 active_error=parent_frame.active_error,
                 pipe=parent_frame.pipe,
             )
-        return replace(parent_frame, step_path=child_path)
+        return replace(parent_frame, step_path=child_path, scope_prefixes=child_scopes)
     if expr.child_pipe == "empty":
         raise WiringError(
             f"ExtExpr {expr.kind}:{expr.name!r} has child_pipe='empty' and cannot "
@@ -690,7 +709,7 @@ def _ext_child_frame(
         if parent_frame.is_entry:
             return _Frame(
                 step_path=child_path,
-                scope_prefixes=parent_frame.scope_prefixes,
+                scope_prefixes=child_scopes,
                 active_error=parent_frame.active_error,
                 pipe=pipe_override,
                 entry_args=(pipe_override,),
@@ -698,7 +717,7 @@ def _ext_child_frame(
             )
         return _Frame(
             step_path=child_path,
-            scope_prefixes=parent_frame.scope_prefixes,
+            scope_prefixes=child_scopes,
             active_error=parent_frame.active_error,
             pipe=pipe_override,
             repeat_loop_path=parent_frame.repeat_loop_path,
@@ -706,7 +725,7 @@ def _ext_child_frame(
         )
     return _Frame(
         step_path=child_path,
-        scope_prefixes=parent_frame.scope_prefixes,
+        scope_prefixes=child_scopes,
         active_error=parent_frame.active_error,
         pipe=pipe_override,
     )
@@ -815,10 +834,8 @@ class LocalRunner:
             if self.concurrency is not None
             else None
         )
-        effective_run_id = run_id if run_id is not None else uuid.uuid4().hex
-        effective_flow_name = (
-            _default_flow_name(compiled.expr) if flow_name is None else flow_name
-        )
+        effective_run_id = run_id or uuid.uuid4().hex
+        effective_flow_name = flow_name or ir.default_flow_name(compiled.expr)
         flow_deadline = (
             time.monotonic() + flow_timeout if flow_timeout is not None else None
         )
@@ -826,6 +843,7 @@ class LocalRunner:
             run_id=effective_run_id,
             flow_name=effective_flow_name,
             compiled=compiled,
+            topology_digest=compiled.topology_digest,
             metadata=ir.freeze_mapping(metadata),
             flow_deadline_mono=flow_deadline,
             flow_timeout_s=flow_timeout,
@@ -838,21 +856,27 @@ class LocalRunner:
             entry_kwargs=dict(kwargs),
             is_entry=True,
         )
+        with _guard_bounded_runner(id(self), self.concurrency):
+            return await self._eval_root(compiled.expr, root_frame, state, flow_timeout)
+
+    async def _eval_root(
+        self,
+        expr: Expr,
+        root_frame: _Frame,
+        state: _RunState,
+        flow_timeout: float | None,
+    ) -> Any:
         if flow_timeout is None:
-            return _unwrap_pipe_sentinel(
-                await self._eval(compiled.expr, root_frame, {}, state)
-            )
+            return _unwrap_pipe_sentinel(await self._eval(expr, root_frame, {}, state))
         try:
             with anyio.fail_after(flow_timeout) as scope, _with_cancel_scope(scope):
                 return _unwrap_pipe_sentinel(
-                    await self._eval(compiled.expr, root_frame, {}, state)
+                    await self._eval(expr, root_frame, {}, state)
                 )
         except TimeoutError as exc:
             if not scope.cancelled_caught:
                 raise
-            message = (
-                f"Flow {effective_run_id!r} exceeded flow_timeout ({flow_timeout}s)"
-            )
+            message = f"Flow {state.run_id!r} exceeded flow_timeout ({flow_timeout}s)"
             raise FlowTimeoutError(message, timeout_seconds=flow_timeout) from exc
 
     async def _eval(
@@ -886,7 +910,7 @@ class LocalRunner:
             retry=spec.retry,
             metadata=state.metadata,
             resources=self.resources,
-            topology_digest=state.compiled.topology_digest,
+            topology_digest=state.topology_digest,
             flow_deadline_mono=state.flow_deadline_mono,
             flow_timeout_s=state.flow_timeout_s,
         )
@@ -914,6 +938,9 @@ class LocalRunner:
         subflow_state = replace(
             state,
             compiled=compiled_subflow,
+            topology_digest=_derive_subflow_digest(
+                state.topology_digest, compiled_subflow.topology_digest
+            ),
             subflow_depth=state.subflow_depth + 1,
         )
         subflow_frame = _Frame(
@@ -1102,6 +1129,7 @@ class LocalRunner:
         segment = ir.ext_segment(expr.kind, expr.name)
         ext_path = (*frame.step_path, segment)
         ext_static = to_static_path(ext_path[len(frame.scope_prefixes[0]) :])
+        child_counts: dict[int, int] = {}
 
         async def _eval_child(index: int, pipe_override: Any = _NO_PIPE) -> Any:
             if (
@@ -1113,7 +1141,12 @@ class LocalRunner:
                     f"ExtExpr {expr.kind}:{expr.name!r} child index {index!r} "
                     "out of range"
                 )
-            child_frame = _ext_child_frame(expr, frame, segment, index, pipe_override)
+            count = child_counts.get(index, 0) + 1
+            child_counts[index] = count
+            child_segment = f"c{index}" if count == 1 else f"c{index}#{count}"
+            child_frame = _ext_child_frame(
+                expr, frame, segment, child_segment, pipe_override
+            )
             child_result = await self._eval(
                 expr.children[index], child_frame, dict(outputs), state
             )
@@ -1131,8 +1164,9 @@ class LocalRunner:
             metadata=state.metadata,
             resources=self.resources,
             eval_child=_eval_child,
-            topology_digest=state.compiled.topology_digest,
+            topology_digest=state.topology_digest,
             flow_deadline_mono=state.flow_deadline_mono,
+            active_error=frame.active_error,
         )
         result = await handler(ext_context)
         if ext_static in state.compiled.retained_paths:

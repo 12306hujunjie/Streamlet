@@ -160,6 +160,7 @@ class _MyMiddleware:
 
 class _MyExtHandler:
     async def __call__(self, ctx: ExtensionContext) -> Any:
+        assert_type(ctx.active_error, ErrorRecord | None)
         return await ctx.eval_child(0)
 
 

@@ -17,18 +17,20 @@ import pytest
 
 from streamlet import (
     ErrorRecord,
+    Flow,
     Runtime,
     WiringError,
     current_flow,
     loop,
+    named,
     node,
     par,
     safe,
 )
-from streamlet.compiler import CompiledFlow
+from streamlet.compiler import CompiledFlow, to_static_path
 from streamlet.dsl import ext
 from streamlet.exceptions import FlowControlSignal, RetryExhaustedError
-from streamlet.ir import EMPTY_MAP, ExtExpr
+from streamlet.ir import EMPTY_MAP, ExtExpr, format_step_path, parse_step_path
 from streamlet.local import (
     LocalRunner,
     default_middlewares,
@@ -197,17 +199,34 @@ def test_custom_executor_tag_routing_and_middleware_composition() -> None:
     with concurrent.futures.ProcessPoolExecutor(max_workers=2, mp_context=ctx) as pool:
         basic_exec = ProcessPoolTagExecutor({"worker"}, "basic", pool)
         heavy_exec = ProcessPoolTagExecutor({"worker", "heavy"}, "heavy", pool)
+        # Non-serializable local resources (threading.Lock) are stripped in NodeCall
         rt = Runtime(
             executors=[basic_exec, heavy_exec],
             middlewares=default_middlewares(outer=[AuditMiddleware()]),
+            resources={"local_lock": threading.Lock()},
             strict_tags=True,
         )
         assert rt.run(build_item >> scale_item >> local_finish, 9) == 23
         assert dispatched == ["basic:build_item", "heavy:scale_item"]
         assert seen_paths == ["/s0/@build_item", "/s1/@scale_item", "/s2/@local_finish"]
 
+        # Direct NodeCall dumps/loads strips resources back to EMPTY_MAP
+        call_with_lock = NodeCall(
+            run_id="r-lock",
+            flow_name="f-lock",
+            step_path="/@double_value",
+            spec=wf.double_value.spec,
+            args=(21,),
+            resources={"lock": threading.Lock()},
+        )
+        restored_call = loads(dumps(call_with_lock))
+        assert restored_call.resources == EMPTY_MAP
+
 
 def test_tier1_flow_runner_composition_and_isolation_guards() -> None:
+    seen_wrapper_opts: list[tuple[str | None, str | None]] = []
+    seen_node_ctx: list[tuple[str, str]] = []
+
     class CheckpointingRunner:
         """External Tier-1 FlowRunner composing LocalRunner directly."""
 
@@ -223,13 +242,22 @@ def test_tier1_flow_runner_composition_and_isolation_guards() -> None:
             **opts: Any,
         ) -> Any:
             self.runs += 1
+            seen_wrapper_opts.append((opts.get("run_id"), opts.get("flow_name")))
             return await self._inner.arun(compiled, args, kwargs, **opts)
 
     @node
     def add_offset(x: int) -> int:
-        return x + current_flow().resource("offset")
+        ctx = current_flow()
+        seen_node_ctx.append((ctx.run_id, ctx.name))
+        return x + ctx.resource("offset")
 
-    wrapped = CheckpointingRunner(LocalRunner(resources={"offset": 100}))
+    @node
+    def inc(x: int) -> int:
+        ctx = current_flow()
+        seen_node_ctx.append((ctx.run_id, ctx.name))
+        return x + 1
+
+    wrapped = CheckpointingRunner(LocalRunner(resources={"offset": 100}, concurrency=2))
     rt = Runtime(runner=wrapped)
     assert rt.default_executor is None
     assert rt.middlewares == ()
@@ -240,6 +268,40 @@ def test_tier1_flow_runner_composition_and_isolation_guards() -> None:
     assert rt.strict_tags is False
     assert rt.run(add_offset, "5") == 105
     assert wrapped.runs == 1
+
+    # Early materialized run_id & flow_name match NodeCall/FlowContext exactly
+    wrap_run_id, wrap_flow_name = seen_wrapper_opts[-1]
+    assert isinstance(wrap_run_id, str) and len(wrap_run_id) > 0
+    assert wrap_flow_name == "add_offset"
+    assert seen_node_ctx[-1] == (wrap_run_id, wrap_flow_name)
+
+    # Named and composite flows also materialize consistent default flow_name
+    assert rt.run(named("custom_alias", add_offset), 1) == 101
+    assert seen_wrapper_opts[-1][1] == "custom_alias"
+    assert seen_node_ctx[-1] == seen_wrapper_opts[-1]
+
+    assert rt.run(add_offset >> inc, 1) == 102
+    assert seen_wrapper_opts[-1][1] == "flow"
+    assert seen_node_ctx[-1] == seen_wrapper_opts[-1]
+
+    # Direct LocalRunner.arun still materializes fallback run_id & flow_name
+    direct_runner = LocalRunner(resources={"offset": 10})
+    assert anyio.run(direct_runner.arun, add_offset.compile(), (5,)) == 15
+    assert len(seen_node_ctx[-1][0]) > 0 and seen_node_ctx[-1][1] == "add_offset"
+
+    # Bounded re-entry guard works even when LocalRunner is wrapped by custom FlowRunner
+    @node
+    def sync_reenter(x: int) -> int:
+        return rt.run(add_offset, x)
+
+    @node
+    async def async_reenter(x: int) -> int:
+        return await rt.arun(add_offset, x)
+
+    with pytest.raises(WiringError, match="Cannot re-enter bounded Runtime"):
+        rt.run(sync_reenter, 1)
+    with pytest.raises(WiringError, match="Cannot re-enter bounded Runtime"):
+        anyio.run(rt.arun, async_reenter, 1)
 
     # Mixing custom FlowRunner with LocalRunner options raises WiringError
     with pytest.raises(WiringError, match="Cannot combine custom FlowRunner"):
@@ -482,6 +544,134 @@ def test_ext_void_sentinel_isolation_matrix_and_index_bounds() -> None:
                 ),
                 1,
             )
+
+
+def test_dynamic_subflow_digest_continuity_and_ext_multi_eval_and_active_error() -> (
+    None
+):
+    recorded: list[tuple[str, str]] = []
+
+    class RecordCallMW:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            recorded.append((call.step_path, call.topology_digest))
+            return await call_next(call)
+
+    @node
+    def leaf(x: int) -> int:
+        return x * 2
+
+    @node
+    def prefix_a(x: int) -> int:
+        return x + 1
+
+    @node
+    def prefix_b(x: int) -> int:
+        return x + 10
+
+    @node
+    def plan(x: int) -> Flow[int]:
+        return leaf(x)
+
+    sub_static_digest = leaf(0).compile().topology_digest
+    flow_a = (prefix_a >> plan).compile()
+    flow_b = (prefix_b >> plan).compile()
+    rt_sub = Runtime(middlewares=default_middlewares(outer=[RecordCallMW()]))
+
+    assert rt_sub.run(flow_a, 3) == 8
+    run_a_records = list(recorded)
+    recorded.clear()
+    assert rt_sub.run(flow_a, 3) == 8
+    run_a_repeat = list(recorded)
+    recorded.clear()
+    assert rt_sub.run(flow_b, 3) == 26
+    run_b_records = list(recorded)
+
+    # Factory node keeps parent digest; subflow leaf gets deterministic derived digest
+    assert run_a_records == run_a_repeat
+    assert run_a_records[1] == ("/s1/@plan", flow_a.topology_digest)
+    assert run_a_records[2][0] == "/s1/@plan/$sub/@leaf"
+    sub_digest_a = run_a_records[2][1]
+    sub_digest_b = run_b_records[2][1]
+    assert sub_digest_a != flow_a.topology_digest
+    assert sub_digest_a != sub_static_digest
+    assert sub_digest_a != sub_digest_b
+    assert leaf(0).compile().topology_digest == sub_static_digest
+
+    # ExtExpr repeated eval_child(0) gets distinct paths & supports .out refs
+    ext_paths: list[str] = []
+
+    class RecordPathMW:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            ext_paths.append(call.step_path)
+            return await call_next(call)
+
+    async def poll_handler(ctx: ExtensionContext) -> Any:
+        val = ctx.pipe
+        for _ in range(3):
+            val = await ctx.eval_child(0, val)
+        return val
+
+    seen_errors: list[ErrorRecord | None] = []
+
+    async def inspect_err_handler(ctx: ExtensionContext) -> Any:
+        seen_errors.append(ctx.active_error)
+        return ctx.active_error.type_name if ctx.active_error is not None else "none"
+
+    @node
+    def outer_seed(x: int) -> int:
+        return x
+
+    @node
+    def inner_step(x: int) -> int:
+        return x + 1
+
+    @node
+    def combine_refs(cur: int, inner_ref: int, outer_ref: int) -> int:
+        return cur + inner_ref + outer_ref
+
+    @node
+    def boom(x: int) -> int:
+        raise ValueError(f"bad:{x}")
+
+    rt_ext = Runtime(
+        extensions={"poll": poll_handler, "err_ext": inspect_err_handler},
+        middlewares=default_middlewares(outer=[RecordPathMW()]),
+    )
+    child_flow = inner_step >> combine_refs(
+        inner_ref=inner_step.out, outer_ref=outer_seed.out
+    )
+    poll_flow = outer_seed >> ext("poll", "retry3", children=[child_flow])
+    # x=1: iter1: (1+1)+2+1=5; iter2: (5+1)+6+1=13; iter3: (13+1)+14+1=29
+    assert rt_ext.run(poll_flow, 1) == 29
+    assert ext_paths == [
+        "/s0/@outer_seed",
+        "/s1/x[poll:retry3]/c0/s0/@inner_step",
+        "/s1/x[poll:retry3]/c0/s1/@combine_refs",
+        "/s1/x[poll:retry3]/c0#2/s0/@inner_step",
+        "/s1/x[poll:retry3]/c0#2/s1/@combine_refs",
+        "/s1/x[poll:retry3]/c0#3/s0/@inner_step",
+        "/s1/x[poll:retry3]/c0#3/s1/@combine_refs",
+    ]
+    for path in ext_paths:
+        parsed = parse_step_path(path)
+        assert format_step_path(parsed) == path
+    assert to_static_path(
+        parse_step_path("/s1/x[poll:retry3]/c0#2/s0/@inner_step")
+    ) == (
+        "s1",
+        "x[poll:retry3]",
+        "c0",
+        "s0",
+        "@inner_step",
+    )
+    assert to_static_path(("c0#bad", "cx#2")) == ("c0#bad", "cx#2")
+
+    # ExtensionContext.active_error is None outside Catch and ErrorRecord inside Catch
+    assert rt_ext.run(ext("err_ext", "outside")) == "none"
+    assert seen_errors[-1] is None
+    catch_res = rt_ext.run(boom | {ValueError: ext("err_ext", "inside")}, 7)
+    assert catch_res == "builtins.ValueError"
+    assert seen_errors[-1] is not None and seen_errors[-1].matches(ValueError)
 
 
 async def test_control_signal_penetrates_par_retry_catch_and_safe() -> None:

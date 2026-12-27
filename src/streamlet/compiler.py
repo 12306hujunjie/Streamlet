@@ -153,11 +153,15 @@ def _normalize_segment(segment: str) -> str:
             return ir.PATH_MAP_WILDCARD
         if segment[0] == "i":
             return ir.PATH_LOOP_WILDCARD
+    if segment.startswith("c") and "#" in segment:
+        base, _, count = segment.partition("#")
+        if len(base) > 1 and base[1:].isdigit() and count.isdigit():
+            return base
     return segment
 
 
 def to_static_path(path: StepPath) -> StepPath:
-    """Normalize dynamic ``m{i}`` / ``i{i}`` segments into ``m*`` / ``i*`` wildcards."""
+    """Normalize dynamic ``m{i}`` / ``i{i}`` / ``c{i}#{n}`` segments to static form."""
     return tuple(_normalize_segment(segment) for segment in path)
 
 
@@ -740,7 +744,15 @@ def _compile_ext(
             _PIPE_SINGLE if expr.child_pipe == "single" else _PIPE_EMPTY
         )
     for index, child in enumerate(expr.children):
-        _compile_expr(child, ctx.step(segment, f"c{index}", **child_overrides), state)
+        child_ctx = replace(
+            ctx,
+            static_path=(*ctx.static_path, segment, f"c{index}"),
+            rel_path=(),
+            scope_depth=ctx.scope_depth + 1,
+            bind_depth=0,
+            **child_overrides,
+        )
+        _compile_expr(child, child_ctx, state)
     output_shape = _PIPE_EMPTY if expr.pipe_out == "empty" else _PIPE_SINGLE
     binding = _Binding(
         target_static_path=(*ctx.static_path, segment),

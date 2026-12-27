@@ -30,7 +30,9 @@ from streamlet.dsl import ext
 from streamlet.exceptions import (
     FlowControlSignal,
     FlowTimeoutError,
+    InputValidationError,
     NodeTimeoutError,
+    OutputValidationError,
     RetryExhaustedError,
 )
 from streamlet.ir import EMPTY_MAP
@@ -131,20 +133,37 @@ def test_runtime_immutability_with_context_and_reentry_guard() -> None:
         PydanticValidationMiddleware,
         TimeoutMiddleware,
     ]
-    # with_(validate=False/True) preserves custom middlewares and default ordering
-    no_val_custom = derived.with_(validate=False)
+    # with_(validate=False/True) preserves custom outer & attempt middlewares and order
+    attempt_mw = MetricsMW()
+    with_attempt = rt1.with_(
+        middlewares=default_middlewares(outer=[metrics], attempt=[attempt_mw])
+    )
+    assert [type(m) for m in with_attempt.middlewares] == [
+        MetricsMW,
+        RetryMiddleware,
+        MetricsMW,
+        PydanticValidationMiddleware,
+        TimeoutMiddleware,
+    ]
+    assert with_attempt.middlewares[0] is metrics
+    assert with_attempt.middlewares[2] is attempt_mw
+    no_val_custom = with_attempt.with_(validate=False)
     assert [type(m) for m in no_val_custom.middlewares] == [
         MetricsMW,
         RetryMiddleware,
+        MetricsMW,
         TimeoutMiddleware,
     ]
     re_val_custom = no_val_custom.with_(validate=True)
     assert [type(m) for m in re_val_custom.middlewares] == [
         MetricsMW,
         RetryMiddleware,
+        MetricsMW,
         PydanticValidationMiddleware,
         TimeoutMiddleware,
     ]
+    assert re_val_custom.middlewares[0] is metrics
+    assert re_val_custom.middlewares[2] is attempt_mw
     assert re_val_custom.with_(validate=True).middlewares == re_val_custom.middlewares
     # Insert before TimeoutMiddleware if no RetryMiddleware, else append
     only_to = Runtime(middlewares=[metrics, TimeoutMiddleware()]).with_(validate=True)
@@ -208,7 +227,9 @@ def test_executor_tag_routing_and_strict_tags() -> None:
     assert rt.with_(strict_tags=False).run(tpu_step, 1) == 3
 
 
-def test_default_middlewares_order_and_explicit_takeover() -> None:
+def test_default_middlewares_order_and_explicit_takeover(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     defaults = default_middlewares()
     assert [type(m) for m in defaults] == [
         RetryMiddleware,
@@ -259,6 +280,53 @@ def test_default_middlewares_order_and_explicit_takeover() -> None:
     calls = 0
     with pytest.raises(RuntimeError, match="once"):
         Runtime(middlewares=()).run(flaky)
+
+    # Attempt-level middleware & LoggingMiddleware observe Input/OutputValidationError
+    attempt_events: list[str] = []
+
+    class AttemptObserverMW:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            try:
+                res = await call_next(call)
+            except Exception as exc:
+                attempt_events.append(f"err:{call.attempt}:{type(exc).__name__}")
+                raise
+            attempt_events.append(f"ok:{call.attempt}")
+            return res
+
+    out_tries = 0
+
+    @node(
+        retry=RetryPolicy(
+            max_attempts=3, backoff_s=0.0, retry_on=(OutputValidationError,)
+        )
+    )
+    def heal_output(x: int) -> int:
+        nonlocal out_tries
+        out_tries += 1
+        if out_tries == 1:
+            return "bad-int"  # type: ignore[return-value]
+        return x * 2
+
+    log_mw = LoggingMiddleware(logger_name="streamlet.attempt_val", level=logging.INFO)
+    obs_rt = Runtime(
+        middlewares=default_middlewares(attempt=[log_mw, AttemptObserverMW()])
+    )
+    with caplog.at_level(logging.INFO, logger="streamlet.attempt_val"):
+        assert obs_rt.run(heal_output, "5") == 10
+    assert attempt_events == ["err:1:OutputValidationError", "ok:2"]
+    assert "attempt=1" in caplog.text and "OutputValidationError" in caplog.text
+    assert "Node finished:" in caplog.text and "attempt=2" in caplog.text
+
+    caplog.clear()
+    attempt_events.clear()
+    with (
+        caplog.at_level(logging.INFO, logger="streamlet.attempt_val"),
+        pytest.raises(InputValidationError),
+    ):
+        obs_rt.run(heal_output, "not-an-int")
+    assert attempt_events == ["err:1:InputValidationError"]
+    assert "InputValidationError" in caplog.text
 
 
 async def test_retry_reclamp_preserves_outer_timeout_and_business_timeout_error() -> (

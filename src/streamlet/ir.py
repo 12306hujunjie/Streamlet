@@ -55,6 +55,7 @@ __all__ = [
     "Seq",
     "StepPath",
     "catch_handler_segment",
+    "default_flow_name",
     "ext_segment",
     "extract_subflow_expr",
     "flatten_exception_group",
@@ -582,6 +583,15 @@ def extract_subflow_expr(value: Any) -> Expr | None:
     if isinstance(inner, EXPR_TYPES):
         return cast(Expr, inner)
     return None
+
+
+def default_flow_name(expr: Expr) -> str:
+    """Return the default display flow name derived from ``expr``."""
+    if isinstance(expr, Named):
+        return expr.alias
+    if isinstance(expr, NodeExpr):
+        return expr.spec.name
+    return "flow"
 
 
 @dataclass(frozen=True, slots=True)

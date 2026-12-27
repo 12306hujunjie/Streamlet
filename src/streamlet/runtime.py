@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar, Token
 from dataclasses import replace
@@ -18,7 +19,6 @@ from streamlet.ir import EMPTY_MAP, Expr
 from streamlet.local import (
     LocalExecutor,
     LocalRunner,
-    RetryMiddleware,
     TimeoutMiddleware,
     default_middlewares,
 )
@@ -98,12 +98,6 @@ def _toggle_validation_middleware(
     if any(isinstance(mw, PydanticValidationMiddleware) for mw in current):
         return current
     items = list(current)
-    retry_indices = [
-        idx for idx, mw in enumerate(items) if isinstance(mw, RetryMiddleware)
-    ]
-    if retry_indices:
-        items.insert(retry_indices[-1] + 1, PydanticValidationMiddleware())
-        return tuple(items)
     timeout_indices = [
         idx for idx, mw in enumerate(items) if isinstance(mw, TimeoutMiddleware)
     ]
@@ -171,9 +165,6 @@ _CURRENT_RUNTIME: ContextVar[Runtime | None] = ContextVar(
 )
 _RUNTIME_TOKENS: ContextVar[tuple[Token[Runtime | None], ...]] = ContextVar(
     "streamlet_runtime_tokens", default=()
-)
-_BOUNDED_RUNTIMES: ContextVar[frozenset[int]] = ContextVar(
-    "streamlet_bounded_runtimes", default=frozenset()
 )
 _DEFAULT_RUNTIME: Runtime | None = None
 
@@ -398,31 +389,19 @@ class Runtime:
         if flow_timeout is not None:
             ir.validate_positive_finite("flow_timeout", flow_timeout)
         compiled = _compile_target(flow)
-        concurrency = self.concurrency
-        if concurrency is not None and id(self) in _BOUNDED_RUNTIMES.get():
-            raise WiringError(
-                f"Cannot re-enter bounded Runtime (concurrency={concurrency})"
-            )
-        bounded_token = (
-            _BOUNDED_RUNTIMES.set(_BOUNDED_RUNTIMES.get() | {id(self)})
-            if concurrency is not None
-            else None
-        )
+        effective_run_id = run_id or uuid.uuid4().hex
+        effective_flow_name = flow_name or ir.default_flow_name(compiled.expr)
         call_kwargs = dict(kwargs) if kwargs else EMPTY_MAP
         call_metadata = metadata if metadata is not None else EMPTY_MAP
-        try:
-            return await self._runner.arun(
-                compiled,
-                tuple(args),
-                call_kwargs,
-                run_id=run_id,
-                flow_name=flow_name,
-                metadata=call_metadata,
-                flow_timeout=flow_timeout,
-            )
-        finally:
-            if bounded_token is not None:
-                _BOUNDED_RUNTIMES.reset(bounded_token)
+        return await self._runner.arun(
+            compiled,
+            tuple(args),
+            call_kwargs,
+            run_id=effective_run_id,
+            flow_name=effective_flow_name,
+            metadata=call_metadata,
+            flow_timeout=flow_timeout,
+        )
 
     @overload
     def execute(

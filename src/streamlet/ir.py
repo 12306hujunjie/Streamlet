@@ -11,7 +11,9 @@ import math
 import secrets
 import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass
+from decimal import Decimal
+from enum import Enum
 from typing import Any, Final, Literal, TypeAlias, cast
 from urllib.parse import quote
 
@@ -59,6 +61,7 @@ __all__ = [
     "bind_arg_site",
     "bind_kw_site",
     "bind_signature",
+    "canonical_route_key",
     "catch_handler_segment",
     "default_flow_name",
     "ext_child_segment",
@@ -66,6 +69,7 @@ __all__ = [
     "extract_subflow_expr",
     "flatten_exception_group",
     "flatten_seq",
+    "format_route_key",
     "format_step_path",
     "freeze_mapping",
     "inspect_signature",
@@ -698,6 +702,18 @@ class Map:
             object.__setattr__(self, "concurrency", validated)
 
 
+def _contains_nan(value: Any) -> bool:
+    if isinstance(value, float):
+        return math.isnan(value)
+    if isinstance(value, complex):
+        return math.isnan(value.real) or math.isnan(value.imag)
+    if isinstance(value, Decimal):
+        return value.is_nan()
+    if isinstance(value, tuple):
+        return any(_contains_nan(item) for item in value)
+    return False
+
+
 def route_key_equals(left: Any, right: Any) -> bool:
     """Compare ``Route`` keys while distinguishing ``bool`` from ``int`` recursively."""
     if isinstance(left, bool) != isinstance(right, bool):
@@ -721,8 +737,8 @@ class Route:
         if not branches and self.default is None:
             raise WiringError("Route requires at least one branch or a default")
         for key, _ in branches:
-            if isinstance(key, float) and math.isnan(key):
-                raise WiringError("Route key cannot be NaN")
+            if _contains_nan(key):
+                raise WiringError("Route key cannot contain NaN")
         object.__setattr__(self, "branches", branches)
 
     def __eq__(self, other: object) -> bool:
@@ -1089,6 +1105,135 @@ def _encode_digest(payload: Any) -> str:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
+def _encode_route_scalar(key: Any) -> tuple[Any, str] | None:
+    if key is None:
+        return ["None", None], "None"
+    key_type = type(key)
+    if key_type is bool:
+        return ["bool", key], repr(key)
+    if key_type is int:
+        return ["int", key], repr(key)
+    if key_type is float:
+        return ["float", repr(key)], repr(key)
+    if key_type is str:
+        return ["str", key], repr(key)
+    if key_type is bytes:
+        return ["bytes", key.hex()], repr(key)
+    return None
+
+
+def _encode_route_enum(key: Enum, active: frozenset[int]) -> tuple[Any, str]:
+    val_canon, val_label = _encode_route_key(key.value, active)
+    canon = ["Enum", _qualified_name(type(key)), key.name, val_canon]
+    label = (
+        f"{type(key).__name__}.{key.name}"
+        if key.name
+        else f"{type(key).__name__}({val_label})"
+    )
+    return canon, label
+
+
+def _encode_route_sequence(
+    key: tuple[Any, ...] | list[Any], active: frozenset[int]
+) -> tuple[Any, str]:
+    pairs = [_encode_route_key(item, active) for item in key]
+    canon = [_qualified_name(type(key)), [c for c, _ in pairs]]
+    labels = [lbl for _, lbl in pairs]
+    if isinstance(key, tuple):
+        label = f"({labels[0]},)" if len(labels) == 1 else f"({', '.join(labels)})"
+    else:
+        label = f"[{', '.join(labels)}]"
+    return canon, label
+
+
+def _encode_route_set(
+    key: set[Any] | frozenset[Any], active: frozenset[int]
+) -> tuple[Any, str]:
+    encoded = [
+        (_encode_digest(c), c, lbl)
+        for c, lbl in (_encode_route_key(item, active) for item in key)
+    ]
+    encoded.sort(key=lambda item: item[0])
+    canon = [_qualified_name(type(key)), [c for _, c, _ in encoded]]
+    body = ", ".join(lbl for _, _, lbl in encoded)
+    if isinstance(key, frozenset):
+        label = f"frozenset({{{body}}})" if body else "frozenset()"
+    else:
+        label = f"{{{body}}}" if body else "set()"
+    return canon, label
+
+
+def _encode_route_mapping(
+    key: Mapping[Any, Any], active: frozenset[int]
+) -> tuple[Any, str]:
+    entries: list[tuple[tuple[str, str], list[Any], str]] = []
+    for k, v in key.items():
+        kc, kl = _encode_route_key(k, active)
+        vc, vl = _encode_route_key(v, active)
+        entries.append(
+            ((_encode_digest(kc), _encode_digest(vc)), [kc, vc], f"{kl}: {vl}")
+        )
+    entries.sort(key=lambda item: item[0])
+    canon = [_qualified_name(type(key)), [pair for _, pair, _ in entries]]
+    body = ", ".join(lbl for _, _, lbl in entries)
+    label = f"{{{body}}}" if type(key) is dict else f"{type(key).__name__}({{{body}}})"
+    return canon, label
+
+
+def _encode_route_dataclass(key: Any, active: frozenset[int]) -> tuple[Any, str]:
+    field_items = [
+        (dc_field.name, _encode_route_key(getattr(key, dc_field.name), active))
+        for dc_field in fields(key)
+    ]
+    canon = [
+        "dataclass",
+        _qualified_name(type(key)),
+        [[name, c] for name, (c, _) in field_items],
+    ]
+    body = ", ".join(f"{name}={lbl}" for name, (_, lbl) in field_items)
+    return canon, f"{type(key).__name__}({body})"
+
+
+def _encode_route_compound(key: Any, active: frozenset[int]) -> tuple[Any, str] | None:
+    if isinstance(key, (tuple, list)):
+        return _encode_route_sequence(key, active)
+    if isinstance(key, (frozenset, set)):
+        return _encode_route_set(key, active)
+    if isinstance(key, Mapping):
+        return _encode_route_mapping(key, active)
+    if is_dataclass(key) and not isinstance(key, type):
+        return _encode_route_dataclass(key, active)
+    return None
+
+
+def _encode_route_key(key: Any, active: frozenset[int]) -> tuple[Any, str]:
+    if isinstance(key, Enum):
+        return _encode_route_enum(key, active)
+    scalar = _encode_route_scalar(key)
+    if scalar is not None:
+        return scalar
+    if inspect.isfunction(key) or inspect.ismethod(key) or isinstance(key, type):
+        qname = _qualified_name(key)
+        return ["callable", _qualified_name(type(key)), qname], qname
+    obj_id = id(key)
+    if obj_id in active:
+        return ["cycle", _qualified_name(type(key))], "<cycle>"
+    compound = _encode_route_compound(key, active | {obj_id})
+    if compound is not None:
+        return compound
+    return [_qualified_name(type(key)), repr(key)], repr(key)
+
+
+def canonical_route_key(key: Any) -> Any:
+    """Return a hash-seed-independent canonical JSON representation of a route key."""
+    return _encode_route_key(key, frozenset())[0]
+
+
+def format_route_key(key: Any) -> str:
+    """Return a deterministic human-readable label for a route key."""
+    return _encode_route_key(key, frozenset())[1]
+
+
 def _digest_bind(expr: Bind, ref_index: Mapping[int, list[str]]) -> list[Any]:
     arg_tags = [_slot_tag(arg, ref_index) for arg in expr.args]
     kw_tags = [
@@ -1098,7 +1243,7 @@ def _digest_bind(expr: Bind, ref_index: Mapping[int, list[str]]) -> list[Any]:
 
 
 def _digest_route(expr: Route, _ref_index: Mapping[int, list[str]]) -> list[Any]:
-    keys = [[_qualified_name(type(key)), repr(key)] for key, _ in expr.branches]
+    keys = [canonical_route_key(key) for key, _ in expr.branches]
     return ["Route", len(expr.branches), keys, expr.default is not None]
 
 

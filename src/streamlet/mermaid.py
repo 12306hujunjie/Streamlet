@@ -127,7 +127,7 @@ def _render_route(expr: ir.Route, builder: _DiagramBuilder) -> _Endpoints:
     exits: list[str] = []
     for key, branch in expr.branches:
         entry, branch_exits = _render_expr(branch, builder)
-        builder.edge(decision_id, entry, label=repr(key))
+        builder.edge(decision_id, entry, label=ir.format_route_key(key))
         exits.extend(branch_exits)
     if expr.default is not None:
         entry, branch_exits = _render_expr(expr.default, builder)

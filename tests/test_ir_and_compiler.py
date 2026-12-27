@@ -1264,3 +1264,163 @@ def test_bind_rejects_nested_output_ref_and_error_in_containers() -> None:
     cyclic.append(cyclic)
     bound_cyclic = consume(val=cyclic)
     assert bound_cyclic.expr is not None
+
+
+def test_route_canonical_key_determinism_across_hash_seeds_and_nan_guards() -> None:
+    import json
+    import os
+    import subprocess
+    from dataclasses import dataclass
+    from decimal import Decimal
+    from enum import Enum, Flag, IntEnum
+
+    from streamlet.ir import canonical_route_key, format_route_key
+
+    # 1. Recursive NaN guard: float, complex, Decimal (qNaN & sNaN), nested tuples
+    @node
+    def leaf(x: int = 1) -> int:
+        return x
+
+    nan_keys: list[Any] = [
+        float("nan"),
+        (1, float("nan")),
+        (1, ("deep", (float("nan"),))),
+        Decimal("NaN"),
+        Decimal("sNaN"),
+        (1, Decimal("NaN")),
+        complex(float("nan"), 0.0),
+        complex(0.0, float("nan")),
+        (1, complex(0.0, float("nan"))),
+    ]
+    for bad_key in nan_keys:
+        with pytest.raises(WiringError, match="NaN"):
+            Route(branches=((bad_key, leaf.expr),))
+
+    # Valid finite Decimal, complex, inf, empty set/frozenset/tuple/dict/list
+    valid_route = Route(
+        branches=(
+            (Decimal("1.5"), leaf.expr),
+            (complex(1.0, 2.0), leaf.expr),
+            (float("inf"), leaf.expr),
+            (None, leaf.expr),
+            (b"\x01\x02", leaf.expr),
+            ((), leaf.expr),
+            ((1,), leaf.expr),
+            ([], leaf.expr),
+            (frozenset(), leaf.expr),
+            (set(), leaf.expr),
+            ({1, 2}, leaf.expr),
+            ({"b": 2, "a": 1}, leaf.expr),
+        )
+    )
+    assert topology_digest(valid_route) == topology_digest(valid_route)
+    assert "frozenset()" in format_route_key(frozenset())
+    assert format_route_key(set()) == "set()"
+    assert format_route_key((1,)) == "(1,)"
+    assert format_route_key([1, 2]) == "[1, 2]"
+    assert format_route_key({"b": 2, "a": 1}) == "{'a': 1, 'b': 2}"
+    assert format_route_key(b"\x01") == "b'\\x01'"
+    assert format_route_key(None) == "None"
+
+    # Enum, IntEnum, Flag, dataclass, callable, and cycle handling
+    class Color(Enum):
+        RED = "red"
+
+    class Code(IntEnum):
+        OK = 200
+
+    class Perm(Flag):
+        R = 1
+        W = 2
+
+    @dataclass(frozen=True)
+    class TagKey:
+        tags: frozenset[str]
+        meta: FrozenMap[str, int]
+
+    def sample_fn() -> int:
+        return 1
+
+    class Holder:
+        def method(self) -> int:
+            return 2
+
+    assert canonical_route_key(True) != canonical_route_key(1)
+    assert canonical_route_key(Color.RED) != canonical_route_key("red")
+    assert canonical_route_key(Code.OK) != canonical_route_key(200)
+    assert format_route_key(Color.RED) == "Color.RED"
+    assert "Perm." in format_route_key(Perm.R | Perm.W) or "Perm(" in format_route_key(
+        Perm.R | Perm.W
+    )
+    fn_label = format_route_key(sample_fn)
+    meth_label = format_route_key(Holder().method)
+    cls_label = format_route_key(Holder)
+    assert "0x" not in fn_label and "0x" not in meth_label and "0x" not in cls_label
+    assert "sample_fn" in fn_label
+
+    dc_key = TagKey(tags=frozenset({"b", "a"}), meta=FrozenMap({"y": 2, "x": 1}))
+    assert format_route_key(dc_key) == (
+        "TagKey(tags=frozenset({'a', 'b'}), meta=Map({'x': 1, 'y': 2}))"
+    )
+
+    # Cyclic container key encodes cleanly without RecursionError
+    cyc: list[Any] = []
+    cyc.append(cyc)
+    assert "<cycle>" in format_route_key(cyc)
+    assert canonical_route_key(cyc)[0] == "builtins.list"
+
+    # 2. Cross-process determinism across distinct PYTHONHASHSEED values
+    probe_code = """
+import json
+from dataclasses import dataclass
+from enum import Enum
+from immutables import Map as FrozenMap
+from streamlet import node, route
+from streamlet.ir import topology_digest
+
+class Mode(Enum):
+    FAST = "fast"
+
+@dataclass(frozen=True)
+class KeyBox:
+    tags: frozenset[object]
+    attrs: FrozenMap[str, int]
+
+def helper_fn() -> None:
+    return None
+
+@node
+def target() -> int:
+    return 1
+
+r = route({
+    frozenset({"alpha", "beta", "gamma", "delta"}): target,
+    frozenset({1, "a", True}): target,
+    FrozenMap({"z": 1, "a": 2, "m": 3, "k": 4}): target,
+    (frozenset({"x", "y"}), FrozenMap({"p": 10, "q": 20})): target,
+    KeyBox(tags=frozenset({"u", "v", 1}), attrs=FrozenMap({"b": 2, "a": 1})): target,
+    helper_fn: target,
+    Mode.FAST: target,
+})
+print(json.dumps({
+    "digest": topology_digest(r.expr),
+    "mermaid": r.to_mermaid(),
+}))
+"""
+    outputs = []
+    for seed in ("1", "42", "99999"):
+        env = {**os.environ, "PYTHONHASHSEED": seed}
+        proc = subprocess.run(
+            [sys.executable, "-c", probe_code],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        outputs.append(json.loads(proc.stdout))
+
+    assert outputs[0] == outputs[1] == outputs[2]
+    assert "0x" not in outputs[0]["mermaid"]
+    assert "helper_fn" in outputs[0]["mermaid"]
+    assert "frozenset({'alpha', 'beta', 'delta', 'gamma'})" in outputs[0]["mermaid"]
+    assert "Map({'a': 2, 'k': 4, 'm': 3, 'z': 1})" in outputs[0]["mermaid"]

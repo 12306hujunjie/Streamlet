@@ -729,9 +729,8 @@ method_node = node(name="generic_method")(SubAdder(5).combine)
         rt.run(ns["method_node"], "a", "b", "not-int")
 
 
-def test_typing_self_on_classmethod_and_bound_methods(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_typing_self_on_classmethod_and_bound_methods() -> None:
+    import operator
     import typing
 
     from streamlet.validation import _substitute_self
@@ -764,30 +763,19 @@ def test_typing_self_on_classmethod_and_bound_methods(
     with pytest.raises(InputValidationError):
         rt.run(node(w.merge), "not-a-widget")
 
-    # Cross-version _substitute_self coverage: UnionType, Callable[..., Self], Literal,
-    # and Python 3.14 class-based typing.Union (__class_getitem__) simulation
+    # Cross-version _substitute_self coverage: PEP 604 UnionType, typing.Union,
+    # Callable[..., Self], and Literal
     assert _substitute_self(list[SelfType] | None, _SelfWidget) == (
         list[_SelfWidget] | None
     )
+    union_ann = operator.getitem(typing.Union, (list[SelfType], type(None)))
+    assert _substitute_self(union_ann, _SelfWidget) == (list[_SelfWidget] | None)
     assert (
         _substitute_self(Callable[..., SelfType], _SelfWidget)
         == Callable[..., _SelfWidget]
     )
     lit_ann = Literal["a", 1]
     assert _substitute_self(lit_ann, _SelfWidget) is lit_ann
-
-    class _Py314UnionType:
-        def __class_getitem__(cls, item: Any) -> Any:
-            return ("py314-union", item)
-
-        def __getitem__(self, item: Any) -> Any:
-            raise AssertionError("must dispatch via __class_getitem__, not __getitem__")
-
-    monkeypatch.setattr(typing, "Union", _Py314UnionType)
-    assert _substitute_self(list[SelfType] | None, _SelfWidget) == (
-        "py314-union",
-        (list[_SelfWidget], type(None)),
-    )
 
 
 def test_std_dataclass_and_typeddict_with_custom_field_validation_parity() -> None:

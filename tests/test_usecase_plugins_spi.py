@@ -1776,6 +1776,238 @@ async def test_node_call_remaining_timeout_inside_timeout_middleware() -> None:
     assert cancelled is False
 
 
+async def test_middlewares_observe_cancellation_retry_isolation_and_budgets() -> None:
+    outer_seen: list[tuple[str, bool, bool]] = []
+    attempt_seen: list[tuple[str, int, bool, bool]] = []
+
+    class ProbeMW:
+        def __init__(self, layer: str) -> None:
+            self._layer = layer
+
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            try:
+                return await call_next(call)
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await anyio.lowlevel.checkpoint()
+                    shielded = call.is_cancelled()
+                direct = call.is_cancelled()
+                if self._layer == "outer":
+                    outer_seen.append((call.spec.name, direct, shielded))
+                else:
+                    attempt_seen.append(
+                        (call.spec.name, call.attempt, direct, shielded)
+                    )
+
+    async def race_handler(ctx: ExtensionContext) -> Any:
+        winner: list[Any] = []
+
+        async def _run_child(idx: int, tg: anyio.abc.TaskGroup) -> None:
+            res = await ctx.eval_child(idx)
+            if not winner:
+                winner.append(res)
+                tg.cancel_scope.cancel()
+
+        async with anyio.create_task_group() as tg:
+            for idx in range(len(ctx.expr.children)):
+                tg.start_soon(_run_child, idx, tg)
+        return winner[0]
+
+    rt = Runtime(
+        middlewares=default_middlewares(
+            outer=[ProbeMW("outer")],
+            attempt=[ProbeMW("attempt")],
+        ),
+        extensions={"race": race_handler},
+    )
+
+    @node
+    async def slow_untimed() -> str:
+        await anyio.sleep(5.0)
+        return "never"
+
+    @node(timeout=5.0)
+    async def slow_timed() -> str:
+        await anyio.sleep(5.0)
+        return "never"
+
+    # 1. flow_timeout (both untimed and timed nodes)
+    for target in (slow_untimed, slow_timed):
+        outer_seen.clear()
+        attempt_seen.clear()
+        with pytest.raises(FlowTimeoutError):
+            await rt.aexecute(target, flow_timeout=0.02)
+        assert outer_seen == [(target.name, True, True)]
+        assert attempt_seen == [(target.name, 1, True, True)]
+
+    def _make_par_pair(timeout_s: float | None, label: str) -> tuple[Any, Any]:
+        started = asyncio.Event()
+
+        @node(timeout=timeout_s, name=f"par_{label}")
+        async def par_slow() -> str:
+            started.set()
+            await anyio.sleep(5.0)
+            return "never"
+
+        @node
+        async def par_fail() -> str:
+            await started.wait()
+            raise RuntimeError("boom")
+
+        return par_slow, par_fail
+
+    # 2. Par fail-fast (both untimed and timed nodes)
+    for target in (slow_untimed, slow_timed):
+        outer_seen.clear()
+        attempt_seen.clear()
+        par_slow, par_fail = _make_par_pair(target.spec.timeout_s, target.name)
+        with pytest.raises(RuntimeError, match="boom"):
+            await rt.arun(par(par_slow, par_fail))
+        assert (par_slow.name, True, True) in outer_seen
+        assert (par_slow.name, 1, True, True) in attempt_seen
+
+    # 3. External anyio.move_on_after (both untimed and timed nodes)
+    for target in (slow_untimed, slow_timed):
+        outer_seen.clear()
+        attempt_seen.clear()
+        with anyio.move_on_after(0.02) as outer_scope:
+            await rt.arun(target)
+        assert outer_scope.cancelled_caught is True
+        assert outer_seen == [(target.name, True, True)]
+        assert attempt_seen == [(target.name, 1, True, True)]
+
+    def _make_race_pair(timeout_s: float | None, label: str) -> tuple[Any, Any]:
+        racer_started = asyncio.Event()
+
+        @node(timeout=timeout_s, name=f"race_{label}")
+        async def race_loser() -> str:
+            racer_started.set()
+            await anyio.sleep(5.0)
+            return "loser"
+
+        @node
+        async def race_winner() -> str:
+            await racer_started.wait()
+            return "won"
+
+        return race_loser, race_winner
+
+    # 4. Race extension cancellation (both untimed and timed nodes)
+    for target in (slow_untimed, slow_timed):
+        outer_seen.clear()
+        attempt_seen.clear()
+        race_loser, race_winner = _make_race_pair(target.spec.timeout_s, target.name)
+        race_flow = ext("race", "first", children=(race_loser, race_winner))
+        assert await rt.arun(race_flow) == "won"
+        assert (race_loser.name, True, True) in outer_seen
+        assert (race_loser.name, 1, True, True) in attempt_seen
+
+    # 5. asyncio.wait_for cancellation (both untimed and timed nodes)
+    for target in (slow_untimed, slow_timed):
+        outer_seen.clear()
+        attempt_seen.clear()
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(rt.arun(target), timeout=0.02)
+        assert outer_seen == [(target.name, True, True)]
+        assert attempt_seen == [(target.name, 1, True, True)]
+
+    # 6. Retry isolation + live remaining_timeout() countdown under flow_timeout
+    outer_budgets: list[tuple[float | None, float | None]] = []
+    attempt_budgets: list[tuple[int, float | None, bool]] = []
+    retry_attempts = 0
+
+    class BudgetOuterMW:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            first = call.remaining_timeout()
+            await anyio.sleep(0.02)
+            second = call.remaining_timeout()
+            outer_budgets.append((first, second))
+            return await call_next(call)
+
+    class BudgetAttemptMW:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            attempt_budgets.append(
+                (call.attempt, call.remaining_timeout(), call.is_cancelled())
+            )
+            return await call_next(call)
+
+    @node(timeout=0.03, retry=RetryPolicy(max_attempts=2, backoff_s=0.01))
+    async def timeout_then_recover() -> str:
+        nonlocal retry_attempts
+        retry_attempts += 1
+        if retry_attempts == 1:
+            await anyio.sleep(1.0)
+        return "recovered"
+
+    outer_seen.clear()
+    attempt_seen.clear()
+    rt_budget = Runtime(
+        middlewares=default_middlewares(
+            outer=[ProbeMW("outer"), BudgetOuterMW()],
+            attempt=[ProbeMW("attempt"), BudgetAttemptMW()],
+        )
+    )
+    assert (
+        await rt_budget.aexecute(timeout_then_recover, flow_timeout=0.5) == "recovered"
+    )
+    assert retry_attempts == 2
+    # Attempt 1 timeout did NOT pollute outer node cancel_event or Attempt 2
+    assert outer_seen == [("timeout_then_recover", False, False)]
+    assert attempt_seen == [
+        ("timeout_then_recover", 1, False, False),
+        ("timeout_then_recover", 2, False, False),
+    ]
+    assert attempt_budgets[0][2] is False and attempt_budgets[1][2] is False
+    # remaining_timeout() reflects live flow_timeout budget in outer & attempt layers
+    assert outer_budgets[0][0] is not None and outer_budgets[0][1] is not None
+    assert 0.0 < outer_budgets[0][1] <= outer_budgets[0][0] <= 0.03
+
+    # Also verify pure flow_timeout countdown when node has no per-node timeout
+    outer_budgets.clear()
+    attempt_budgets.clear()
+    flaky_calls = 0
+
+    @node(retry=RetryPolicy(max_attempts=2, backoff_s=0.02))
+    async def flaky_untimed() -> str:
+        nonlocal flaky_calls
+        flaky_calls += 1
+        if flaky_calls == 1:
+            raise ValueError("retry-me")
+        return "ok"
+
+    assert await rt_budget.aexecute(flaky_untimed, flow_timeout=0.5) == "ok"
+    b1, b2 = outer_budgets[0]
+    assert b1 is not None and b2 is not None and 0.0 < b2 < b1 <= 0.5
+    a1, a2 = attempt_budgets[0][1], attempt_budgets[1][1]
+    assert a1 is not None and a2 is not None and 0.0 < a2 < a1 <= 0.5
+
+    # 7. User outer middleware replacing call.cancel_event preserves external Event
+    external_ev = threading.Event()
+
+    class InjectExternalMW:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            return await call_next(replace(call, cancel_event=external_ev))
+
+    rt_ext = Runtime(middlewares=default_middlewares(outer=[InjectExternalMW()]))
+    with anyio.move_on_after(0.02) as ext_scope:
+        await rt_ext.arun(slow_timed)
+    assert ext_scope.cancelled_caught is True
+    assert external_ev.is_set() is False
+
+    # Also without TimeoutMiddleware: _execute_with_cancel wraps external_ev cleanly
+    rt_ext_bare = Runtime(middlewares=[InjectExternalMW()])
+
+    @node
+    async def quick_ok() -> str:
+        return "ok"
+
+    assert await rt_ext_bare.arun(quick_ok) == "ok"
+    with anyio.move_on_after(0.02) as bare_scope:
+        await rt_ext_bare.arun(slow_untimed)
+    assert bare_scope.cancelled_caught is True
+    assert external_ev.is_set() is False
+
+
 def test_architecture_invariants_dag_layers_and_runtime_hygiene() -> None:
     pkg_dir = Path(__file__).resolve().parents[1] / "src" / "streamlet"
     py_files = sorted(pkg_dir.rglob("*.py"))

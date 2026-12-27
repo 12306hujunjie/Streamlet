@@ -21,6 +21,7 @@ from streamlet._concurrency import (
     _build_flow_timeout_error,
     _check_not_cancelled,
     _guard_bounded_runner,
+    _reset_cancel_scopes,
     _run_parallel,
     _with_cancel_scope,
 )
@@ -508,7 +509,7 @@ class LocalRunner:
             entry_kwargs=freeze_mapping(kwargs, recursive=False),
             is_entry=True,
         )
-        with _guard_bounded_runner(id(self), self.concurrency):
+        with _guard_bounded_runner(id(self), self.concurrency), _reset_cancel_scopes():
             return await self._eval_root(compiled.expr, root_frame, state, flow_timeout)
 
     async def _eval_root(
@@ -564,6 +565,10 @@ class LocalRunner:
             rendered_path,
             spec.name,
         )
+        node_cancel_event = _AttemptCancelEvent(
+            scopes=_ACTIVE_CANCEL_SCOPES.get(),
+            deadline_mono=state.flow_deadline_mono,
+        )
         call = spi.NodeCall(
             run_id=state.run_id,
             flow_name=state.flow_name,
@@ -576,10 +581,17 @@ class LocalRunner:
             metadata=state.metadata,
             resources=self.resources,
             topology_digest=state.topology_digest,
+            cancel_event=node_cancel_event,
             _flow_deadline_mono=state.flow_deadline_mono,
             _flow_timeout_s=state.flow_timeout_s,
         )
-        raw = await state.chain(call)
+        try:
+            raw = await state.chain(call)
+        except anyio.get_cancelled_exc_class():
+            node_cancel_event.set()
+            raise
+        finally:
+            node_cancel_event.mark_finished()
         subflow_expr = ir.extract_subflow_expr(raw)
         result = (
             await self._run_subflow(node_path, subflow_expr, state)

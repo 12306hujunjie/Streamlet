@@ -22,6 +22,7 @@ from streamlet._concurrency import (
 from streamlet._primitives import safe_str, validate_bool, validate_positive_finite
 from streamlet.exceptions import (
     FlowControlSignal,
+    FlowTimeoutError,
     NodeTimeoutError,
     RetryExhaustedError,
 )
@@ -52,6 +53,17 @@ def _build_timeout_error(call: spi.NodeCall, timeout_s: float) -> Exception:
     )
 
 
+def _signal_timeout_error(
+    call: spi.NodeCall, attempt_call: spi.NodeCall, timeout_s: float
+) -> Exception:
+    err = _build_timeout_error(attempt_call, timeout_s)
+    if isinstance(err, FlowTimeoutError) and isinstance(
+        call.cancel_event, _AttemptCancelEvent
+    ):
+        call.cancel_event.set()
+    return err
+
+
 class TimeoutMiddleware:
     """Built-in :class:`~streamlet.spi.Middleware` enforcing per-attempt timeout."""
 
@@ -78,16 +90,18 @@ class TimeoutMiddleware:
                 raise
             attempt_event.set()
             await anyio.lowlevel.checkpoint()
-            raise _build_timeout_error(attempt_call, timeout_s) from exc
+            raise _signal_timeout_error(call, attempt_call, timeout_s) from exc
         except anyio.get_cancelled_exc_class():
             attempt_event.set()
+            if isinstance(call.cancel_event, _AttemptCancelEvent):
+                call.cancel_event.set()
             raise
         finally:
             attempt_event.mark_finished()
         if scope.cancel_called:
             attempt_event.set()
             await anyio.lowlevel.checkpoint()
-            raise _build_timeout_error(attempt_call, timeout_s)
+            raise _signal_timeout_error(call, attempt_call, timeout_s)
         return result
 
 

@@ -927,3 +927,138 @@ async def test_broken_str_isolation_and_sync_async_exception_context_parity(
 
     caught_msg = await rt_log.arun(raise_broken | recover(err=Error))
     assert "__str__ raised RuntimeError" in caught_msg
+
+
+async def test_shielded_cleanup_flow_succeeds_under_all_framework_cancel_sources() -> (
+    None
+):
+    rt = Runtime()
+    cleanup_records: list[tuple[str, bool]] = []
+
+    @node
+    async def cleanup_a(tag: str) -> str:
+        cleanup_records.append((f"{tag}:a", current_flow().node.is_cancelled()))
+        await anyio.sleep(0.005)
+        return f"cleaned:{tag}"
+
+    @node
+    def cleanup_b(msg: str) -> str:
+        cleanup_records.append((msg, current_flow().node.is_cancelled()))
+        return f"{msg}:done"
+
+    cleanup_flow = cleanup_a >> cleanup_b
+
+    # 1. Node timeout -> shielded cleanup flow completes cleanly
+    node_to_results: list[tuple[str, bool, bool]] = []
+
+    @node(timeout=0.02)
+    async def timed_with_cleanup() -> str:
+        ctx = current_flow()
+        try:
+            await anyio.sleep(5.0)
+            return "never"
+        finally:
+            before = ctx.node.is_cancelled()
+            with anyio.CancelScope(shield=True):
+                res = await rt.arun(cleanup_flow, "node_timeout")
+            after = ctx.node.is_cancelled()
+            node_to_results.append((res, before, after))
+
+    with pytest.raises(NodeTimeoutError):
+        await rt.arun(timed_with_cleanup)
+    assert node_to_results == [("cleaned:node_timeout:done", True, True)]
+
+    # 2. Flow timeout -> shielded cleanup flow completes cleanly
+    flow_to_results: list[tuple[str, bool]] = []
+
+    @node
+    async def flow_timed_with_cleanup() -> str:
+        ctx = current_flow()
+        try:
+            await anyio.sleep(5.0)
+            return "never"
+        finally:
+            with anyio.CancelScope(shield=True):
+                res = await rt.arun(cleanup_flow, "flow_timeout")
+            flow_to_results.append((res, ctx.node.is_cancelled()))
+
+    with pytest.raises(FlowTimeoutError):
+        await rt.aexecute(flow_timed_with_cleanup, flow_timeout=0.02)
+    assert flow_to_results == [("cleaned:flow_timeout:done", True)]
+
+    # 3. Par fail-fast -> sibling's shielded cleanup flow completes cleanly
+    par_started = asyncio.Event()
+    par_results: list[tuple[str, bool]] = []
+
+    @node
+    async def slow_sibling() -> str:
+        ctx = current_flow()
+        par_started.set()
+        try:
+            await anyio.sleep(5.0)
+            return "never"
+        finally:
+            with anyio.CancelScope(shield=True):
+                res = await rt.arun(cleanup_flow, "par_fail_fast")
+            par_results.append((res, ctx.node.is_cancelled()))
+
+    @node
+    async def fast_boom() -> str:
+        await par_started.wait()
+        raise RuntimeError("sibling-failed")
+
+    with pytest.raises(RuntimeError, match="sibling-failed"):
+        await rt.arun(par(slow_sibling, fast_boom))
+    assert par_results == [("cleaned:par_fail_fast:done", True)]
+
+    # Every cleanup step saw is_cancelled() == False
+    assert cleanup_records == [
+        ("node_timeout:a", False),
+        ("cleaned:node_timeout", False),
+        ("flow_timeout:a", False),
+        ("cleaned:flow_timeout", False),
+        ("par_fail_fast:a", False),
+        ("cleaned:par_fail_fast", False),
+    ]
+
+    # 4. Unshielded nested rt.arun inside a cancelled task is still cancelled
+    unshielded_ran = False
+
+    @node
+    async def unshielded_inner() -> str:
+        nonlocal unshielded_ran
+        await anyio.sleep(0.01)
+        unshielded_ran = True
+        return "should-not-complete"
+
+    @node(timeout=0.02)
+    async def timed_unshielded() -> str:
+        try:
+            await anyio.sleep(5.0)
+            return "never"
+        finally:
+            await rt.arun(unshielded_inner)
+
+    with pytest.raises(NodeTimeoutError):
+        await rt.arun(timed_unshielded)
+    assert unshielded_ran is False
+
+    # 5. Dynamic subflow still inherits parent flow_timeout cancel scope
+    sub_cancelled: list[bool] = []
+
+    @node
+    async def slow_sub_leaf() -> str:
+        ctx = current_flow()
+        try:
+            await anyio.sleep(5.0)
+            return "never"
+        finally:
+            sub_cancelled.append(ctx.node.is_cancelled())
+
+    @node
+    def spawn_sub() -> Any:
+        return slow_sub_leaf
+
+    with pytest.raises(FlowTimeoutError):
+        await rt.aexecute(spawn_sub, flow_timeout=0.02)
+    assert sub_cancelled == [True]

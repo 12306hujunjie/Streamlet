@@ -375,10 +375,16 @@ class NodeCall:
 
     def remaining_timeout(self) -> float | None:
         """Return remaining seconds for this attempt, or ``None`` if unbounded."""
+        now = time.monotonic()
         if self._deadline_mono is not None:
-            return max(0.0, self._deadline_mono - time.monotonic())
+            deadline = (
+                min(self._deadline_mono, self._flow_deadline_mono)
+                if self._flow_deadline_mono is not None
+                else self._deadline_mono
+            )
+            return max(0.0, deadline - now)
         if self._flow_deadline_mono is not None:
-            remaining = max(0.0, self._flow_deadline_mono - time.monotonic())
+            remaining = max(0.0, self._flow_deadline_mono - now)
             return (
                 remaining if self.timeout_s is None else min(self.timeout_s, remaining)
             )
@@ -519,10 +525,12 @@ def _build_flow_context(call: NodeCall) -> FlowContext:
     deadline_mono = call._deadline_mono
     if deadline_mono is None and call.timeout_s is not None:
         deadline_mono = time.monotonic() + call.timeout_s
-        if call._flow_deadline_mono is not None:
-            deadline_mono = min(deadline_mono, call._flow_deadline_mono)
-    elif deadline_mono is None:
-        deadline_mono = call._flow_deadline_mono
+    if call._flow_deadline_mono is not None:
+        deadline_mono = (
+            call._flow_deadline_mono
+            if deadline_mono is None
+            else min(deadline_mono, call._flow_deadline_mono)
+        )
 
     def _remaining_timeout() -> float | None:
         if deadline_mono is None:

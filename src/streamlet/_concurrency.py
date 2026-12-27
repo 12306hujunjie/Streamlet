@@ -43,6 +43,15 @@ def _with_cancel_scope(scope: anyio.CancelScope) -> Iterator[None]:
 
 
 @contextmanager
+def _reset_cancel_scopes() -> Iterator[None]:
+    token = _ACTIVE_CANCEL_SCOPES.set(())
+    try:
+        yield
+    finally:
+        _ACTIVE_CANCEL_SCOPES.reset(token)
+
+
+@contextmanager
 def _guard_bounded_runner(runner_id: int, concurrency: int | None) -> Iterator[None]:
     if concurrency is None:
         yield

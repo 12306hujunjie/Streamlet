@@ -784,16 +784,21 @@ def test_mermaid_compiler_all_11_ast_nodes_and_direction_validation() -> None:
     with pytest.raises(WiringError, match="Expected Flow/CompiledFlow/Expr"):
         render_mermaid(123)  # type: ignore[arg-type]
 
-    # A-17: Escape unicode line separators, vertical tab/form feed, and %% comments
-    @node(name="bad\u2028\u2029\x85\x0b\x0c%%comment")
+    # A-17: Escape all Unicode splitlines() separators and %% comments
+    from streamlet.mermaid import _escape_label
+
+    @node(name="bad\u2028\u2029\x85\x0b\x0c\x1c\x1d\x1e%%comment")
     def exotic_name() -> int:
         return 1
 
     exotic_mmd = render_mermaid(exotic_name)
     assert "%%" not in exotic_mmd
     assert "#37;#37;" in exotic_mmd
-    for sep in ("\u2028", "\u2029", "\x85", "\x0b", "\x0c"):
+    for sep in ("\u2028", "\u2029", "\x85", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e"):
         assert sep not in exotic_mmd
+
+    all_unicode = "a" + "".join(chr(cp) for cp in range(0x110000)) + "b"
+    assert len(_escape_label(all_unicode).splitlines()) == 1
 
 
 async def test_a01_cancel_event_wait_custom_executor_swallow_and_jitter() -> None:
@@ -881,22 +886,61 @@ async def test_a01_cancel_event_wait_custom_executor_swallow_and_jitter() -> Non
     with pytest.raises(FlowTimeoutError):
         await Runtime().aexecute(swallow_cancel_flow, flow_timeout=0.03)
 
-    # 4. BS-01: Node without timeout under flow_timeout never becomes NodeTimeoutError
+    # 4. BS-01: flow_timeout clamping vs node timeout micro-jitter attribution
     @node
     def no_timeout_node() -> int:
         return 1
 
+    @node(timeout=10.0)
+    def long_timeout_node() -> int:
+        return 1
+
+    @node(timeout=0.02)
+    def short_timeout_node() -> int:
+        return 1
+
+    now = time.monotonic()
     jitter_call = NodeCall(
         run_id="r",
         flow_name="f",
         step_path="/@no_timeout_node",
         spec=no_timeout_node.spec,
         timeout_s=0.05,
-        flow_deadline_mono=time.monotonic() + 10.0,
+        flow_deadline_mono=now + 10.0,
         flow_timeout_s=0.05,
     )
-    built_err = _build_timeout_error(jitter_call, 0.05)
-    assert isinstance(built_err, FlowTimeoutError)
+    assert isinstance(_build_timeout_error(jitter_call, 0.05), FlowTimeoutError)
+
+    # Node timeout=10.0 clamped by flow_timeout=0.02 waking 0.1ms early -> FlowTimeout
+    clamped_flow_deadline = now + 0.0001
+    clamped_call = NodeCall(
+        run_id="r",
+        flow_name="f",
+        step_path="/@long_timeout_node",
+        spec=long_timeout_node.spec,
+        timeout_s=0.02,
+        deadline_mono=clamped_flow_deadline + 0.00001,
+        flow_deadline_mono=clamped_flow_deadline,
+        flow_timeout_s=0.02,
+    )
+    clamped_err = _build_timeout_error(clamped_call, 0.02)
+    assert isinstance(clamped_err, FlowTimeoutError)
+    assert clamped_err.timeout_seconds == 0.02
+
+    # Node timeout=0.02 shorter than flow_timeout=10.0 -> NodeTimeoutError
+    node_own_call = NodeCall(
+        run_id="r",
+        flow_name="f",
+        step_path="/@short_timeout_node",
+        spec=short_timeout_node.spec,
+        timeout_s=0.02,
+        deadline_mono=now + 0.02,
+        flow_deadline_mono=now + 10.0,
+        flow_timeout_s=10.0,
+    )
+    node_own_err = _build_timeout_error(node_own_call, 0.02)
+    assert isinstance(node_own_err, NodeTimeoutError)
+    assert node_own_err.timeout_seconds == 0.02
 
     # 5. Par branch raising CancelledError never returns (None, ok)
     sibling_cancelled = False

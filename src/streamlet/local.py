@@ -152,7 +152,9 @@ def _build_timeout_error(call: spi.NodeCall, timeout_s: float) -> Exception:
     flow_deadline = call.flow_deadline_mono
     node_name = call.spec.name
     if flow_deadline is not None and (
-        call.spec.timeout_s is None or time.monotonic() >= flow_deadline
+        call.spec.timeout_s is None
+        or (call.deadline_mono is not None and call.deadline_mono >= flow_deadline)
+        or time.monotonic() >= flow_deadline
     ):
         flow_timeout = (
             call.flow_timeout_s if call.flow_timeout_s is not None else timeout_s

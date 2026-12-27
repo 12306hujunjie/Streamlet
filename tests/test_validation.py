@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import warnings
 from dataclasses import dataclass
 from typing import Annotated, Any, TypedDict
@@ -12,6 +13,8 @@ from streamlet import Flow, Node, RetryPolicy, Runtime, node
 from streamlet.exceptions import InputValidationError, OutputValidationError
 from streamlet.validation import (
     PydanticValidationMiddleware,
+    _validate_inputs,
+    _validate_output,
     clear_adapter_cache,
     get_type_adapter,
     validate_value,
@@ -228,3 +231,141 @@ def test_dataclass_and_annotated_callable_instance_validation() -> None:
     with warnings.catch_warnings(record=True):
         warnings.simplefilter("always")
         assert rt.run(local_callable, "opaque", "4") == 5
+
+
+def test_full_callable_reflection_matrix_and_error_attribution() -> None:
+    # 1. Plain class without class attribute annotations
+    class PlainClass:
+        def __init__(self, count: int, label: str = "ok") -> None:
+            self.count = count
+            self.label = label
+
+    # 2. Plain class with shadowing class attribute annotation
+    class ShadowClass:
+        count: str = "shadow"
+
+        def __init__(self, count: int) -> None:
+            self.count = count
+
+    # 3. Plain class without custom __init__ (object.__init__)
+    class EmptyClass:
+        pass
+
+    # 4. Inherited __call__
+    class BaseCallable:
+        def __call__(self, x: int) -> int:
+            return x * 2
+
+    class SubCallable(BaseCallable):
+        pass
+
+    # 5. Wrapped callable instance (__wrapped__ on instance & on __call__)
+    def target_fn(x: int) -> int:
+        return x + 100
+
+    class WrappedInstance:
+        def __init__(self) -> None:
+            functools.update_wrapper(self, target_fn)
+
+        def __call__(self, *args: Any, **kwargs: Any) -> Any:
+            return target_fn(*args, **kwargs)
+
+    class WrappedCallMethod:
+        def _impl(self, x: int) -> int:
+            return x + 100
+
+        @functools.wraps(_impl)
+        def __call__(self, *args: Any, **kwargs: Any) -> Any:
+            return self._impl(*args, **kwargs)
+
+    # 6. Bound method & staticmethod
+    class Ops:
+        def __init__(self, bias: int) -> None:
+            self.bias = bias
+
+        def add(self, x: int) -> int:
+            return x + self.bias
+
+        @staticmethod
+        def triple(x: int) -> int:
+            return x * 3
+
+    # 7. Function with no return annotation skips output validation
+    @node
+    def no_return_ann(x: int):  # type: ignore[no-untyped-def]
+        return {"raw": x}
+
+    rt = Runtime()
+
+    plain_node = node(PlainClass)
+    plain_inst = rt.run(plain_node, "7")
+    assert isinstance(plain_inst, PlainClass) and plain_inst.count == 7
+    with pytest.raises(InputValidationError) as plain_err:
+        rt.run(plain_node, "bad")
+    assert plain_err.value.node_name == "PlainClass"
+
+    shadow_node = node(ShadowClass)
+    shadow_inst = rt.run(shadow_node, "9")
+    assert isinstance(shadow_inst, ShadowClass) and shadow_inst.count == 9
+    with pytest.raises(InputValidationError):
+        rt.run(shadow_node, "not-int")
+
+    assert isinstance(rt.run(node(EmptyClass)), EmptyClass)
+
+    # BaseModel subclass
+    model_node = node(ItemModel)
+    model_inst = rt.run(model_node, id="m1", value="42")
+    assert isinstance(model_inst, ItemModel) and model_inst.value == 42
+    with pytest.raises(InputValidationError):
+        rt.run(model_node, id="m1", value="bad")
+
+    # @dataclass class constructor
+    dc_node = node(DataBox)
+    dc_inst = rt.run(dc_node, "12")
+    assert isinstance(dc_inst, DataBox) and dc_inst.x == 12
+
+    # Inherited __call__, wrapped instance, wrapped __call__, bound method, staticmethod
+    assert rt.run(node(SubCallable()), "5") == 10
+    assert rt.run(node(WrappedInstance()), "5") == 105
+    with pytest.raises(InputValidationError):
+        rt.run(node(WrappedInstance()), "bad")
+    assert rt.run(node(WrappedCallMethod()), "6") == 106
+    assert rt.run(node(Ops(3).add), "4") == 7
+    assert rt.run(node(staticmethod(Ops.triple)), "4") == 12
+    assert rt.run(no_return_ann, "3") == {"raw": 3}
+
+    # functools.partial validation directly via validation helpers
+    def add_pair(a: int, b: int) -> int:
+        return a + b
+
+    part = functools.partial(add_pair, 10)
+    v_args, v_kwargs = _validate_inputs(part, ("5",), {}, None, node_name="p_node")
+    assert v_args == (5,) and v_kwargs == {}
+    assert _validate_output(part, "15", None, node_name="p_node") == 15
+    with pytest.raises(InputValidationError) as part_err:
+        _validate_inputs(part, ("bad",), {}, None, node_name="p_node")
+    assert part_err.value.node_name == "p_node"
+
+    # M-8: Error attribution sets node_name and NEVER leaks secret repr(fn) fields
+    @dataclass
+    class SecretClient:
+        api_key: str
+
+        def __call__(self, x: int) -> int:
+            return "not-an-int"  # type: ignore[return-value]
+
+    secret_node = node(name="secret_call")(SecretClient(api_key="sk-top-secret-999"))
+    with pytest.raises(InputValidationError) as in_exc:
+        rt.run(secret_node, "bad-int")
+    assert in_exc.value.node_name == "secret_call"
+    assert "sk-top-secret-999" not in str(in_exc.value)
+
+    with pytest.raises(InputValidationError) as bind_exc:
+        rt.run(secret_node, 1, 2)
+    assert bind_exc.value.node_name == "secret_call"
+    assert "sk-top-secret-999" not in str(bind_exc.value)
+
+    with pytest.raises(OutputValidationError) as out_exc:
+        rt.run(secret_node, 1)
+    assert out_exc.value.node_name == "secret_call"
+    assert "sk-top-secret-999" not in str(out_exc.value)

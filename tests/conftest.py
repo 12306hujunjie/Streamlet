@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import builtins
+import importlib
 from collections.abc import Callable
 from typing import Any
 
@@ -10,6 +12,17 @@ from pydantic import BaseModel
 
 from streamlet.spi import NodeCall
 from streamlet.validation import clear_adapter_cache
+
+
+def _load_exc_group(name: str) -> type[Any]:
+    builtin = getattr(builtins, name, None)
+    if builtin is not None:
+        return builtin
+    return getattr(importlib.import_module("exceptiongroup"), name)
+
+
+BaseExcGroup: type[Any] = _load_exc_group("BaseExceptionGroup")
+ExcGroup: type[Any] = _load_exc_group("ExceptionGroup")
 
 
 class ItemModel(BaseModel):

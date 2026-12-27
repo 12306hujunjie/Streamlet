@@ -83,10 +83,44 @@ async def check_dsl_inference() -> None:
     n_sub: Node[[int], str] = make_sub
     del n_int, n_str, n_void, n_sub
 
+    # Single-call node(fn, *, ...) and dynamic void: bool fallback overloads
+    def raw_sync(x: int) -> int:
+        return x + 1
+
+    async def raw_async(x: int) -> str:
+        return str(x)
+
+    def raw_sub(x: int) -> Flow[str]:
+        return to_str(x)
+
+    dynamic_flag: bool = False
+    n_call_sync: Node[[int], int] = node(raw_sync, name="s", id="custom.s")
+    n_call_async: Node[[int], str] = node(raw_async, name="a")
+    n_call_sub: Node[[int], str] = node(raw_sub, name="sub")
+    n_call_void: Node[[int], None] = node(raw_sync, void=True)
+    n_call_dyn: Node[[int], Any] = node(raw_sync, void=dynamic_flag)
+    n_dec_dyn: Node[[int], Any] = node(void=dynamic_flag)(raw_sync)
+    assert_type(n_call_sync.run(1), int)
+    assert_type(n_call_async.run(1), str)
+    assert_type(n_call_sub.run(1), str)
+    assert_type(n_call_void.run(1), None)
+    assert_type(n_call_dyn.run(1), Any)
+    assert_type(n_dec_dyn.run(1), Any)
+
     f_seq = inc >> to_str
     assert_type(f_seq, Flow[str])
     assert_type(f_seq.run(1), str)
     assert_type(await f_seq.arun(1), str)
+
+    rt = Runtime(validate=None)
+    assert_type(rt.run(inc, 1), int)
+    assert_type(await rt.arun(inc, 1), int)
+    assert_type(rt.run(f_seq, 1), str)
+    assert_type(await rt.arun(f_seq, 1), str)
+    assert_type(rt.execute(f_seq, args=(1,)), str)
+    assert_type(await rt.aexecute(inc, args=(1,)), int)
+    assert_type(rt.run(log_void, 1), None)
+    assert_type(rt.with_(default_executor=None), Runtime)
 
     f_named = named("s", inc)
     assert_type(f_named, Flow[int])
@@ -106,6 +140,10 @@ async def check_dsl_inference() -> None:
 
     compiled = f_seq.compile()
     assert_type(compiled, CompiledFlow)
+    assert_type(rt.run(compiled, 1), Any)
+    assert_type(await rt.arun(compiled, 1), Any)
+    assert_type(rt.execute(compiled, args=(1,)), Any)
+    assert_type(await rt.aexecute(compiled, args=(1,)), Any)
 
     _ = ext("hitl", "wait", pipe_out="single", child_pipe="inherit")
     _ = Error

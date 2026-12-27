@@ -15,15 +15,24 @@ from immutables import Map as FrozenMap
 from streamlet import (
     Error,
     RetryPolicy,
+    Runtime,
     StreamletError,
     WiringError,
     loop,
+    named,
     node,
+    par,
     safe,
 )
 from streamlet.compiler import PipeMode, compile_flow, to_static_path
 from streamlet.dsl import ext
-from streamlet.exceptions import InputValidationError, OutputValidationError
+from streamlet.exceptions import (
+    FlowTimeoutError,
+    InputValidationError,
+    OutputValidationError,
+    RetryExhaustedError,
+    SyncAwaitableError,
+)
 from streamlet.ir import (
     EMPTY_MAP,
     Bind,
@@ -55,6 +64,7 @@ from streamlet.ir import (
 )
 from streamlet.spi import dumps, loads
 from tests import _worker_fixtures as wf
+from tests.conftest import ExcGroup
 
 
 def test_immutables_map_freezing_hashing_and_serialization() -> None:
@@ -464,9 +474,283 @@ def test_compiler_arity_bind_scoping_loop_repeat_and_tags_property() -> None:
         return x
 
     assert (d1 >> d1).compile()
-    with pytest.raises(WiringError, match="Duplicate node id"):
+    with pytest.raises(WiringError, match="pass explicit id= to @node"):
         (d1 >> d2).compile()
 
     # ExtExpr child_pipe modes
     c_ext = ext("k", "e", children=[zero_arg], child_pipe="empty").compile()
     assert "k" in c_ext.ext_kinds
+
+
+def test_topology_digest_tree_structure_and_comma_injection() -> None:
+    @node(id="a", name="a")
+    def na(x: int) -> int:
+        return x
+
+    @node(id="b", name="b")
+    def nb(x: int) -> int:
+        return x
+
+    @node(id="a,b", name="c")
+    def n_ab_c(x: int) -> int:
+        return x
+
+    @node(id="a", name="b,c")
+    def n_a_bc(x: int) -> int:
+        return x
+
+    assert topology_digest(par(par(na), nb).expr) != topology_digest(
+        par(par(na, nb)).expr
+    )
+    assert topology_digest(
+        Bind(Bind(na.expr, args=(1,)), args=(2,))
+    ) != topology_digest(Bind(na.expr, args=(1, 2)))
+    assert topology_digest(n_ab_c.expr) != topology_digest(n_a_bc.expr)
+    assert topology_digest(ExtExpr(kind="a,b", name="c")) != topology_digest(
+        ExtExpr(kind="a", name="b,c")
+    )
+
+
+def test_ir_list_inputs_normalized_to_immutable_tuples() -> None:
+    spec = NodeSpec(id="t.x", name="x", fn=lambda v: v, is_async=False)
+    ne = NodeExpr(spec)
+    par_list = [ne, ne]
+    p = Par(branches=par_list)  # type: ignore[arg-type]
+    par_list.clear()
+    assert isinstance(p.branches, tuple) and len(p.branches) == 2
+    assert isinstance(hash(p), int)
+
+    route_list = [[1, ne], [2, ne]]
+    r = Route(branches=route_list)  # type: ignore[arg-type]
+    route_list.clear()
+    assert isinstance(r.branches, tuple) and r.branches == ((1, ne), (2, ne))
+    assert isinstance(hash(r), int)
+
+    ext_list = [ne]
+    e = ExtExpr(kind="k", name="n", children=ext_list)  # type: ignore[arg-type]
+    ext_list.clear()
+    assert isinstance(e.children, tuple) and len(e.children) == 1
+    assert isinstance(hash(e), int)
+
+    arg_list = [1, 2]
+    b = Bind(ne, args=arg_list)  # type: ignore[arg-type]
+    arg_list.append(99)
+    assert isinstance(b.args, tuple) and b.args == (1, 2)
+    assert isinstance(hash(b), int)
+
+
+@pytest.mark.parametrize("builtin_fn", [int, str, range, dict, getattr, next])
+def test_uninspectable_builtins_raise_wiring_error(builtin_fn: object) -> None:
+    with pytest.raises(WiringError) as dec_exc:
+        node(builtin_fn)  # type: ignore[call-overload]
+    assert dec_exc.value.node_name == builtin_fn.__name__  # type: ignore[attr-defined]
+
+    spec = NodeSpec(
+        id=f"b.{builtin_fn.__name__}",  # type: ignore[attr-defined]
+        name=builtin_fn.__name__,  # type: ignore[attr-defined]
+        fn=builtin_fn,  # type: ignore[arg-type]
+        is_async=False,
+    )
+    with pytest.raises(WiringError) as comp_exc:
+        compile_flow(NodeExpr(spec))
+    assert comp_exc.value.node_name == spec.name
+
+
+def test_catch_rejects_passthrough_and_retry_policy_hard_non_retryable() -> None:
+    spec = NodeSpec(id="c.a", name="a", fn=lambda x: x, is_async=False)
+    ne = NodeExpr(spec)
+
+    class SubWiringError(WiringError):
+        pass
+
+    for bad_exc in (WiringError, FlowTimeoutError, SubWiringError):
+        with pytest.raises(WiringError, match="passthrough"):
+            Catch(primary=ne, handlers=(((bad_exc,), ne),))
+        with pytest.raises(WiringError, match="passthrough"):
+            Catch(primary=ne, handlers=(((ValueError, bad_exc), ne),))
+
+    # RetryExhaustedError is hard non-retryable even when listed in retry_on
+    p_all = RetryPolicy(retry_on=(RetryExhaustedError, Exception))
+    assert p_all.should_retry(RetryExhaustedError("exhausted")) is False
+
+    # ExceptionGroup containing any hard non-retryable leaf is never retried
+    for hard_err in (
+        WiringError("w"),
+        InputValidationError("i"),
+        FlowTimeoutError("ft"),
+        RetryExhaustedError("r"),
+        SyncAwaitableError("s"),
+    ):
+        eg = ExcGroup("eg", [ValueError("ok"), hard_err])
+        assert p_all.should_retry(eg) is False
+
+
+def test_maybe_empty_pipe_propagation_matrix() -> None:
+    @node
+    def pick(k: str) -> str:
+        return k
+
+    @node(void=True)
+    def void_branch() -> None:
+        return None
+
+    @node
+    def real_branch() -> str:
+        return "real"
+
+    @node
+    def fail_or_real(ok: bool = True) -> str:
+        if not ok:
+            raise ValueError("fail")
+        return "real"
+
+    @node
+    def required_consumer(val: str) -> str:
+        return val
+
+    @node
+    def optional_consumer(val: str = "DEF") -> str:
+        return val
+
+    @node
+    def zero_consumer() -> str:
+        return "ZERO"
+
+    @node
+    def varargs_consumer(*vals: str) -> tuple[str, ...]:
+        return vals
+
+    @node(void=True)
+    def void_fallback(ok: bool = True) -> None:
+        del ok
+        return None
+
+    mixed_route = pick >> {"v": void_branch, "r": real_branch}
+    mixed_catch = fail_or_real | void_fallback
+
+    for mixed in (mixed_route, mixed_catch):
+        with pytest.raises(WiringError, match="may be empty"):
+            (mixed >> required_consumer).compile()
+        with pytest.raises(WiringError, match="Map requires"):
+            (mixed >> [optional_consumer, ...]).compile()
+        with pytest.raises(WiringError, match="Route requires"):
+            (mixed >> {"real": zero_consumer}).compile()
+
+        c_opt = (mixed >> optional_consumer).compile()
+        assert PipeMode.SINGLE in c_opt.pipe_modes.values()
+        c_zero = (mixed >> zero_consumer).compile()
+        assert PipeMode.DISCARD in c_zero.pipe_modes.values()
+        c_var = (mixed >> varargs_consumer).compile()
+        assert PipeMode.SINGLE in c_var.pipe_modes.values()
+
+    rt = Runtime()
+    assert rt.run(mixed_route >> optional_consumer, "v") == "DEF"
+    assert rt.run(mixed_route >> optional_consumer, "r") == "real"
+    assert rt.run(mixed_route >> zero_consumer, "v") == "ZERO"
+    assert rt.run(mixed_route >> zero_consumer, "r") == "ZERO"
+    assert rt.run(mixed_route >> varargs_consumer, "v") == ()
+    assert rt.run(mixed_route >> varargs_consumer, "r") == ("real",)
+    assert rt.run(mixed_catch >> optional_consumer, False) == "DEF"
+    assert rt.run(mixed_catch >> optional_consumer, True) == "real"
+
+    # Loop repeat entry rejects maybe_empty into required-arg, Map, or Route
+    with pytest.raises(WiringError, match="may be empty"):
+        loop(mixed_route, max_steps=2).compile()
+    with pytest.raises(WiringError, match="Map requires"):
+        compile_flow(
+            Loop(
+                Seq(
+                    (
+                        Map(optional_consumer.expr),
+                        Catch(real_branch.expr, default=void_branch.expr),
+                    )
+                ),
+                max_steps=2,
+            )
+        )
+    with pytest.raises(WiringError, match="Route requires"):
+        compile_flow(
+            Loop(
+                Route(branches=((1, void_branch.expr), (2, real_branch.expr))),
+                max_steps=2,
+            )
+        )
+
+    # Loop with optional-arg entry accepts maybe_empty body
+    @node
+    def opt_pick(k: str = "r") -> str:
+        return k
+
+    opt_loop = loop(opt_pick >> {"v": void_branch, "r": real_branch}, max_steps=2)
+    assert rt.run(opt_loop, "v") == "real"
+
+
+def test_lexical_out_scoping_reuse_and_ambiguity() -> None:
+    @node
+    def add_one(x: int) -> int:
+        return x + 1
+
+    @node
+    def join_ref(x: int, ref: int) -> int:
+        return x * 10 + ref
+
+    @node
+    def choose(k: str) -> str:
+        return k
+
+    @node
+    def fail_then(x: int) -> int:
+        raise ValueError(str(x))
+
+    sub = add_one >> join_ref(ref=add_one.out)
+    rt = Runtime()
+
+    # 1. Disjoint Route branches
+    route_flow = choose >> {"x": sub(1), "y": sub(2)}
+    assert rt.run(route_flow, "x") == 22
+    assert rt.run(route_flow, "y") == 33
+
+    # 2. Independent Par branches
+    assert rt.run(par(sub, sub), 3) == (44, 44)
+
+    # 3. Catch primary + reused node in fallback, or sub in fallback
+    assert rt.run(sub | add_one, 4) == 55
+    assert rt.run(fail_then | sub, 4) == 55
+
+    # 4. Sequential Named subflows
+    s1 = named("first", sub)
+    s2 = named("second", sub)
+    assert rt.run(s1 >> s2, 1) == 253
+
+    # 5. True same-scope ambiguity is still rejected
+    with pytest.raises(WiringError, match="Ambiguous .out"):
+        (sub >> sub).compile()
+    with pytest.raises(WiringError, match="Ambiguous .out"):
+        (par(add_one, add_one) >> join_ref(ref=add_one.out)).compile()
+
+
+def test_positional_only_with_var_kwargs_bind() -> None:
+    @node
+    def inc(x: int) -> int:
+        return x + 1
+
+    @node
+    def posonly_kw(x: int, /, **kw: int) -> tuple[int, dict[str, int]]:
+        return x, kw
+
+    @node
+    def posonly_pair_kw(
+        x: int, y: int, /, **kw: int
+    ) -> tuple[int, int, dict[str, int]]:
+        return x, y, kw
+
+    @node
+    def posonly_no_kw(x: int, /) -> int:
+        return x
+
+    rt = Runtime()
+    assert rt.run(inc >> posonly_kw(x=99), 1) == (2, {"x": 99})
+    assert rt.run(par(inc, inc) >> posonly_pair_kw(x=99), 1) == (2, 2, {"x": 99})
+
+    with pytest.raises(WiringError, match="Invalid binding"):
+        (inc >> posonly_no_kw(x=99)).compile()

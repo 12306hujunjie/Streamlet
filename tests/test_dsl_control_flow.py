@@ -6,6 +6,8 @@ import asyncio
 import functools
 from typing import Any
 
+import anyio
+import anyio.lowlevel
 import pytest
 
 from streamlet import (
@@ -23,6 +25,7 @@ from streamlet import (
 )
 from streamlet.dsl import ext
 from streamlet.exceptions import (
+    FlowControlSignal,
     FlowTimeoutError,
     RetryExhaustedError,
     SyncAwaitableError,
@@ -30,6 +33,7 @@ from streamlet.exceptions import (
 from streamlet.ir import Map
 from streamlet.local import _unwrap_task_group_error
 from streamlet.mermaid import render_mermaid
+from tests.conftest import BaseExcGroup, ExcGroup
 
 
 def test_node_decorator_forms_and_rejections() -> None:
@@ -89,6 +93,20 @@ def test_node_decorator_forms_and_rejections() -> None:
         node(SyncGenCallable())
     with pytest.raises(WiringError, match="generator"):
         node(AsyncGenCallable())
+
+    # Reject wrapping existing Node or Flow
+    with pytest.raises(WiringError, match="cannot wrap an existing Flow or Node"):
+        node(sync_fn)
+    with pytest.raises(WiringError, match="cannot wrap an existing Flow or Node"):
+        node(sync_fn >> async_fn)
+
+    # staticmethod unwrapping (sync, async, and generator rejection)
+    sm_sync = node(staticmethod(sync_fn.fn))
+    assert sm_sync.spec.is_async is False and sm_sync.run(4) == 5
+    sm_async = node(staticmethod(async_fn.fn))
+    assert sm_async.spec.is_async is True and sm_async.run(4) == 8
+    with pytest.raises(WiringError, match="generator"):
+        node(staticmethod(gen))
 
     # Sync node returning coroutine raises SyncAwaitableError
     @node
@@ -211,13 +229,18 @@ def test_route_bool_int_none_and_default() -> None:
 async def test_map_concurrency_empty_and_type_rejection() -> None:
     active = 0
     peak = 0
+    at_cap = anyio.Event()
+    release = anyio.Event()
 
     @node
     async def work(x: int) -> int:
         nonlocal active, peak
         active += 1
         peak = max(peak, active)
-        await asyncio.sleep(0.02)
+        if active == 2:
+            at_cap.set()
+            release.set()
+        await release.wait()
         active -= 1
         return x * 2
 
@@ -227,7 +250,7 @@ async def test_map_concurrency_empty_and_type_rejection() -> None:
 
     flow = make_items >> Flow(Map(body=work.expr, concurrency=2))
     assert await flow.arun([1, 2, 3, 4, 5]) == [2, 4, 6, 8, 10]
-    assert peak <= 2
+    assert at_cap.is_set() and peak == 2
     assert await flow.arun([]) == []
 
     for invalid in ("abc", b"bytes", {"a": 1}, 42):
@@ -237,6 +260,58 @@ async def test_map_concurrency_empty_and_type_rejection() -> None:
     # Entry Map with wrong entry arity
     with pytest.raises(WiringError, match="expects exactly 1 positional"):
         await Flow(Map(body=work.expr)).arun(1, 2)
+
+
+async def test_runtime_concurrency_cap_par_and_map_deterministic() -> None:
+    rt = Runtime(concurrency=2)
+
+    # 1. Deterministic Runtime(concurrency=2) cap on Par
+    par_active = 0
+    par_peak = 0
+    par_release = anyio.Event()
+
+    @node
+    async def par_worker(x: int) -> int:
+        nonlocal par_active, par_peak
+        par_active += 1
+        par_peak = max(par_peak, par_active)
+        if par_active == 2:
+            par_release.set()
+        await par_release.wait()
+        await anyio.lowlevel.checkpoint()
+        par_active -= 1
+        return x
+
+    res_par = await rt.arun(
+        par(par_worker(1), par_worker(2), par_worker(3), par_worker(4))
+    )
+    assert res_par == (1, 2, 3, 4)
+    assert par_peak == 2
+
+    # 2. Deterministic Runtime(concurrency=2) cap on Map
+    map_active = 0
+    map_peak = 0
+    map_release = anyio.Event()
+
+    @node
+    async def map_worker(x: int) -> int:
+        nonlocal map_active, map_peak
+        map_active += 1
+        map_peak = max(map_peak, map_active)
+        if map_active == 2:
+            map_release.set()
+        await map_release.wait()
+        await anyio.lowlevel.checkpoint()
+        map_active -= 1
+        return x * 10
+
+    @node
+    def source() -> list[int]:
+        return [1, 2, 3, 4]
+
+    res_map = await rt.arun(source >> [map_worker, ...])
+    assert res_map == [10, 20, 30, 40]
+    assert map_peak == 2
 
 
 async def test_loop_fixed_until_void_and_nested_loop_regression() -> None:
@@ -565,3 +640,77 @@ async def test_parallel_exception_group_passthrough_catch_and_error_record() -> 
     assert "ValueError: branch-b" in safe_res.error.message
     assert safe_res.error.cause is not None
     assert safe_res.error.cause.matches(ValueError)
+
+    # H-1: Single-branch unwrap in Par preserves __cause__ and __suppress_context__
+    @node
+    async def ok_branch() -> int:
+        return 1
+
+    @node
+    async def fail_with_cause() -> int:
+        try:
+            raise KeyError("root-cause")
+        except KeyError as root:
+            raise ValueError("outer-err") from root
+
+    with pytest.raises(ValueError, match="outer-err") as single_err:
+        await par(ok_branch, fail_with_cause).arun()
+    assert isinstance(single_err.value.__cause__, KeyError)
+    assert single_err.value.__suppress_context__ is True
+
+    safe_single = await safe(par(ok_branch, fail_with_cause)).arun()
+    assert not safe_single.ok and safe_single.error is not None
+    assert safe_single.error.cause is not None
+    assert safe_single.error.cause.matches(KeyError)
+
+    # M-6: Fatal BaseException takes precedence over FlowControlSignal in group
+    mixed_fatal = BaseExcGroup(
+        "mixed", [FlowControlSignal("pause"), KeyboardInterrupt("ctrl-c")]
+    )
+    assert _unwrap_task_group_error(mixed_fatal) is mixed_fatal
+
+    # M-7: Nested ExceptionGroup formats all leaf exception types and messages
+    nested_res = await safe(par(par(fail_val_a, fail_val_b), fail_key)).arun()
+    assert not nested_res.ok and nested_res.error is not None
+    assert "ValueError: branch-a" in nested_res.error.message
+    assert "ValueError: branch-b" in nested_res.error.message
+    assert "KeyError:" in nested_res.error.message
+
+    # L-8: User ExceptionGroup with passthrough error penetrates Catch/Safe/Retry
+    user_attempts = 0
+
+    @node(retry=RetryPolicy(max_attempts=3, backoff_s=0.0))
+    async def user_group_wiring() -> int:
+        nonlocal user_attempts
+        user_attempts += 1
+        raise ExcGroup("user-tg", [ValueError("v"), WiringError("nested-wire")])
+
+    with pytest.raises(ExcGroup) as caught_eg:
+        await safe(user_group_wiring).arun()
+    assert any(isinstance(e, WiringError) for e in caught_eg.value.exceptions)
+    assert user_attempts == 1
+
+    with pytest.raises(ExcGroup):
+        await (user_group_wiring | fallback(err=Error)).arun()
+
+
+def test_bind_out_discard_mode_and_duplicate_entry_kwarg() -> None:
+    @node
+    def add(a: int, b: int) -> int:
+        return a + b
+
+    @node
+    def zero() -> str:
+        return "discarded-ok"
+
+    @node
+    def combine(val: str, prev: int) -> str:
+        return f"{val}:{prev}"
+
+    bound = add(b=5)
+    # Bind.out + PipeMode.DISCARD at runtime
+    assert (bound >> zero >> combine(prev=bound.out)).run(3) == "discarded-ok:8"
+
+    # Entry duplicate kwarg raises WiringError
+    with pytest.raises(WiringError, match="Duplicate entry keyword"):
+        add(a=1).run(a=2, b=3)

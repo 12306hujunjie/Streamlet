@@ -100,10 +100,83 @@ def test_runtime_immutability_with_context_and_reentry_guard() -> None:
         rt1.run(123)  # type: ignore[arg-type]
     with pytest.raises(WiringError, match="Cannot specify both middlewares"):
         rt1.with_(middlewares=(), validate=False)
+    with pytest.raises(WiringError, match="Cannot specify both middlewares"):
+        Runtime(middlewares=(), validate=False)
+    with pytest.raises(WiringError, match="Cannot combine custom FlowRunner"):
+        Runtime(runner=LocalRunner(), validate=True)
     with pytest.raises(WiringError, match="Cannot combine runner"):
         rt1.with_(runner=LocalRunner(), strict_tags=True)
     with pytest.raises(LookupError):
         current_flow()
+
+    # M-11 & M-15: Full Runtime.with_() derivation matrix
+    custom_exec = TaggedFuncExecutor({"gpu"})
+    default_exec = LocalExecutor()
+
+    class MetricsMW:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            return await call_next(call)
+
+    async def resolver(v: Any) -> Any:
+        return v
+
+    metrics = MetricsMW()
+    derived = (
+        rt1.with_(default_executor=default_exec)
+        .with_(default_executor=None)
+        .with_(executors=[custom_exec])
+        .with_(resolve_value=resolver)
+        .with_(middlewares=default_middlewares(outer=[metrics]))
+    )
+    assert isinstance(derived.default_executor, LocalExecutor)
+    assert derived.default_executor is not default_exec
+    assert derived.executors == (custom_exec,)
+    assert derived.resolve_value is resolver
+    assert [type(m) for m in derived.middlewares] == [
+        MetricsMW,
+        RetryMiddleware,
+        PydanticValidationMiddleware,
+        TimeoutMiddleware,
+    ]
+    # with_(validate=False/True) preserves custom middlewares and default ordering
+    no_val_custom = derived.with_(validate=False)
+    assert [type(m) for m in no_val_custom.middlewares] == [
+        MetricsMW,
+        RetryMiddleware,
+        TimeoutMiddleware,
+    ]
+    re_val_custom = no_val_custom.with_(validate=True)
+    assert [type(m) for m in re_val_custom.middlewares] == [
+        MetricsMW,
+        RetryMiddleware,
+        PydanticValidationMiddleware,
+        TimeoutMiddleware,
+    ]
+    assert re_val_custom.with_(validate=True).middlewares == re_val_custom.middlewares
+    # Insert before TimeoutMiddleware if no RetryMiddleware, else append
+    only_to = Runtime(middlewares=[metrics, TimeoutMiddleware()]).with_(validate=True)
+    assert [type(m) for m in only_to.middlewares] == [
+        MetricsMW,
+        PydanticValidationMiddleware,
+        TimeoutMiddleware,
+    ]
+    only_m = Runtime(middlewares=[metrics]).with_(validate=True)
+    assert [type(m) for m in only_m.middlewares] == [
+        MetricsMW,
+        PydanticValidationMiddleware,
+    ]
+    new_runner = LocalRunner()
+    assert rt1.with_(runner=new_runner).runner is new_runner
+
+    # L-4: Executor returning list for tags raises TypeError at construction time
+    class BadTagExecutor:
+        tags = ["gpu"]
+
+        async def execute(self, call: NodeCall) -> Any:
+            return call
+
+    with pytest.raises(TypeError, match="frozenset"):
+        Runtime(executors=[BadTagExecutor()])  # type: ignore[list-item]
 
 
 async def test_runtime_sync_inside_running_loop_raises_wiring_error() -> None:
@@ -259,8 +332,152 @@ async def test_timeout_and_retry_budgets_exhaustion() -> None:
     def long_backoff() -> int:
         raise RuntimeError("boom")
 
-    with pytest.raises(FlowTimeoutError):
+    with pytest.raises(FlowTimeoutError) as ft_backoff:
         await Runtime().aexecute(long_backoff, flow_timeout=0.05)
+    assert ft_backoff.value.timeout_seconds == 0.05
+
+    # M-15: RetryPolicy(max_attempts=1) re-raises original exception directly
+    @node(retry=RetryPolicy(max_attempts=1, backoff_s=0.0))
+    def single_attempt_fail() -> int:
+        raise ValueError("direct-err")
+
+    with pytest.raises(ValueError, match="direct-err"):
+        await Runtime().arun(single_attempt_fail)
+
+    # M-15: RetryMiddleware non-zero backoff sleep path
+    backoff_tries = 0
+
+    @node(retry=RetryPolicy(max_attempts=2, backoff_s=0.01))
+    def recover_after_backoff() -> int:
+        nonlocal backoff_tries
+        backoff_tries += 1
+        if backoff_tries == 1:
+            raise RuntimeError("retry-sleep")
+        return 99
+
+    assert await Runtime().arun(recover_after_backoff) == 99
+    assert backoff_tries == 2
+
+    # L-6: Consistent FlowTimeoutError.timeout_seconds across all raise points
+    @node(timeout=1.0)
+    async def exceed_flow_in_node() -> int:
+        await asyncio.sleep(1.0)
+        return 1
+
+    with pytest.raises(FlowTimeoutError) as ft_node:
+        await Runtime().aexecute(exceed_flow_in_node, flow_timeout=0.04)
+    assert ft_node.value.timeout_seconds == 0.04
+
+    @node(timeout=0.01, retry=RetryPolicy(max_attempts=5, backoff_s=0.0))
+    async def retry_past_flow_deadline() -> int:
+        await asyncio.sleep(0.03)
+        return 1
+
+    with pytest.raises(FlowTimeoutError) as ft_reclamp:
+        await Runtime().aexecute(retry_past_flow_deadline, flow_timeout=0.05)
+    assert ft_reclamp.value.timeout_seconds == 0.05
+
+
+async def test_cancel_event_isolation_and_async_is_cancelled_symmetry() -> None:
+    # H-6: External call.cancel_event is NEVER mutated by attempt timeout
+    external_cancel = threading.Event()
+    attempts = 0
+    seen_cancelled: list[bool] = []
+
+    class InjectCancelMW:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            return await call_next(replace(call, cancel_event=external_cancel))
+
+    @node(timeout=0.03, retry=RetryPolicy(max_attempts=2, backoff_s=0.0))
+    async def timeout_then_succeed() -> str:
+        nonlocal attempts
+        attempts += 1
+        ctx = current_flow()
+        seen_cancelled.append(ctx.node.is_cancelled())
+        if attempts == 1:
+            await asyncio.sleep(0.5)
+        return "healed"
+
+    rt = Runtime(middlewares=default_middlewares(outer=[InjectCancelMW()]))
+    assert await rt.arun(timeout_then_succeed) == "healed"
+    assert attempts == 2
+    assert seen_cancelled == [False, False]
+    assert external_cancel.is_set() is False
+
+    # External cancel_event.set() is observed as cancelled without mutating it
+    external_cancel.set()
+    with pytest.raises(asyncio.CancelledError):
+        await rt.arun(timeout_then_succeed)
+
+    # L-5: Normal completion leaves ctx.node.is_cancelled() == False
+    saved_ctxs: list[Any] = []
+
+    @node(timeout=2.0)
+    async def async_ok() -> int:
+        saved_ctxs.append(current_flow())
+        return 1
+
+    @node(timeout=2.0)
+    def sync_ok() -> int:
+        saved_ctxs.append(current_flow())
+        return 2
+
+    assert await Runtime().arun(par(async_ok, sync_ok)) == (1, 2)
+    assert all(ctx.node.is_cancelled() is False for ctx in saved_ctxs)
+
+    # L-5: Async node without timeout sees is_cancelled() == True on Par fail-fast
+    started = asyncio.Event()
+    in_except_cancelled: list[bool] = []
+    par_ctx_holder: list[Any] = []
+    fast_ok_ctx_holder: list[Any] = []
+
+    @node
+    async def fast_ok_sibling() -> int:
+        fast_ok_ctx_holder.append(current_flow())
+        return 10
+
+    @node
+    async def slow_async_sibling() -> int:
+        ctx = current_flow()
+        par_ctx_holder.append(ctx)
+        started.set()
+        try:
+            await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            in_except_cancelled.append(ctx.node.is_cancelled())
+            raise
+        return 0
+
+    @node
+    async def boom_sibling() -> int:
+        await started.wait()
+        raise ValueError("fail-fast")
+
+    with pytest.raises(ValueError, match="fail-fast"):
+        await Runtime().arun(par(fast_ok_sibling, slow_async_sibling, boom_sibling))
+    assert in_except_cancelled == [True]
+    assert par_ctx_holder[0].node.is_cancelled() is True
+    assert fast_ok_ctx_holder[0].node.is_cancelled() is False
+
+    # L-5: Async node without timeout sees is_cancelled() == True on flow_timeout
+    ft_in_except: list[bool] = []
+    ft_ctx_holder: list[Any] = []
+
+    @node
+    async def slow_no_timeout() -> int:
+        ctx = current_flow()
+        ft_ctx_holder.append(ctx)
+        try:
+            await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            ft_in_except.append(ctx.node.is_cancelled())
+            raise
+        return 0
+
+    with pytest.raises(FlowTimeoutError):
+        await Runtime().aexecute(slow_no_timeout, flow_timeout=0.03)
+    assert ft_in_except == [True]
+    assert ft_ctx_holder[0].node.is_cancelled() is True
 
 
 async def test_flow_timeout_sets_cancel_event_without_middlewares() -> None:
@@ -428,3 +645,18 @@ def test_mermaid_compiler_all_11_ast_nodes_and_direction_validation() -> None:
         MermaidCompiler(direction="BAD")
     with pytest.raises(ValueError, match="concurrency"):
         LocalRunner(concurrency=0)
+
+    # L-1 & M-15: Escape <, >, ", Flow.to_mermaid(), render_mermaid(Flow) & bad target
+    lam_node = node(lambda x: x)
+    lam_mmd = lam_node.to_mermaid(direction="TB")
+    assert lam_mmd.startswith("flowchart TB")
+    assert "#lt;lambda#gt;" in lam_mmd
+    assert "<lambda>" not in lam_mmd
+
+    quote_route = route_k >> {'"': leaf_b, "'": leaf_a}
+    route_mmd = render_mermaid(quote_route)
+    assert "#quot;" in route_mmd
+    assert "&#39;" not in route_mmd and "'\"'" not in route_mmd
+
+    with pytest.raises(WiringError, match="Expected Flow/CompiledFlow/Expr"):
+        render_mermaid(123)  # type: ignore[arg-type]

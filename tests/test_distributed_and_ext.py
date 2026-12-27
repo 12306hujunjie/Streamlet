@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import asyncio
 import concurrent.futures
 import copy
 import multiprocessing
@@ -14,6 +13,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pytest
 
 from streamlet import (
@@ -64,6 +64,9 @@ def test_real_spawn_process_pool_cloudpickle_roundtrip() -> None:
     assert Runtime().run(restored, 6) == 24
     assert copy.deepcopy(compiled) == compiled
     assert loads(dumps(wf.double_value)).run(7) == 14
+    composite_flow = wf.double_value >> wf.add_numbers(b=3)
+    assert loads(dumps(composite_flow)).run(5) == 13
+    assert loads(dumps(par(wf.double_value, wf.double_value))).run(4) == (8, 8)
 
     ext_node = ExtExpr("hitl", "approve", config={"step": 1})
     assert loads(dumps(ext_node)) == ext_node
@@ -243,6 +246,14 @@ def test_resolve_value_hook_and_distributed_handle_bridge_middleware() -> None:
     assert rt.run(loop(inc_remote, until=lambda v: v >= 4, max_steps=10), 1) == 4
     assert rt.run(produce, 5) == ItemModel(id="i-5", value=6)
 
+    # 4. M-10: Recursive boundary materialization for terminal par / map / safe
+    par_out = rt.run(par(produce, produce), 2)
+    assert par_out == (ItemModel(id="i-2", value=3), ItemModel(id="i-2", value=3))
+    map_out = rt.run(make_seq >> [produce, ...], 1)
+    assert map_out == [ItemModel(id="i-1", value=2), ItemModel(id="i-2", value=3)]
+    safe_out = rt.run(safe(produce), 4)
+    assert safe_out.ok and safe_out.unwrap() == ItemModel(id="i-4", value=5)
+
 
 def test_tier1_flow_runner_composition_and_isolation_guards() -> None:
     class CheckpointingRunner:
@@ -395,6 +406,132 @@ def test_hitl_control_signals_ext_eval_child_and_digests() -> None:
             >> ext("inj", "after_void", children=[double], child_pipe="single")
         )
 
+    # ExtExpr(child_pipe="empty") normal call without override + ExtExpr.out at runtime
+    assert (
+        rt.run(ext("inj", "ok_empty", children=[optional_arg], child_pipe="empty")) == 5
+    )
+    e_ref = ext("inj", "ref_ext", children=[double])
+
+    @node
+    def pair_with_ref(x: int, ref: int) -> tuple[int, int]:
+        return x, ref
+
+    assert rt.run(seed >> e_ref >> double >> pair_with_ref(ref=e_ref.out), 3) == (12, 6)
+
+
+def test_ext_void_sentinel_isolation_matrix_and_index_bounds() -> None:
+    # H-4: eval_child(0) on void child must return None (never _NO_PIPE)
+    @node(void=True)
+    def void_child(x: int) -> str:
+        return f"ignored:{x}"
+
+    @node
+    def accept_any(val: Any) -> Any:
+        return val
+
+    @node
+    def add_two(a: int, b: int) -> int:
+        return a + b
+
+    @node
+    def opt_node(x: int = 7) -> int:
+        return x
+
+    @node
+    def seed(x: int) -> int:
+        return x
+
+    @node
+    def inc(x: int) -> int:
+        return x + 1
+
+    @node(void=True)
+    def void_producer() -> None:
+        return None
+
+    async def chain_two_handler(ctx: ExtensionContext) -> Any:
+        first = await ctx.eval_child(0)
+        assert first is None
+        return await ctx.eval_child(1, first)
+
+    async def override_handler(ctx: ExtensionContext) -> Any:
+        if "override" in ctx.expr.config:
+            return await ctx.eval_child(0, ctx.expr.config["override"])
+        return await ctx.eval_child(0)
+
+    async def loop_override_handler(ctx: ExtensionContext) -> Any:
+        base = ctx.pipe if ctx.has_pipe else 10
+        return await ctx.eval_child(0, base + 5)
+
+    async def bad_index_handler(ctx: ExtensionContext) -> Any:
+        return await ctx.eval_child(ctx.expr.config["idx"])
+
+    rt = Runtime(
+        extensions={
+            "chain2": chain_two_handler,
+            "ovr": override_handler,
+            "loop_ovr": loop_override_handler,
+            "bad_idx": bad_index_handler,
+        }
+    )
+
+    # H-4: void child result passed as pipe_override passes None, not parent pipe 99
+    e_chain = ext("chain2", "c", children=[void_child, accept_any])
+    assert rt.run(seed >> e_chain, 99) is None
+
+    # H-5: child_pipe="inherit" in Loop(max_steps=3) + override keeps repeat_loop_path
+    loop_ext = ext("loop_ovr", "l", children=[inc], child_pipe="inherit")
+    assert rt.run(loop(loop_ext, max_steps=3)) == 28
+
+    # H-5: child_pipe="inherit" after void rejects pipe_override with WiringError
+    with pytest.raises(WiringError, match="child_pipe='single'"):
+        rt.run(
+            void_producer
+            >> ext(
+                "ovr",
+                "v_ovr",
+                config={"override": 123},
+                children=[opt_node],
+                child_pipe="inherit",
+            )
+        )
+
+    # H-5: child_pipe="inherit" after Par rejects pipe_override, allows no-override
+    assert (
+        rt.run(
+            par(seed, inc)
+            >> ext("ovr", "p_ok", children=[add_two], child_pipe="inherit"),
+            3,
+        )
+        == 7
+    )
+    with pytest.raises(WiringError, match="child_pipe='single'"):
+        rt.run(
+            par(seed, inc)
+            >> ext(
+                "ovr",
+                "p_bad",
+                config={"override": 123},
+                children=[add_two],
+                child_pipe="inherit",
+            ),
+            3,
+        )
+
+    # M-9: negative, out-of-bounds, bool, and non-int indices raise IndexError
+    for bad_idx in (-1, 1, True, False, "0"):
+        with pytest.raises(IndexError):
+            rt.run(
+                seed
+                >> ext(
+                    "bad_idx",
+                    "bi",
+                    config={"idx": bad_idx},
+                    children=[inc],
+                ),
+                1,
+            )
+
 
 async def test_control_signal_penetrates_par_retry_catch_and_safe() -> None:
     @node(retry=3)
@@ -404,41 +541,60 @@ async def test_control_signal_penetrates_par_retry_catch_and_safe() -> None:
     with pytest.raises(FlowControlSignal, match="node-suspend:9"):
         await Runtime().arun(suspend_node, 9)
 
-    @node
-    async def wait_sig() -> int:
-        raise FlowControlSignal("w-sig")
+    raised: list[str] = []
+    ready_count = 0
+    both_ready = anyio.Event()
+
+    async def _sync_raise(tag: str, exc: BaseException) -> int:
+        nonlocal ready_count
+        ready_count += 1
+        if ready_count == 2:
+            both_ready.set()
+        await both_ready.wait()
+        raised.append(tag)
+        raise exc
 
     @node
-    async def fail_late() -> int:
-        await asyncio.sleep(0.02)
-        raise ValueError("sibling-boom")
+    async def wait_sig() -> int:
+        return await _sync_raise("sig", FlowControlSignal("w-sig"))
+
+    @node
+    async def fail_same_tick() -> int:
+        return await _sync_raise("val", ValueError("sibling-boom"))
 
     @node
     def fallback() -> str:
         return "recovered"
 
     with pytest.raises(FlowControlSignal, match="w-sig"):
-        await Runtime().arun(safe(par(wait_sig, fail_late)))
+        await Runtime().arun(safe(par(wait_sig, fail_same_tick)))
+    assert set(raised) == {"sig", "val"}
+
+    raised.clear()
+    ready_count = 0
+    both_ready = anyio.Event()
     with pytest.raises(FlowControlSignal, match="w-sig"):
-        await Runtime().arun(par(wait_sig, fail_late) | fallback)
+        await Runtime().arun(par(wait_sig, fail_same_tick) | fallback)
+    assert set(raised) == {"sig", "val"}
 
 
 def test_module_dependency_graph_is_strictly_acyclic() -> None:
     pkg_dir = Path(__file__).resolve().parents[1] / "src" / "streamlet"
     py_files = sorted(p for p in pkg_dir.rglob("*.py"))
     mod_names = {p.stem if p.stem != "__init__" else "streamlet" for p in py_files}
-    expected_modules = {
-        "streamlet",
-        "exceptions",
-        "ir",
-        "compiler",
-        "spi",
-        "validation",
-        "local",
-        "runtime",
-        "mermaid",
-        "dsl",
+    expected_layers = {
+        "exceptions": 0,
+        "ir": 1,
+        "compiler": 2,
+        "spi": 3,
+        "mermaid": 4,
+        "validation": 4,
+        "local": 5,
+        "runtime": 6,
+        "dsl": 7,
+        "streamlet": 8,
     }
+    expected_modules = set(expected_layers)
     assert mod_names == expected_modules
 
     graph: dict[str, set[str]] = {}
@@ -447,7 +603,13 @@ def test_module_dependency_graph_is_strictly_acyclic() -> None:
         tree = ast.parse(py_file.read_text(encoding="utf-8"))
         deps: set[str] = set()
         for node_ast in ast.walk(tree):
-            if isinstance(node_ast, ast.ImportFrom) and node_ast.module:
+            if isinstance(node_ast, ast.Import):
+                for alias in node_ast.names:
+                    if alias.name == "streamlet":
+                        deps.add("streamlet")
+                    elif alias.name.startswith("streamlet."):
+                        deps.add(alias.name.split(".")[1])
+            elif isinstance(node_ast, ast.ImportFrom) and node_ast.module:
                 if node_ast.module == "streamlet":
                     for alias in node_ast.names:
                         if alias.name in expected_modules:
@@ -456,20 +618,10 @@ def test_module_dependency_graph_is_strictly_acyclic() -> None:
                     deps.add(node_ast.module.split(".")[1])
         graph[name] = deps
 
-    # Topological cycle check via DFS
-    visiting: set[str] = set()
-    visited: set[str] = set()
-
-    def dfs(mod: str) -> None:
-        if mod in visiting:
-            raise AssertionError(f"Cycle detected involving {mod!r}")
-        if mod in visited:
-            return
-        visiting.add(mod)
-        for dep in graph.get(mod, ()):
-            dfs(dep)
-        visiting.remove(mod)
-        visited.add(mod)
-
-    for module in graph:
-        dfs(module)
+    # Enforce strict topological layer hierarchy (zero cycles, zero upward/peer edges)
+    for mod, deps in graph.items():
+        for dep in deps:
+            assert expected_layers[dep] < expected_layers[mod], (
+                f"Layer violation: {mod!r} (L{expected_layers[mod]}) "
+                f"imports {dep!r} (L{expected_layers[dep]})"
+            )

@@ -102,14 +102,21 @@ class _AttemptCancelEvent(threading.Event):
         parent: threading.Event | None = None,
         scopes: tuple[anyio.CancelScope, ...] = (),
         deadline_mono: float | None = None,
+        *,
+        per_attempt: bool = False,
     ) -> None:
         super().__init__()
         self._parent = parent
         self._scopes = scopes
         self._deadline_mono = deadline_mono
+        self._per_attempt = per_attempt
         self._owner_thread = threading.get_ident()
         self._cancelling_at_enter = _current_asyncio_cancelling()
         self._finished = False
+
+    @property
+    def is_per_attempt(self) -> bool:
+        return self._per_attempt
 
     def mark_finished(self) -> None:
         self._finished = True
@@ -120,13 +127,16 @@ class _AttemptCancelEvent(threading.Event):
     def covers(self, scopes: tuple[anyio.CancelScope, ...]) -> bool:
         return not self._finished and all(scope in self._scopes for scope in scopes)
 
-    def _poll_cancelled(self) -> bool:
+    def _poll_persistent_cancelled(self) -> bool:
         if self._parent is not None and self._parent.is_set():
             return True
         if any(scope.cancel_called for scope in self._scopes):
             return True
-        if self._deadline_mono is not None and time.monotonic() >= self._deadline_mono:
-            return True
+        return (
+            self._deadline_mono is not None and time.monotonic() >= self._deadline_mono
+        )
+
+    def _poll_task_cancelled(self) -> bool:
         return threading.get_ident() == self._owner_thread and (
             _is_current_task_cancelled(self._cancelling_at_enter)
         )
@@ -136,8 +146,12 @@ class _AttemptCancelEvent(threading.Event):
             return True
         if self._finished:
             return False
-        if self._poll_cancelled():
+        if self._poll_persistent_cancelled():
             super().set()
+            return True
+        if self._poll_task_cancelled():
+            if self._per_attempt:
+                super().set()
             return True
         return False
 
@@ -166,6 +180,18 @@ async def _check_not_cancelled(
     cancel_event: threading.Event | None = None,
 ) -> None:
     await anyio.lowlevel.checkpoint()
+    if (
+        call._flow_deadline_mono is not None
+        and time.monotonic() >= call._flow_deadline_mono
+    ):
+        if isinstance(call.cancel_event, _AttemptCancelEvent):
+            call.cancel_event.set()
+        raise _build_flow_timeout_error(
+            call.run_id,
+            call._flow_timeout_s,
+            detail=f"before {call.step_path!r}",
+            node_name=call.spec.name,
+        )
     effective_event = call.cancel_event if cancel_event is None else cancel_event
     if effective_event is not None and effective_event.is_set():
         raise StreamletError(

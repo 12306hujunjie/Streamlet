@@ -75,6 +75,7 @@ class TimeoutMiddleware:
         attempt_event = _AttemptCancelEvent(
             parent=call.cancel_event,
             scopes=_ACTIVE_CANCEL_SCOPES.get(),
+            per_attempt=True,
         )
         attempt_call = replace(
             call,
@@ -93,8 +94,6 @@ class TimeoutMiddleware:
             raise _signal_timeout_error(call, attempt_call, timeout_s) from exc
         except anyio.get_cancelled_exc_class():
             attempt_event.set()
-            if isinstance(call.cancel_event, _AttemptCancelEvent):
-                call.cancel_event.set()
             raise
         finally:
             attempt_event.mark_finished()

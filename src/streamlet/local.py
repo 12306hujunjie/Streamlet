@@ -361,7 +361,11 @@ def _ext_child_frame(
 async def _execute_with_cancel(executor: spi.Executor, call: spi.NodeCall) -> Any:
     active_scopes = _ACTIVE_CANCEL_SCOPES.get()
     existing = call.cancel_event
-    if isinstance(existing, _AttemptCancelEvent) and existing.covers(active_scopes):
+    if (
+        isinstance(existing, _AttemptCancelEvent)
+        and existing.is_per_attempt
+        and existing.covers(active_scopes)
+    ):
         await _check_not_cancelled(call, existing)
         try:
             return await executor.execute(call)
@@ -369,7 +373,11 @@ async def _execute_with_cancel(executor: spi.Executor, call: spi.NodeCall) -> An
             existing.set()
             raise
 
-    cancel_event = _AttemptCancelEvent(parent=existing, scopes=active_scopes)
+    cancel_event = _AttemptCancelEvent(
+        parent=existing,
+        scopes=active_scopes,
+        per_attempt=True,
+    )
     await _check_not_cancelled(call, cancel_event)
     effective_call = replace(call, cancel_event=cancel_event)
     try:
@@ -909,6 +917,7 @@ class LocalRunner:
         cancel_event = _AttemptCancelEvent(
             scopes=_ACTIVE_CANCEL_SCOPES.get(),
             deadline_mono=flow_deadline,
+            per_attempt=True,
         )
         ext_context = spi.ExtensionContext(
             expr=expr,

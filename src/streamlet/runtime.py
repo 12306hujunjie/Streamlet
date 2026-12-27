@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar, Token
 from dataclasses import replace
 from types import EllipsisType, TracebackType
-from typing import Any, Protocol, TypeAlias, TypeVar, overload, runtime_checkable
+from typing import Any, Protocol, TypeAlias, TypeVar, overload
 
 import anyio
 
@@ -19,20 +19,13 @@ from streamlet.ir import EMPTY_MAP, Expr
 from streamlet.local import (
     LocalExecutor,
     LocalRunner,
-    TimeoutMiddleware,
     default_middlewares,
+    toggle_validation_middleware,
 )
-from streamlet.validation import PydanticValidationMiddleware
 
 __all__ = ["Runtime", "current_runtime"]
 
 OutT_co = TypeVar("OutT_co", covariant=True)
-
-
-@runtime_checkable
-class _HasExpr(Protocol):
-    @property
-    def expr(self) -> Expr: ...
 
 
 class _TypedFlow(Protocol[OutT_co]):
@@ -42,14 +35,14 @@ class _TypedFlow(Protocol[OutT_co]):
     def run(self, /, *args: Any, **kwargs: Any) -> OutT_co: ...
 
 
-FlowLike: TypeAlias = Expr | CompiledFlow | _HasExpr
+FlowLike: TypeAlias = Expr | CompiledFlow | _TypedFlow[Any]
 
 
 def _compile_target(flow: FlowLike) -> CompiledFlow:
     if isinstance(flow, CompiledFlow):
         return flow
-    expr: Any = flow.expr if isinstance(flow, _HasExpr) else flow
-    if not isinstance(expr, ir.EXPR_TYPES):
+    expr = ir.extract_subflow_expr(flow)
+    if expr is None:
         raise WiringError(f"Expected Flow/CompiledFlow/Expr; got {type(flow).__name__}")
     return compile_flow(expr)
 
@@ -57,12 +50,15 @@ def _compile_target(flow: FlowLike) -> CompiledFlow:
 def _run_sync(func: Callable[[], Awaitable[Any]]) -> Any:
     try:
         anyio.get_cancelled_exc_class()
+        in_loop = True
     except RuntimeError:
-        return anyio.run(func)
-    raise WiringError(
-        "Cannot call sync Runtime.run()/execute() inside a running event loop; "
-        "use arun()/aexecute()"
-    )
+        in_loop = False
+    if in_loop:
+        raise WiringError(
+            "Cannot call sync Runtime.run()/execute() inside a running event loop; "
+            "use arun()/aexecute()"
+        )
+    return anyio.run(func)
 
 
 def _has_local_init_options(
@@ -88,26 +84,6 @@ def _has_local_init_options(
     )
 
 
-def _toggle_validation_middleware(
-    current: tuple[spi.Middleware, ...], validate: bool
-) -> tuple[spi.Middleware, ...]:
-    if not validate:
-        return tuple(
-            mw for mw in current if not isinstance(mw, PydanticValidationMiddleware)
-        )
-    if any(isinstance(mw, PydanticValidationMiddleware) for mw in current):
-        return current
-    items = list(current)
-    timeout_indices = [
-        idx for idx, mw in enumerate(items) if isinstance(mw, TimeoutMiddleware)
-    ]
-    if timeout_indices:
-        items.insert(timeout_indices[0], PydanticValidationMiddleware())
-        return tuple(items)
-    items.append(PydanticValidationMiddleware())
-    return tuple(items)
-
-
 def _resolve_middleware_override(
     current: tuple[spi.Middleware, ...],
     middlewares: Sequence[spi.Middleware] | EllipsisType,
@@ -118,7 +94,7 @@ def _resolve_middleware_override(
             raise WiringError("Cannot specify both middlewares and validate in with_()")
         return tuple(middlewares)
     if not isinstance(validate, EllipsisType):
-        return _toggle_validation_middleware(current, validate)
+        return toggle_validation_middleware(current, validate)
     return None
 
 
@@ -163,8 +139,8 @@ def _collect_local_updates(
 _CURRENT_RUNTIME: ContextVar[Runtime | None] = ContextVar(
     "streamlet_runtime", default=None
 )
-_RUNTIME_TOKENS: ContextVar[tuple[Token[Runtime | None], ...]] = ContextVar(
-    "streamlet_runtime_tokens", default=()
+_RUNTIME_TOKENS: ContextVar[tuple[tuple[Runtime, Token[Runtime | None]], ...]] = (
+    ContextVar("streamlet_runtime_tokens", default=())
 )
 _DEFAULT_RUNTIME: Runtime | None = None
 
@@ -174,6 +150,23 @@ class Runtime:
 
     __slots__ = ("_runner",)
     _runner: spi.FlowRunner
+
+    @overload
+    def __init__(self, runner: spi.FlowRunner) -> None: ...
+
+    @overload
+    def __init__(
+        self,
+        *,
+        default_executor: spi.Executor | None = None,
+        executors: Sequence[spi.Executor] = (),
+        middlewares: Sequence[spi.Middleware] | None = None,
+        resources: Mapping[str, Any] | None = None,
+        extensions: Mapping[str, spi.ExtensionHandler] | None = None,
+        concurrency: int | None = None,
+        strict_tags: bool = False,
+        validate: bool | None = None,
+    ) -> None: ...
 
     def __init__(
         self,
@@ -335,7 +328,7 @@ class Runtime:
 
     def __enter__(self) -> Runtime:
         token = _CURRENT_RUNTIME.set(self)
-        _RUNTIME_TOKENS.set((*_RUNTIME_TOKENS.get(), token))
+        _RUNTIME_TOKENS.set((*_RUNTIME_TOKENS.get(), (self, token)))
         return self
 
     def __exit__(
@@ -345,8 +338,13 @@ class Runtime:
         exc_tb: TracebackType | None,
     ) -> None:
         tokens = _RUNTIME_TOKENS.get()
+        if not tokens:
+            raise RuntimeError("Runtime.__exit__() called without matching __enter__()")
+        owner, token = tokens[-1]
+        if owner is not self:
+            raise RuntimeError("Runtime context managers must be exited in LIFO order")
         _RUNTIME_TOKENS.set(tokens[:-1])
-        _CURRENT_RUNTIME.reset(tokens[-1])
+        _CURRENT_RUNTIME.reset(token)
 
     @overload
     async def aexecute(

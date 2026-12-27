@@ -8,6 +8,7 @@ import pickle
 import sys
 import threading
 import types
+from typing import Any
 
 import pytest
 from immutables import Map as FrozenMap
@@ -921,3 +922,69 @@ def test_freeze_mapping_depth_two_and_boundary_guards() -> None:
     g1.exceptions = (g2, leaf)
     g2.exceptions = (g1,)
     assert ir.flatten_exception_group(g1) == [leaf]
+
+
+def test_par_strict_unpacking_preserves_optional_defaults() -> None:
+    @node
+    def inc(x: int) -> int:
+        return x + 1
+
+    @node
+    def dbl(x: int) -> int:
+        return x * 2
+
+    @node
+    def sqr(x: int) -> int:
+        return x * x
+
+    @node
+    def summarize(pair: tuple[int, ...], title: str = "default") -> tuple[Any, str]:
+        return pair, title
+
+    @node
+    def merge(a: int, b: int, tag: str = "ok") -> tuple[int, int, str]:
+        return a, b, tag
+
+    @node
+    def collect(*items: int) -> tuple[int, ...]:
+        return items
+
+    @node
+    def first_and_rest(first: Any, *rest: Any) -> tuple[Any, tuple[Any, ...]]:
+        return first, rest
+
+    @node
+    def zero_arg() -> str:
+        return "discarded"
+
+    rt = Runtime()
+
+    # Optional positional default is NOT borrowed by 2-way or 3-way Par
+    c_sum2 = (par(inc, dbl) >> summarize).compile()
+    assert PipeMode.SINGLE in c_sum2.pipe_modes.values()
+    assert rt.run(par(inc, dbl) >> summarize, 3) == ((4, 6), "default")
+    assert rt.run(par(inc, dbl, sqr) >> summarize, 3) == ((4, 6, 9), "default")
+
+    # Exact required arity unpacks while preserving trailing optional default
+    c_merge2 = (par(inc, dbl) >> merge).compile()
+    assert PipeMode.UNPACK_PAR in c_merge2.pipe_modes.values()
+    assert rt.run(par(inc, dbl) >> merge, 3) == (4, 6, "ok")
+
+    # 3-way Par into merge(a, b, tag="ok") must NOT borrow optional tag -> WiringError
+    with pytest.raises(WiringError, match=r"rejects Par\(3\)"):
+        (par(inc, dbl, sqr) >> merge).compile()
+
+    # Pure *args (min_pos == 0, has_varargs) unpacks any Par arity
+    assert rt.run(par(inc) >> collect, 3) == (4,)
+    assert rt.run(par(inc, dbl) >> collect, 3) == (4, 6)
+    assert rt.run(par(inc, dbl, sqr) >> collect, 3) == (4, 6, 9)
+
+    # Ambiguous (a, *rest) with 2-way Par receives tuple as single arg
+    c_rest = (par(inc, dbl) >> first_and_rest).compile()
+    assert PipeMode.SINGLE in c_rest.pipe_modes.values()
+    assert rt.run(par(inc, dbl) >> first_and_rest, 3) == ((4, 6), ())
+
+    # Zero-arg downstream still discards Par output
+    c_zero = (par(inc, dbl) >> zero_arg).compile()
+    assert PipeMode.DISCARD in c_zero.pipe_modes.values()
+    assert rt.run(par(inc, dbl) >> zero_arg, 3) == "discarded"

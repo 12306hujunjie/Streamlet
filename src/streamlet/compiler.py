@@ -283,7 +283,7 @@ def _select_pipe_mode(
     if max_pos == 0:
         return PipeMode.DISCARD
     if pipe.kind == "par":
-        if _arity_fits(pipe.arity, min_pos, max_pos):
+        if min_pos == pipe.arity or (max_pos is None and min_pos == 0):
             return PipeMode.UNPACK_PAR
         if _arity_fits(1, min_pos, max_pos):
             return PipeMode.SINGLE

@@ -329,10 +329,10 @@ async def test_loop_fixed_until_void_and_nested_loop_regression() -> None:
     assert await loop(inc, until=async_until, max_steps=10).arun(1) == 4
     assert await loop(inc, until=lambda v: v > 100, max_steps=3).arun(0) == 3
 
-    # Nested Loop with outer (Par) vs inner (single) repeat shapes
+    # Nested Loop with outer (Par -> UNPACK_PAR) vs inner (single -> SINGLE) repeat
     @node
-    def add_two(a: int, b: int = 1) -> int:
-        return a + b
+    def sum_or_inc(*vals: int) -> int:
+        return sum(vals) + 1 if len(vals) == 1 else sum(vals)
 
     @node
     def split_a(x: int) -> int:
@@ -342,7 +342,7 @@ async def test_loop_fixed_until_void_and_nested_loop_regression() -> None:
     def split_b(x: int) -> int:
         return x + 2
 
-    nested = loop(loop(add_two, max_steps=2) >> [split_a, split_b], max_steps=2)
+    nested = loop(loop(sum_or_inc, max_steps=2) >> [split_a, split_b], max_steps=2)
     assert await nested.arun(1) == (11, 12)
 
     # Loop with void body

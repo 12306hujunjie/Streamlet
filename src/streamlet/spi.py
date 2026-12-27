@@ -24,9 +24,19 @@ import cloudpickle
 
 from streamlet.compiler import CompiledFlow
 from streamlet.exceptions import StreamletError, SyncAwaitableError
-from streamlet.ir import EMPTY_MAP, ExtExpr, NodeSpec, RetryPolicy, freeze_mapping
+from streamlet.ir import (
+    EMPTY_MAP,
+    ExtExpr,
+    NodeSpec,
+    RetryPolicy,
+    flatten_exception_group,
+    freeze_mapping,
+    is_exception_retryable,
+    safe_str,
+)
 
 __all__ = [
+    "NO_PIPE",
     "ErrorRecord",
     "Executor",
     "ExtensionContext",
@@ -51,8 +61,24 @@ _T_co = TypeVar("_T_co", covariant=True)
 _U = TypeVar("_U")
 TargetT_co = TypeVar("TargetT_co", covariant=True)
 
+
+class _NoPipeType:
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "NO_PIPE"
+
+
+NO_PIPE: Final[_NoPipeType] = _NoPipeType()
+
 _TRANSIENT_CALL_FIELDS: Final[frozenset[str]] = frozenset(
-    {"resources", "cancel_event", "deadline_mono", "flow_deadline_mono"}
+    {
+        "resources",
+        "cancel_event",
+        "deadline_mono",
+        "flow_deadline_mono",
+        "flow_timeout_s",
+    }
 )
 
 
@@ -157,31 +183,19 @@ def _extract_cause(exc: BaseException) -> BaseException | None:
     return cause if isinstance(cause, BaseException) else None
 
 
-def _iter_leaf_exceptions(
-    exc: BaseException, seen: set[int]
-) -> Iterator[BaseException]:
-    exc_id = id(exc)
-    if exc_id in seen:
-        return
-    seen.add(exc_id)
-    sub_exceptions = getattr(exc, "exceptions", None)
-    if isinstance(sub_exceptions, tuple) and sub_exceptions:
-        for sub in sub_exceptions:
-            yield from _iter_leaf_exceptions(sub, seen)
-        return
-    yield exc
-
-
 def _format_exception_message(exc: BaseException) -> str:
-    base_msg = str(exc)
+    base_msg = safe_str(exc)
     sub_exceptions = getattr(exc, "exceptions", None)
     if not isinstance(sub_exceptions, tuple) or not sub_exceptions:
         return base_msg
-    leaves = list(_iter_leaf_exceptions(exc, set()))
-    summary = "; ".join(
-        f"{type(leaf).__name__}: {leaf}" if str(leaf) else type(leaf).__name__
-        for leaf in leaves
-    )
+    leaves = flatten_exception_group(exc)
+    parts: list[str] = []
+    for leaf in leaves:
+        leaf_msg = safe_str(leaf)
+        parts.append(
+            f"{type(leaf).__name__}: {leaf_msg}" if leaf_msg else type(leaf).__name__
+        )
+    summary = "; ".join(parts)
     return f"{base_msg} [{summary}]" if base_msg else f"[{summary}]"
 
 
@@ -194,16 +208,23 @@ class ErrorRecord:
     message: str
     retryable: bool = False
     cause: ErrorRecord | None = None
+    node_name: str | None = None
+    step_path: str | None = None
+    sub_errors: tuple[ErrorRecord, ...] = ()
 
     def matches(self, *exc_types: type[BaseException]) -> bool:
-        """Return ``True`` if this error's class or MRO matches any ``exc_types``."""
+        """Return ``True`` if this error's class, MRO, or all ``sub_errors`` match."""
         if not exc_types:
             return False
         recorded = frozenset((self.type_name, *self.type_mro))
-        return any(
+        if any(
             candidate in recorded
             for exc_type in exc_types
             for candidate in _exception_match_candidates(exc_type)
+        ):
+            return True
+        return bool(self.sub_errors) and all(
+            sub.matches(*exc_types) for sub in self.sub_errors
         )
 
     @classmethod
@@ -221,15 +242,9 @@ class ErrorRecord:
             for base in exc_type.__mro__
             if issubclass(base, BaseException)
         )
-        attr_retryable = getattr(exc, "retryable", None)
-        if retryable is None:
-            resolved_retryable = (
-                isinstance(exc, Exception)
-                if attr_retryable is None
-                else bool(attr_retryable)
-            )
-        else:
-            resolved_retryable = retryable
+        resolved_retryable = (
+            is_exception_retryable(exc) if retryable is None else retryable
+        )
         next_seen = _seen | {id(exc)}
         raw_cause = _extract_cause(exc)
         cause_record = (
@@ -237,12 +252,28 @@ class ErrorRecord:
             if raw_cause is not None and id(raw_cause) not in next_seen
             else None
         )
+        raw_node_name = getattr(exc, "node_name", None)
+        node_name = raw_node_name if isinstance(raw_node_name, str) else None
+        raw_step_path = getattr(exc, "step_path", None)
+        step_path = raw_step_path if isinstance(raw_step_path, str) else None
+        sub_exceptions = getattr(exc, "exceptions", None)
+        if isinstance(sub_exceptions, tuple) and sub_exceptions:
+            sub_errors = tuple(
+                cls.from_exception(leaf, _seen=next_seen)
+                for leaf in flatten_exception_group(exc)
+                if id(leaf) not in next_seen
+            )
+        else:
+            sub_errors = ()
         return cls(
             type_name=_exception_qualname(exc_type),
             type_mro=mro,
             message=_format_exception_message(exc),
             retryable=resolved_retryable,
             cause=cause_record,
+            node_name=node_name,
+            step_path=step_path,
+            sub_errors=sub_errors,
         )
 
 
@@ -267,7 +298,12 @@ class Result(Generic[_T_co]):
         if self.error is not None:
             msg = self.error.message
             detail = f"{self.error.type_name}: {msg}" if msg else self.error.type_name
-            raise StreamletError(detail, retryable=self.error.retryable)
+            raise StreamletError(
+                detail,
+                node_name=self.error.node_name,
+                retryable=self.error.retryable,
+                context={"error": self.error},
+            )
         return cast(_T_co, self.value)
 
     @classmethod
@@ -326,7 +362,7 @@ NextCall: TypeAlias = Callable[[NodeCall], Awaitable[Any]]
 
 
 class _EvalChildFn(Protocol):
-    async def __call__(self, index: int, pipe_override: Any = ...) -> Any: ...
+    async def __call__(self, index: int, pipe_override: Any = NO_PIPE) -> Any: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -347,6 +383,12 @@ class ExtensionContext:
     topology_digest: str = ""
     flow_deadline_mono: float | None = None
     active_error: ErrorRecord | None = None
+    _remaining_timeout: Callable[[], float | None] = field(
+        default=_no_timeout, repr=False, compare=False
+    )
+    _is_cancelled: Callable[[], bool] = field(
+        default=_never_cancelled, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -356,6 +398,14 @@ class ExtensionContext:
         object.__setattr__(
             self, "resources", freeze_mapping(self.resources, recursive=False)
         )
+
+    def remaining_timeout(self) -> float | None:
+        """Return remaining workflow timeout in seconds, or ``None`` if unbounded."""
+        return self._remaining_timeout()
+
+    def is_cancelled(self) -> bool:
+        """Return ``True`` when an enclosing cancellation or timeout scope fired."""
+        return self._is_cancelled()
 
 
 @runtime_checkable

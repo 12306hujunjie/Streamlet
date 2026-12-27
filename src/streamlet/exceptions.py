@@ -18,10 +18,65 @@ __all__ = [
 ]
 
 
+def _collect_slots(cls: type[BaseException]) -> tuple[str, ...]:
+    names: list[str] = []
+    seen: set[str] = set()
+    for base in cls.__mro__:
+        raw_slots = base.__dict__.get("__slots__", ())
+        slot_iter = (raw_slots,) if isinstance(raw_slots, str) else raw_slots
+        for slot in slot_iter:
+            if slot in ("__dict__", "__weakref__"):
+                continue
+            attr_name = (
+                f"_{base.__name__.lstrip('_')}{slot}"
+                if slot.startswith("__") and not slot.endswith("__")
+                else slot
+            )
+            if attr_name not in seen:
+                seen.add(attr_name)
+                names.append(attr_name)
+    return tuple(names)
+
+
+def _extract_error_state(
+    exc: BaseException,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    dict_state = dict(getattr(exc, "__dict__", ()))
+    slot_state = {
+        slot: getattr(exc, slot)
+        for slot in _collect_slots(type(exc))
+        if hasattr(exc, slot)
+    }
+    return dict_state, slot_state
+
+
+def _allocate_exception(cls: type[BaseException]) -> BaseException:
+    for base in cls.__mro__:
+        if base.__module__ == "builtins" and issubclass(base, BaseException):
+            inst: BaseException = base.__new__(cls)
+            return inst
+    return BaseException.__new__(cls)
+
+
 def _reconstruct_error(
-    cls: type[BaseException], message: str, kwargs: dict[str, Any]
+    cls: type[BaseException],
+    args: tuple[Any, ...],
+    dict_state: dict[str, Any],
+    slot_state: dict[str, Any],
 ) -> BaseException:
-    return cls(message, **kwargs)
+    inst = _allocate_exception(cls)
+    BaseException.__init__(inst, *args)
+    if dict_state:
+        inst.__dict__.update(dict_state)
+    for slot, value in slot_state.items():
+        setattr(inst, slot, value)
+    if (
+        isinstance(inst, RetryExhaustedError)
+        and inst.last_exception is not None
+        and inst.__cause__ is None
+    ):
+        inst.__cause__ = inst.last_exception
+    return inst
 
 
 class FlowControlSignal(BaseException):
@@ -34,12 +89,9 @@ class FlowControlSignal(BaseException):
         self.payload = payload
         super().__init__(message)
 
-    def _reduce_kwargs(self) -> dict[str, Any]:
-        return {"step_path": self.step_path, "payload": self.payload}
-
     def __reduce__(self) -> tuple[Any, ...]:
-        msg = str(self.args[0]) if self.args else ""
-        return (_reconstruct_error, (type(self), msg, self._reduce_kwargs()))
+        dict_state, slot_state = _extract_error_state(self)
+        return (_reconstruct_error, (type(self), self.args, dict_state, slot_state))
 
 
 class StreamletError(Exception):
@@ -61,16 +113,9 @@ class StreamletError(Exception):
         self.context: dict[str, Any] = dict(context) if context else {}
         super().__init__(message)
 
-    def _reduce_kwargs(self) -> dict[str, Any]:
-        return {
-            "node_name": self.node_name,
-            "retryable": self.retryable,
-            "context": self.context,
-        }
-
     def __reduce__(self) -> tuple[Any, ...]:
-        msg = str(self.args[0]) if self.args else ""
-        return (_reconstruct_error, (type(self), msg, self._reduce_kwargs()))
+        dict_state, slot_state = _extract_error_state(self)
+        return (_reconstruct_error, (type(self), self.args, dict_state, slot_state))
 
 
 class WiringError(StreamletError):
@@ -99,9 +144,6 @@ class _TimeoutError(StreamletError, TimeoutError):
         super().__init__(
             message, node_name=node_name, retryable=retryable, context=context
         )
-
-    def _reduce_kwargs(self) -> dict[str, Any]:
-        return {**super()._reduce_kwargs(), "timeout_seconds": self.timeout_seconds}
 
 
 class NodeTimeoutError(_TimeoutError):
@@ -134,13 +176,6 @@ class RetryExhaustedError(StreamletError):
         )
         if last_exception is not None and self.__cause__ is None:
             self.__cause__ = last_exception
-
-    def _reduce_kwargs(self) -> dict[str, Any]:
-        return {
-            **super()._reduce_kwargs(),
-            "attempts": self.attempts,
-            "last_exception": self.last_exception,
-        }
 
 
 class SyncAwaitableError(StreamletError, TypeError):

@@ -41,7 +41,12 @@ class ResolvedRef:
 
 @dataclass(frozen=True, slots=True)
 class CompiledFlow:
-    """Frozen, serializable compilation artifact consumed by runners and compilers."""
+    """Frozen, serializable compilation artifact consumed by runners and compilers.
+
+    ``resolved_refs`` is keyed by canonical bind-site paths constructed via
+    :func:`~streamlet.ir.bind_arg_site` and :func:`~streamlet.ir.bind_kw_site`
+    (``(*bind_static_path, *("$bind",) * bind_depth, "$arg[i]" | "$kw[k]")``).
+    """
 
     expr: Expr
     topology_digest: str
@@ -147,15 +152,19 @@ class _CompileResult:
     exported: Mapping[int, _VisibleEntry]
 
 
+def _is_ascii_digits(text: str) -> bool:
+    return bool(text) and text.isascii() and text.isdigit()
+
+
 def _normalize_segment(segment: str) -> str:
-    if len(segment) > 1 and segment[1:].isdigit():
+    if len(segment) > 1 and _is_ascii_digits(segment[1:]):
         if segment[0] == "m":
             return ir.PATH_MAP_WILDCARD
         if segment[0] == "i":
             return ir.PATH_LOOP_WILDCARD
     if segment.startswith("c") and "#" in segment:
         base, _, count = segment.partition("#")
-        if len(base) > 1 and base[1:].isdigit() and count.isdigit():
+        if len(base) > 1 and _is_ascii_digits(base[1:]) and _is_ascii_digits(count):
             return base
     return segment
 
@@ -184,30 +193,11 @@ _POSITIONAL_KINDS: Final[tuple[inspect._ParameterKind, ...]] = (
 )
 
 
-def _filter_posonly_var_kwargs(
-    signature: inspect.Signature, kwargs: Mapping[str, Any]
-) -> Mapping[str, Any]:
-    if not kwargs:
-        return kwargs
-    params = tuple(signature.parameters.values())
-    if not any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params):
-        return kwargs
-    pos_only = {
-        param.name
-        for param in params
-        if param.kind is inspect.Parameter.POSITIONAL_ONLY
-    }
-    if not any(key in pos_only for key in kwargs):
-        return kwargs
-    return {key: val for key, val in kwargs.items() if key not in pos_only}
-
-
 def _validate_partial_bind(
     signature: inspect.Signature, spec: NodeSpec, bind: _PendingBind
 ) -> None:
-    effective_kwargs = _filter_posonly_var_kwargs(signature, bind.kwargs)
     try:
-        signature.bind_partial(*bind.args, **effective_kwargs)
+        ir.bind_signature(signature, bind.args, bind.kwargs, partial=True)
     except TypeError as exc:
         raise WiringError(
             f"Invalid binding for {spec.id!r}: {exc}", node_name=spec.name
@@ -389,11 +379,14 @@ def _compile_node(
 def _compile_bind(
     expr: ir.Bind, ctx: _CompileContext, state: _CompileState
 ) -> _CompileResult:
-    prefix = (*ctx.static_path, *("$bind",) * ctx.bind_depth)
     for index, arg in enumerate(expr.args):
-        _check_bound_value(arg, (*prefix, f"$arg[{index}]"), ctx, state)
+        _check_bound_value(
+            arg, ir.bind_arg_site(ctx.static_path, ctx.bind_depth, index), ctx, state
+        )
     for key, value in expr.kwargs.items():
-        _check_bound_value(value, (*prefix, f"$kw[{key}]"), ctx, state)
+        _check_bound_value(
+            value, ir.bind_kw_site(ctx.static_path, ctx.bind_depth, key), ctx, state
+        )
     inner_ctx = replace(
         ctx,
         pending_bind=_merge_bind(ctx.pending_bind, expr),
@@ -634,7 +627,7 @@ def _repeat_entry_ext(
     for index, child in enumerate(expr.children):
         _compile_loop_repeat_entry(
             child,
-            (*static_path, segment, f"c{index}"),
+            (*static_path, segment, ir.ext_child_segment(index)),
             pipe,
             _NO_BIND,
             loop_path,
@@ -746,7 +739,7 @@ def _compile_ext(
     for index, child in enumerate(expr.children):
         child_ctx = replace(
             ctx,
-            static_path=(*ctx.static_path, segment, f"c{index}"),
+            static_path=(*ctx.static_path, segment, ir.ext_child_segment(index)),
             rel_path=(),
             scope_depth=ctx.scope_depth + 1,
             bind_depth=0,

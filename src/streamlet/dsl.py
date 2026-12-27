@@ -5,7 +5,17 @@ from __future__ import annotations
 import functools
 import inspect
 from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
-from typing import Any, Generic, Literal, ParamSpec, Protocol, TypeVar, cast, overload
+from typing import (
+    Any,
+    Final,
+    Generic,
+    Literal,
+    ParamSpec,
+    Protocol,
+    TypeVar,
+    cast,
+    overload,
+)
 
 from streamlet import ir
 from streamlet.compiler import CompiledFlow, compile_flow
@@ -24,6 +34,10 @@ OutT = TypeVar("OutT")
 OutT_co = TypeVar("OutT_co", covariant=True)
 _NextT = TypeVar("_NextT")
 _AltT = TypeVar("_AltT")
+_T1 = TypeVar("_T1")
+_T2 = TypeVar("_T2")
+_T3 = TypeVar("_T3")
+_T4 = TypeVar("_T4")
 
 
 def _coerce_list(items: list[Any]) -> Expr:
@@ -83,6 +97,7 @@ class Flow(Generic[OutT_co]):
     """Immutable declarative workflow wrapper around a Core Flow IR :data:`Expr`."""
 
     __slots__ = ("_expr",)
+    _is_streamlet_flow: Final[bool] = True
 
     def __init__(self, expr: Expr) -> None:
         self._expr = expr
@@ -152,6 +167,9 @@ class Flow(Generic[OutT_co]):
             return self._expr == other._expr
         return NotImplemented
 
+    def __hash__(self) -> int:
+        return hash(self._expr)
+
     def __reduce__(self) -> tuple[Any, ...]:
         return (Flow, (self._expr,))
 
@@ -187,6 +205,14 @@ class Node(Flow[R_co], Generic[P, R_co]):
     def name(self) -> str:
         """Return the logical display and step-path node name."""
         return self._spec.name
+
+    def run(self, /, *args: P.args, **kwargs: P.kwargs) -> R_co:
+        """Execute synchronously via the active :class:`Runtime`."""
+        return current_runtime().run(self, *args, **kwargs)
+
+    async def arun(self, /, *args: P.args, **kwargs: P.kwargs) -> R_co:
+        """Execute asynchronously via the active :class:`Runtime`."""
+        return await current_runtime().arun(self, *args, **kwargs)
 
     def __reduce__(self) -> tuple[Any, ...]:
         return (Node, (self._spec,))
@@ -418,6 +444,30 @@ def node(
         return Node(spec)
 
     return _wrap(fn) if fn is not None else _wrap
+
+
+@overload
+def par(b1: Flow[_T1], /) -> Flow[tuple[_T1]]: ...
+
+
+@overload
+def par(b1: Flow[_T1], b2: Flow[_T2], /) -> Flow[tuple[_T1, _T2]]: ...
+
+
+@overload
+def par(
+    b1: Flow[_T1], b2: Flow[_T2], b3: Flow[_T3], /
+) -> Flow[tuple[_T1, _T2, _T3]]: ...
+
+
+@overload
+def par(
+    b1: Flow[_T1], b2: Flow[_T2], b3: Flow[_T3], b4: Flow[_T4], /
+) -> Flow[tuple[_T1, _T2, _T3, _T4]]: ...
+
+
+@overload
+def par(*branches: Flow[Any] | list[Any]) -> Flow[tuple[Any, ...]]: ...
 
 
 def par(*branches: Flow[Any] | list[Any]) -> Flow[tuple[Any, ...]]:

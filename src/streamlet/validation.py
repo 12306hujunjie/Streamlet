@@ -5,7 +5,10 @@ from __future__ import annotations
 import dataclasses
 import functools
 import inspect
+import sys
+import threading
 import warnings
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from functools import lru_cache
@@ -23,7 +26,7 @@ from typing import (
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from streamlet.exceptions import InputValidationError, OutputValidationError
-from streamlet.ir import extract_subflow_expr, inspect_signature
+from streamlet.ir import bind_signature, extract_subflow_expr, inspect_signature
 from streamlet.spi import NextCall, NodeCall
 
 __all__ = [
@@ -35,7 +38,8 @@ __all__ = [
 
 _ADAPTER_CACHE_SIZE: Final[int] = 1024
 _DEFAULT_ADAPTER_CONFIG: Final[ConfigDict] = ConfigDict(arbitrary_types_allowed=True)
-_WARNED_UNRESOLVABLE: set[tuple[str, str]] = set()
+_WARNED_UNRESOLVABLE: OrderedDict[tuple[str, str], None] = OrderedDict()
+_WARNED_LOCK: Final[threading.Lock] = threading.Lock()
 
 
 class _UnresolvableMarker:
@@ -89,7 +93,8 @@ def get_type_adapter(annotation: Any) -> TypeAdapter[Any] | None:
 def clear_adapter_cache() -> None:
     """Clear the Pydantic ``TypeAdapter`` cache and warning deduplication set."""
     _cached_adapter.cache_clear()
-    _WARNED_UNRESOLVABLE.clear()
+    with _WARNED_LOCK:
+        _WARNED_UNRESOLVABLE.clear()
 
 
 def _callable_label(fn: Any, node_name: str | None = None) -> str:
@@ -101,15 +106,24 @@ def _callable_label(fn: Any, node_name: str | None = None) -> str:
     return type(fn).__qualname__
 
 
+def _has_explicit_signature(obj: Any) -> bool:
+    if "__signature__" in getattr(obj, "__dict__", ()):
+        return True
+    func = getattr(obj, "__func__", None)
+    return func is not None and "__signature__" in getattr(func, "__dict__", ())
+
+
 def _unwrap_callable(fn: Any) -> Any:
     target = fn
     while True:
+        if _has_explicit_signature(target):
+            return target
         if isinstance(target, functools.partial):
             target = target.func
         elif isinstance(target, staticmethod):
             target = target.__func__
         elif hasattr(target, "__wrapped__"):
-            unwrapped = inspect.unwrap(target)
+            unwrapped = inspect.unwrap(target, stop=_has_explicit_signature)
             if unwrapped is target:
                 return target
             target = unwrapped
@@ -117,19 +131,27 @@ def _unwrap_callable(fn: Any) -> Any:
             return target
 
 
+def _uses_default_basemodel_init(target: type[Any]) -> bool:
+    return (
+        issubclass(target, BaseModel)
+        and getattr(target, "__init__", None) is BaseModel.__init__
+    )
+
+
 def _hint_target(fn: Callable[..., Any]) -> Any:
     target = _unwrap_callable(fn)
     if isinstance(target, type):
-        if issubclass(target, BaseModel):
+        if _uses_default_basemodel_init(target):
             return target
-        init_fn = target.__init__
+        if not issubclass(target, BaseModel) and _has_explicit_signature(target):
+            return target
+        init_fn: Any = getattr(target, "__init__", None)
         if init_fn is object.__init__:
-            return (
-                _unwrap_callable(target.__new__)
-                if target.__new__ is not object.__new__
-                else None
-            )
+            new_fn: Any = getattr(target, "__new__", None)
+            return _unwrap_callable(new_fn) if new_fn is not object.__new__ else None
         return _unwrap_callable(init_fn)
+    if _has_explicit_signature(target):
+        return target
     if inspect.isroutine(target):
         return target
     if not callable(target):
@@ -139,22 +161,40 @@ def _hint_target(fn: Callable[..., Any]) -> Any:
 
 def _uses_init_hints(fn: Callable[..., Any]) -> bool:
     target = _unwrap_callable(fn)
-    return (
-        isinstance(target, type)
-        and not issubclass(target, BaseModel)
-        and target.__init__ is not object.__init__
-    )
+    if not isinstance(target, type):
+        return False
+    if not issubclass(target, BaseModel) and _has_explicit_signature(target):
+        return False
+    return getattr(target, "__init__", None) is not object.__init__
 
 
 def _extract_globals(target: Any) -> dict[str, Any] | None:
     target_globals = getattr(target, "__globals__", None)
-    return target_globals if isinstance(target_globals, dict) else None
+    if isinstance(target_globals, dict):
+        return target_globals
+    func = getattr(target, "__func__", None)
+    if func is not None:
+        func_globals = getattr(func, "__globals__", None)
+        if isinstance(func_globals, dict):
+            return func_globals
+    mod_name = getattr(target, "__module__", None)
+    if isinstance(mod_name, str):
+        mod = sys.modules.get(mod_name)
+        if mod is not None:
+            return vars(mod)
+    return None
 
 
 def _warn_unresolvable(fn_name: str, raw_annotation: str, exc: Exception) -> None:
     cache_key = (fn_name, raw_annotation)
-    if cache_key not in _WARNED_UNRESOLVABLE:
-        _WARNED_UNRESOLVABLE.add(cache_key)
+    should_warn = False
+    with _WARNED_LOCK:
+        if cache_key not in _WARNED_UNRESOLVABLE:
+            if len(_WARNED_UNRESOLVABLE) >= _ADAPTER_CACHE_SIZE:
+                _WARNED_UNRESOLVABLE.popitem(last=False)
+            _WARNED_UNRESOLVABLE[cache_key] = None
+            should_warn = True
+    if should_warn:
         warnings.warn(
             f"Pydantic skipped unresolvable forward ref {raw_annotation!r} "
             f"on {fn_name}: {exc}",
@@ -183,6 +223,52 @@ def _resolve_single_annotation(
         return _UNRESOLVABLE
 
 
+def _resolve_signature_hints(
+    target: Any,
+    signature: inspect.Signature,
+    *,
+    node_name: str | None = None,
+) -> dict[str, Any]:
+    globalns = _extract_globals(target)
+    fn_name = _callable_label(target, node_name)
+    resolved = {
+        name: _resolve_single_annotation(param.annotation, globalns, fn_name)
+        for name, param in signature.parameters.items()
+        if param.annotation is not inspect.Parameter.empty
+    }
+    if signature.return_annotation is not inspect.Parameter.empty:
+        resolved["return"] = _resolve_single_annotation(
+            signature.return_annotation, globalns, fn_name
+        )
+    return resolved
+
+
+def _resolve_from_type_hints(
+    target: Any,
+    signature: inspect.Signature,
+    raw_hints: Mapping[str, Any],
+    *,
+    node_name: str | None = None,
+) -> dict[str, Any]:
+    globalns = _extract_globals(target)
+    fn_name = _callable_label(target, node_name)
+    resolved = {
+        name: raw_hints[name] for name in signature.parameters if name in raw_hints
+    }
+    for name, param in signature.parameters.items():
+        if name not in resolved and param.annotation is not inspect.Parameter.empty:
+            resolved[name] = _resolve_single_annotation(
+                param.annotation, globalns, fn_name
+            )
+    if "return" in raw_hints:
+        resolved["return"] = raw_hints["return"]
+    elif signature.return_annotation is not inspect.Parameter.empty:
+        resolved["return"] = _resolve_single_annotation(
+            signature.return_annotation, globalns, fn_name
+        )
+    return resolved
+
+
 def _resolve_hints(
     fn: Callable[..., Any],
     signature: inspect.Signature,
@@ -192,19 +278,18 @@ def _resolve_hints(
     target = _hint_target(fn)
     if target is None:
         return {}
-    try:
-        resolved = dict(get_type_hints(target, include_extras=True))
-    except Exception:
-        globalns = _extract_globals(target)
-        fn_name = _callable_label(target, node_name)
-        resolved = {
-            name: _resolve_single_annotation(param.annotation, globalns, fn_name)
-            for name, param in signature.parameters.items()
-            if param.annotation is not inspect.Parameter.empty
-        }
-        if signature.return_annotation is not inspect.Parameter.empty:
-            resolved["return"] = _resolve_single_annotation(
-                signature.return_annotation, globalns, fn_name
+    if _has_explicit_signature(target) and not (
+        isinstance(target, type) and _uses_default_basemodel_init(target)
+    ):
+        resolved = _resolve_signature_hints(target, signature, node_name=node_name)
+    else:
+        try:
+            raw_hints = get_type_hints(target, include_extras=True)
+        except Exception:
+            resolved = _resolve_signature_hints(target, signature, node_name=node_name)
+        else:
+            resolved = _resolve_from_type_hints(
+                target, signature, raw_hints, node_name=node_name
             )
     if _uses_init_hints(fn):
         resolved.pop("return", None)
@@ -266,33 +351,6 @@ def _validate_param(
     )
 
 
-def _bind_inputs(
-    signature: inspect.Signature,
-    args: tuple[Any, ...],
-    kwargs: Mapping[str, Any],
-) -> inspect.BoundArguments:
-    params = tuple(signature.parameters.values())
-    var_kw_name = next(
-        (p.name for p in params if p.kind is inspect.Parameter.VAR_KEYWORD),
-        None,
-    )
-    if var_kw_name is None or not kwargs:
-        return signature.bind(*args, **kwargs)
-    pos_only = {p.name for p in params if p.kind is inspect.Parameter.POSITIONAL_ONLY}
-    pos_only_kwargs = {k: v for k, v in kwargs.items() if k in pos_only}
-    if not pos_only_kwargs:
-        return signature.bind(*args, **kwargs)
-    rest_kwargs = {k: v for k, v in kwargs.items() if k not in pos_only}
-    bound = signature.bind(*args, **rest_kwargs)
-    existing = dict(bound.arguments.get(var_kw_name, ()))
-    bound.arguments[var_kw_name] = {
-        key: (pos_only_kwargs[key] if key in pos_only_kwargs else existing[key])
-        for key in kwargs
-        if key in pos_only_kwargs or key in existing
-    }
-    return bound
-
-
 def _validate_inputs(
     fn: Callable[..., Any],
     args: tuple[Any, ...],
@@ -303,7 +361,7 @@ def _validate_inputs(
     signature = inspect_signature(fn, node_name=node_name)
     fn_name = _callable_label(fn, node_name)
     try:
-        bound = _bind_inputs(signature, args, kwargs)
+        bound = bind_signature(signature, args, kwargs)
     except TypeError as exc:
         raise InputValidationError(
             f"Binding failed for {fn_name}: {exc}", node_name=node_name

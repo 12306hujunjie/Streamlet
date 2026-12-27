@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Final, Protocol, TypeAlias
+from typing import Any, Final, TypeAlias
 
 from streamlet import ir
 from streamlet.compiler import CompiledFlow
@@ -12,11 +12,6 @@ from streamlet.exceptions import WiringError
 from streamlet.ir import Expr
 
 __all__ = ["MermaidCompiler", "render_mermaid"]
-
-
-class _HasExpr(Protocol):
-    @property
-    def expr(self) -> Expr: ...
 
 
 _VALID_DIRECTIONS: Final[frozenset[str]] = frozenset({"LR", "RL", "TB", "TD", "BT"})
@@ -39,7 +34,13 @@ def _escape_label(text: str) -> str:
         (">", "#gt;"),
         ("\r", " "),
         ("\n", " "),
+        ("\u2028", " "),
+        ("\u2029", " "),
+        ("\x85", " "),
+        ("\x0b", " "),
+        ("\x0c", " "),
         ("|", "#124;"),
+        ("%%", "#37;#37;"),
     ):
         escaped = escaped.replace(old, new)
     return escaped
@@ -102,7 +103,7 @@ def _render_par(expr: ir.Par, builder: _DiagramBuilder) -> _Endpoints:
     builder.add(f'    {join_id}(("tuple"))')
     for index, branch in enumerate(expr.branches):
         entry, exits = _render_expr(branch, builder)
-        builder.edge(fork_id, entry, label=f"p{index}")
+        builder.edge(fork_id, entry, label=ir.par_segment(index))
         for exit_id in exits:
             builder.edge(exit_id, join_id)
     return fork_id, (join_id,)
@@ -174,7 +175,7 @@ def _render_ext(expr: ir.ExtExpr, builder: _DiagramBuilder) -> _Endpoints:
     all_exits: list[str] = []
     for index, child in enumerate(expr.children):
         child_entry, child_exits = _render_expr(child, builder)
-        builder.edge(hub_id, child_entry, label=f"c{index}")
+        builder.edge(hub_id, child_entry, label=ir.ext_child_segment(index))
         all_exits.extend(child_exits)
     builder.add("    end")
     return hub_id, tuple(all_exits)
@@ -203,9 +204,7 @@ def _render_expr(expr: Expr, builder: _DiagramBuilder) -> _Endpoints:
     return _RENDERERS[type(expr)](expr, builder)
 
 
-def render_mermaid(
-    target: Expr | CompiledFlow | _HasExpr, *, direction: str = "LR"
-) -> str:
+def render_mermaid(target: Any, *, direction: str = "LR") -> str:
     """Render a Flow, AST :data:`Expr`, or :class:`CompiledFlow` into Mermaid."""
     valid_direction = _validate_direction(direction)
     expr = (

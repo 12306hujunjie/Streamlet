@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import importlib
 import inspect
 import json
 import math
@@ -28,6 +29,7 @@ from streamlet.exceptions import (
 __all__ = [
     "EMPTY_MAP",
     "EXPR_TYPES",
+    "PASSTHROUGH_ERRORS",
     "PATH_CATCH_DEFAULT",
     "PATH_CATCH_TRY",
     "PATH_LOOP_WILDCARD",
@@ -54,8 +56,12 @@ __all__ = [
     "Safe",
     "Seq",
     "StepPath",
+    "bind_arg_site",
+    "bind_kw_site",
+    "bind_signature",
     "catch_handler_segment",
     "default_flow_name",
+    "ext_child_segment",
     "ext_segment",
     "extract_subflow_expr",
     "flatten_exception_group",
@@ -63,6 +69,7 @@ __all__ = [
     "format_step_path",
     "freeze_mapping",
     "inspect_signature",
+    "is_exception_retryable",
     "iter_children_with_segments",
     "loop_segment",
     "map_segment",
@@ -72,6 +79,7 @@ __all__ = [
     "par_segment",
     "parse_step_path",
     "route_branch_segment",
+    "safe_str",
     "seq_segment",
     "topology_digest",
     "validate_non_negative_finite",
@@ -92,7 +100,7 @@ PATH_SUBFLOW: Final[str] = "$sub"
 PATH_MAP_WILDCARD: Final[str] = "m*"
 PATH_LOOP_WILDCARD: Final[str] = "i*"
 
-_PASSTHROUGH_ERRORS: Final[tuple[type[Exception], ...]] = (
+PASSTHROUGH_ERRORS: Final[tuple[type[Exception], ...]] = (
     WiringError,
     FlowTimeoutError,
 )
@@ -106,27 +114,45 @@ _HARD_NON_RETRYABLE: Final[tuple[type[BaseException], ...]] = (
 )
 
 
+def safe_str(obj: Any) -> str:
+    """Convert ``obj`` to ``str``, isolating broken ``__str__`` implementations."""
+    try:
+        return str(obj)
+    except Exception as exc:
+        return f"<{type(obj).__name__}: __str__ raised {type(exc).__name__}>"
+
+
 def flatten_exception_group(exc: BaseException) -> list[BaseException]:
     """Flatten nested ``BaseExceptionGroup`` / ``ExceptionGroup`` into leaves."""
-    sub_exceptions = getattr(exc, "exceptions", None)
-    if not isinstance(sub_exceptions, tuple):
-        return [exc]
     flattened: list[BaseException] = []
-    for sub in sub_exceptions:
-        flattened.extend(flatten_exception_group(sub))
+    seen: set[int] = set()
+
+    def _walk(current: BaseException) -> None:
+        current_id = id(current)
+        if current_id in seen:
+            return
+        seen.add(current_id)
+        sub_exceptions = getattr(current, "exceptions", None)
+        if isinstance(sub_exceptions, tuple) and sub_exceptions:
+            for sub in sub_exceptions:
+                _walk(sub)
+            return
+        flattened.append(current)
+
+    _walk(exc)
     return flattened
 
 
 def _freeze_nested_mappings(value: Any) -> Any:
     if isinstance(value, FrozenMap):
-        if all(
-            not isinstance(nested, Mapping) or isinstance(nested, FrozenMap)
-            for nested in value.values()
-        ):
-            return value
-        return FrozenMap(
-            {key: _freeze_nested_mappings(val) for key, val in value.items()}
-        )
+        changed = False
+        frozen_items: dict[Any, Any] = {}
+        for key, val in value.items():
+            frozen_val = _freeze_nested_mappings(val)
+            if frozen_val is not val:
+                changed = True
+            frozen_items[key] = frozen_val
+        return FrozenMap(frozen_items) if changed else value
     if isinstance(value, Mapping):
         return FrozenMap(
             {key: _freeze_nested_mappings(val) for key, val in value.items()}
@@ -247,6 +273,37 @@ def inspect_signature(
         ) from exc
 
 
+def bind_signature(
+    signature: inspect.Signature,
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any],
+    *,
+    partial: bool = False,
+) -> inspect.BoundArguments:
+    """Bind ``args``/``kwargs`` to ``signature`` with ``POSITIONAL_ONLY + **kw``."""
+    bind_fn = signature.bind_partial if partial else signature.bind
+    params = tuple(signature.parameters.values())
+    var_kw_name = next(
+        (p.name for p in params if p.kind is inspect.Parameter.VAR_KEYWORD),
+        None,
+    )
+    if var_kw_name is None or not kwargs:
+        return bind_fn(*args, **kwargs)
+    pos_only = {p.name for p in params if p.kind is inspect.Parameter.POSITIONAL_ONLY}
+    pos_only_kwargs = {k: v for k, v in kwargs.items() if k in pos_only}
+    if not pos_only_kwargs:
+        return bind_fn(*args, **kwargs)
+    rest_kwargs = {k: v for k, v in kwargs.items() if k not in pos_only}
+    bound = bind_fn(*args, **rest_kwargs)
+    existing = dict(bound.arguments.get(var_kw_name, ()))
+    bound.arguments[var_kw_name] = {
+        key: (pos_only_kwargs[key] if key in pos_only_kwargs else existing[key])
+        for key in kwargs
+        if key in pos_only_kwargs or key in existing
+    }
+    return bound
+
+
 def _validate_exc_types(
     exc_types: Any, *, field_name: str, error_cls: type[Exception]
 ) -> None:
@@ -279,14 +336,26 @@ def _is_node_blocked(exc: BaseException, retry_on: tuple[type[Exception], ...]) 
 
 
 def _has_blocked_node(
-    exc: BaseException, retry_on: tuple[type[Exception], ...]
+    exc: BaseException,
+    retry_on: tuple[type[Exception], ...],
+    seen: set[int] | None = None,
 ) -> bool:
+    visited = set() if seen is None else seen
+    exc_id = id(exc)
+    if exc_id in visited:
+        return False
+    visited.add(exc_id)
     if _is_node_blocked(exc, retry_on):
         return True
     sub_exceptions = getattr(exc, "exceptions", None)
     if not isinstance(sub_exceptions, tuple):
         return False
-    return any(_has_blocked_node(sub, retry_on) for sub in sub_exceptions)
+    return any(_has_blocked_node(sub, retry_on, visited) for sub in sub_exceptions)
+
+
+def is_exception_retryable(exc: BaseException) -> bool:
+    """Return ``True`` when ``exc`` is retryable under default policy rules."""
+    return not _has_blocked_node(exc, (Exception,))
 
 
 @dataclass(frozen=True, slots=True)
@@ -351,6 +420,72 @@ class RetryPolicy:
         return base_delay
 
 
+def _lookup_qualname(module_obj: Any, qualname: str) -> Any:
+    current = module_obj
+    for part in qualname.split("."):
+        current = getattr(current, part)
+    return current
+
+
+def _resolve_node_fn(module: str, qualname: str) -> Callable[..., Any]:
+    mod = importlib.import_module(module)
+    attr = _lookup_qualname(mod, qualname)
+    spec = getattr(attr, "spec", None)
+    fn = getattr(spec, "fn", None)
+    return cast(Callable[..., Any], fn)
+
+
+def _reconstruct_node_spec_by_ref(
+    id: str,
+    name: str,
+    module: str,
+    qualname: str,
+    is_async: bool,
+    tags: frozenset[str],
+    retry: RetryPolicy | None,
+    timeout_s: float | None,
+    void: bool,
+    meta: Mapping[str, Any],
+) -> NodeSpec:
+    return NodeSpec(
+        id=id,
+        name=name,
+        fn=_resolve_node_fn(module, qualname),
+        is_async=is_async,
+        tags=tags,
+        retry=retry,
+        timeout_s=timeout_s,
+        void=void,
+        meta=meta,
+    )
+
+
+def _importable_node_ref(fn: Callable[..., Any]) -> tuple[str, str] | None:
+    if not inspect.isfunction(fn):
+        return None
+    module = getattr(fn, "__module__", None)
+    qualname = getattr(fn, "__qualname__", None)
+    if (
+        not isinstance(module, str)
+        or not module
+        or module == "__main__"
+        or not isinstance(qualname, str)
+        or not qualname
+        or "<locals>" in qualname
+    ):
+        return None
+    mod = sys.modules.get(module)
+    if mod is None or getattr(mod, "__spec__", None) is None:
+        return None
+    try:
+        attr = _lookup_qualname(mod, qualname)
+    except AttributeError:
+        return None
+    if getattr(getattr(attr, "spec", None), "fn", None) is fn:
+        return (module, qualname)
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class NodeSpec:
     """Immutable specification of a leaf workflow node."""
@@ -363,7 +498,7 @@ class NodeSpec:
     retry: RetryPolicy | None = None
     timeout_s: float | None = None
     void: bool = False
-    meta: Mapping[str, Any] = EMPTY_MAP
+    meta: Mapping[str, Any] = field(default=EMPTY_MAP, hash=False)
 
     def __post_init__(self) -> None:
         _require_non_empty("NodeSpec id", self.id)
@@ -375,6 +510,40 @@ class NodeSpec:
         if not isinstance(raw_tags, frozenset):
             object.__setattr__(self, "tags", normalize_tags(raw_tags))
         object.__setattr__(self, "meta", _freeze_ir_mapping(self.meta))
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        ref = _importable_node_ref(self.fn)
+        if ref is not None:
+            module, qualname = ref
+            return (
+                _reconstruct_node_spec_by_ref,
+                (
+                    self.id,
+                    self.name,
+                    module,
+                    qualname,
+                    self.is_async,
+                    self.tags,
+                    self.retry,
+                    self.timeout_s,
+                    self.void,
+                    self.meta,
+                ),
+            )
+        return (
+            NodeSpec,
+            (
+                self.id,
+                self.name,
+                self.fn,
+                self.is_async,
+                self.tags,
+                self.retry,
+                self.timeout_s,
+                self.void,
+                self.meta,
+            ),
+        )
 
     def __deepcopy__(self, memo: dict[int, Any]) -> NodeSpec:
         copied = NodeSpec(
@@ -490,7 +659,13 @@ class Route:
         branches = tuple((key, branch) for key, branch in self.branches)
         if not branches and self.default is None:
             raise WiringError("Route requires at least one branch or a default")
+        for key, _ in branches:
+            if isinstance(key, float) and math.isnan(key):
+                raise WiringError("Route key cannot be NaN")
         object.__setattr__(self, "branches", branches)
+
+    def __hash__(self) -> int:
+        return hash((tuple(branch for _, branch in self.branches), self.default))
 
 
 @dataclass(frozen=True, slots=True)
@@ -509,7 +684,7 @@ class Catch:
             exc_types: Any = exc_spec if isinstance(exc_spec, tuple) else (exc_spec,)
             _validate_exc_types(exc_types, field_name="Catch", error_cls=WiringError)
             for exc_type in exc_types:
-                if issubclass(exc_type, _PASSTHROUGH_ERRORS):
+                if issubclass(exc_type, PASSTHROUGH_ERRORS):
                     raise WiringError(
                         f"Catch cannot handle passthrough error {exc_type.__name__}"
                     )
@@ -559,7 +734,7 @@ class ExtExpr:
 
     kind: str
     name: str
-    config: Mapping[str, Any] = EMPTY_MAP
+    config: Mapping[str, Any] = field(default=EMPTY_MAP, hash=False)
     children: tuple[Expr, ...] = ()
     pipe_out: Literal["single", "empty"] = "single"
     child_pipe: Literal["inherit", "single", "empty"] = "inherit"
@@ -597,9 +772,10 @@ def extract_subflow_expr(value: Any) -> Expr | None:
     """Return the underlying :data:`Expr` if ``value`` is a ``Flow`` or ``Expr``."""
     if isinstance(value, EXPR_TYPES):
         return cast(Expr, value)
-    inner = getattr(value, "expr", None)
-    if isinstance(inner, EXPR_TYPES):
-        return cast(Expr, inner)
+    if getattr(type(value), "_is_streamlet_flow", False) is True:
+        inner = getattr(value, "expr", None)
+        if isinstance(inner, EXPR_TYPES):
+            return cast(Expr, inner)
     return None
 
 
@@ -620,7 +796,19 @@ class OutputRef:
 
     def __post_init__(self) -> None:
         if not isinstance(self.target, (NodeExpr, Bind, Named, ExtExpr)):
-            raise WiringError(f"Invalid OutputRef target: {type(self.target).__name__}")
+            raise WiringError(
+                f"Invalid OutputRef target {type(self.target).__name__!r}; "
+                "wrap with named('alias', flow)"
+            )
+        if isinstance(self.target, NodeExpr) and self.target.spec.void:
+            raise WiringError(
+                f"Cannot reference .out of void node {self.target.spec.name!r}"
+            )
+        if isinstance(self.target, ExtExpr) and self.target.pipe_out == "empty":
+            raise WiringError(
+                "Cannot reference .out of pipe_out='empty' extension "
+                f"{self.target.kind}:{self.target.name!r}"
+            )
 
 
 def flatten_seq(*exprs: Expr) -> Expr:
@@ -680,6 +868,21 @@ def ext_segment(kind: str, name: str) -> str:
     return f"x[{_escape_segment(kind)}:{_escape_segment(name)}]"
 
 
+def ext_child_segment(index: int, invocation: int = 1) -> str:
+    """Return canonical ``ExtExpr`` child segment ``c{index}`` or ``c{index}#{n}``."""
+    return f"c{index}" if invocation == 1 else f"c{index}#{invocation}"
+
+
+def bind_arg_site(base: StepPath, bind_depth: int, index: int) -> StepPath:
+    """Return canonical ``resolved_refs`` site key for positional ``Bind`` arg."""
+    return (*base, *("$bind",) * bind_depth, f"$arg[{index}]")
+
+
+def bind_kw_site(base: StepPath, bind_depth: int, key: str) -> StepPath:
+    """Return canonical ``resolved_refs`` site key for keyword ``Bind`` arg."""
+    return (*base, *("$bind",) * bind_depth, f"$kw[{key}]")
+
+
 def format_step_path(segments: StepPath) -> str:
     """Render a canonical ``StepPath`` tuple as a ``/``-prefixed string."""
     if not segments:
@@ -724,7 +927,8 @@ def _catch_children(expr: Catch) -> list[tuple[StepPath, Expr]]:
 def _ext_children(expr: ExtExpr) -> Iterable[tuple[StepPath, Expr]]:
     segment = ext_segment(expr.kind, expr.name)
     return (
-        ((segment, f"c{index}"), child) for index, child in enumerate(expr.children)
+        ((segment, ext_child_segment(index)), child)
+        for index, child in enumerate(expr.children)
     )
 
 
@@ -811,7 +1015,7 @@ def _digest_bind(expr: Bind, ref_index: Mapping[int, list[str]]) -> list[Any]:
 
 
 def _digest_route(expr: Route, _ref_index: Mapping[int, list[str]]) -> list[Any]:
-    keys = [[type(key).__qualname__, repr(key)] for key, _ in expr.branches]
+    keys = [[_qualified_name(type(key)), repr(key)] for key, _ in expr.branches]
     return ["Route", len(expr.branches), keys, expr.default is not None]
 
 

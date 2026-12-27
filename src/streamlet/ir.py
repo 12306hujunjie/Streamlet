@@ -259,6 +259,27 @@ def _validate_exc_types(
             )
 
 
+def _is_explicitly_opted_in(
+    exc: StreamletError, retry_on: tuple[type[Exception], ...]
+) -> bool:
+    return any(
+        exc_type is not StreamletError
+        and issubclass(exc_type, StreamletError)
+        and isinstance(exc, exc_type)
+        for exc_type in retry_on
+    )
+
+
+def _is_leaf_blocked(
+    leaf: BaseException, retry_on: tuple[type[Exception], ...]
+) -> bool:
+    if not isinstance(leaf, Exception) or isinstance(leaf, _HARD_NON_RETRYABLE):
+        return True
+    if isinstance(leaf, StreamletError) and not leaf.retryable:
+        return not _is_explicitly_opted_in(leaf, retry_on)
+    return getattr(leaf, "retryable", None) is False
+
+
 @dataclass(frozen=True, slots=True)
 class RetryPolicy:
     """Declarative retry and capped exponential backoff policy."""
@@ -301,19 +322,7 @@ class RetryPolicy:
         if not isinstance(exc, Exception):
             return False
         leaves = flatten_exception_group(exc)
-        if any(
-            not isinstance(leaf, Exception) or isinstance(leaf, _HARD_NON_RETRYABLE)
-            for leaf in leaves
-        ):
-            return False
-        if isinstance(exc, StreamletError) and not exc.retryable:
-            return any(
-                exc_type is not StreamletError
-                and issubclass(exc_type, StreamletError)
-                and isinstance(exc, exc_type)
-                for exc_type in self.retry_on
-            )
-        if getattr(exc, "retryable", None) is False:
+        if any(_is_leaf_blocked(leaf, self.retry_on) for leaf in leaves):
             return False
         return isinstance(exc, self.retry_on)
 

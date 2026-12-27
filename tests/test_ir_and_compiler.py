@@ -219,9 +219,23 @@ def test_retry_policy_validation_should_retry_and_delay() -> None:
 
     assert p.should_retry(NonRetryErr("x")) is False
 
+    # ExceptionGroup with non-retryable leaves must not be retried unless opted in
+    assert p.should_retry(ExcGroup("eg", [OutputValidationError("o")])) is False
+    assert (
+        p.should_retry(ExcGroup("eg", [ValueError("ok"), OutputValidationError("o")]))
+        is False
+    )
+    assert p.should_retry(ExcGroup("eg", [NonRetryErr("no")])) is False
+    assert (
+        p.should_retry(ExcGroup("eg", [ValueError("ok"), NonRetryErr("no")])) is False
+    )
+    assert p.should_retry(ExcGroup("eg", [ValueError("ok")])) is True
+
     p_out = RetryPolicy(retry_on=(OutputValidationError,))
     assert p_out.should_retry(OutputValidationError("o")) is True
     assert p_out.should_retry(StreamletError("s")) is False
+    p_eg_out = RetryPolicy(retry_on=(Exception, OutputValidationError))
+    assert p_eg_out.should_retry(ExcGroup("eg", [OutputValidationError("o")])) is True
 
     assert 0.0 <= p.compute_delay(1) <= 0.5
     assert 0.0 <= p.compute_delay(10000) <= 0.5

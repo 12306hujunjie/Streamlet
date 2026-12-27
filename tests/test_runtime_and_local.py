@@ -429,7 +429,7 @@ async def test_timeout_and_retry_budgets_exhaustion() -> None:
         await Runtime().aexecute(exceed_flow_in_node, flow_timeout=0.04)
     assert ft_node.value.timeout_seconds == 0.04
 
-    @node(timeout=0.01, retry=RetryPolicy(max_attempts=5, backoff_s=0.0))
+    @node(timeout=0.01, retry=RetryPolicy(max_attempts=20, backoff_s=0.0))
     async def retry_past_flow_deadline() -> int:
         await asyncio.sleep(0.03)
         return 1

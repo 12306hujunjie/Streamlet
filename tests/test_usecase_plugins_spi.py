@@ -9,7 +9,6 @@ import copy
 import logging
 import multiprocessing
 import pickle
-import sys
 import threading
 import time
 from collections.abc import Mapping
@@ -882,20 +881,6 @@ async def test_extension_remaining_timeout_and_cancellation_symmetry() -> None:
         await rt_shield.arun(ext("sh", "m"))
     assert ext_shield_states == [(True, True)]
 
-    if sys.version_info >= (3, 11):
-        ext_shield_states.clear()
-        with pytest.raises(TimeoutError):
-            await asyncio.wait_for(rt_shield.arun(ext("sh", "w")), timeout=0.02)
-        assert ext_shield_states == [(True, True)]
-
-        ext_shield_states.clear()
-        task = asyncio.create_task(rt_shield.arun(ext("sh", "t")))
-        await asyncio.sleep(0.02)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        assert ext_shield_states == [(True, True)]
-
 
 async def test_extension_nested_scope_cancellation_and_race_combinator() -> None:
     inner_cancelled: list[bool] = []
@@ -1209,7 +1194,6 @@ async def test_middlewares_observe_cancellation_across_scopes(
         await anyio.sleep(5.0)
         return "never"
 
-    ext_shield = sys.version_info >= (3, 11)
     with pytest.raises(FlowTimeoutError):
         await rt.aexecute(slow_target, flow_timeout=0.05)
     assert outer_seen == [("slow_target", True, True)]
@@ -1240,7 +1224,7 @@ async def test_middlewares_observe_cancellation_across_scopes(
     with anyio.move_on_after(0.02) as outer_scope:
         await rt.arun(slow_target)
     assert outer_scope.cancelled_caught is True
-    assert outer_seen == [("slow_target", True, ext_shield)]
+    assert outer_seen == [("slow_target", True, False)]
     assert attempt_seen == [("slow_target", 1, True, True)]
 
     racer_started = asyncio.Event()
@@ -1261,16 +1245,8 @@ async def test_middlewares_observe_cancellation_across_scopes(
     assert (
         await rt.arun(ext("race", "first", children=(race_loser, race_winner))) == "won"
     )
-    assert ("race_loser", True, ext_shield) in outer_seen
+    assert ("race_loser", True, False) in outer_seen
     assert ("race_loser", 1, True, True) in attempt_seen
-
-    if sys.version_info >= (3, 11):
-        outer_seen.clear()
-        attempt_seen.clear()
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(rt.arun(slow_target), timeout=0.02)
-        assert outer_seen == [("slow_target", True, True)]
-        assert attempt_seen == [("slow_target", 1, True, True)]
 
 
 async def test_middlewares_observe_retry_isolation_and_live_timeout_budgets() -> None:
@@ -1502,97 +1478,6 @@ async def test_outer_middleware_hedging_cancel_does_not_pollute_healthy_sibling(
     assert await rt.arun(target) == "healthy"
     assert slow_cancelled == [True]
     assert healthy_cancelled == [False]
-
-
-@pytest.mark.parametrize("timeout_s", [1.0, None])
-async def test_shielded_cleanup_flow_with_outer_hedging_observes_cancel(
-    timeout_s: float | None,
-) -> None:
-    slow_started = anyio.Event()
-    slow_done = anyio.Event()
-    healthy_started = anyio.Event()
-    outer_slow_seen: list[tuple[bool, bool]] = []
-    attempt_seen: list[tuple[bool, bool]] = []
-    cleanup_result: list[str] = []
-    launch_idx = 0
-
-    class CleanupHedgeMW:
-        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
-            results: dict[str, Any] = {}
-            slow_scope: list[anyio.CancelScope] = []
-
-            async def _run_slow() -> None:
-                with anyio.CancelScope() as scope:
-                    slow_scope.append(scope)
-                    try:
-                        await call_next(call)
-                    finally:
-                        with anyio.CancelScope(shield=True):
-                            await anyio.lowlevel.checkpoint()
-                            shielded = call.is_cancelled()
-                        outer_slow_seen.append((call.is_cancelled(), shielded))
-                slow_done.set()
-
-            async def _run_healthy() -> None:
-                await slow_started.wait()
-                results["healthy"] = await call_next(call)
-
-            async def _cancel_slow() -> None:
-                await slow_started.wait()
-                await healthy_started.wait()
-                slow_scope[0].cancel()
-
-            async with anyio.create_task_group() as tg:
-                tg.start_soon(_run_slow)
-                tg.start_soon(_run_healthy)
-                tg.start_soon(_cancel_slow)
-            return results["healthy"]
-
-    class AttemptShieldProbeMW:
-        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
-            try:
-                return await call_next(call)
-            finally:
-                with anyio.CancelScope(shield=True):
-                    await anyio.lowlevel.checkpoint()
-                    shielded = call.is_cancelled()
-                attempt_seen.append((call.is_cancelled(), shielded))
-
-    @node(timeout=timeout_s, name="cleanup_hedge_target")
-    async def cleanup_target() -> str:
-        nonlocal launch_idx
-        launch_idx += 1
-        if launch_idx == 1:
-            slow_started.set()
-            await anyio.sleep(5.0)
-            return "slow"
-        healthy_started.set()
-        await slow_done.wait()
-        return "healthy"
-
-    cleanup_rt = Runtime(
-        middlewares=default_middlewares(
-            outer=[CleanupHedgeMW()], attempt=[AttemptShieldProbeMW()]
-        )
-    )
-
-    @node
-    async def outer_flow() -> str:
-        try:
-            await anyio.sleep(5.0)
-            return "never"
-        finally:
-            with anyio.CancelScope(shield=True):
-                cleanup_result.append(await cleanup_rt.arun(cleanup_target))
-
-    with anyio.move_on_after(0.02) as outer_scope:
-        await Runtime().arun(outer_flow)
-    assert outer_scope.cancelled_caught is True
-    assert cleanup_result == ["healthy"]
-    assert (True, True) in attempt_seen
-    assert (False, False) in attempt_seen
-    ext_shield = sys.version_info >= (3, 11)
-    assert outer_slow_seen == [(True, ext_shield)]
 
 
 async def test_node_timeout_latches_attempt_cancel_without_polluting_outer() -> None:

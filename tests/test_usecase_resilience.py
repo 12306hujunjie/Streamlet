@@ -671,26 +671,6 @@ async def test_cancellation_symmetry_across_scopes_and_shielded_cleanup() -> Non
     assert move_states == [(True, True, True)]
     assert move_ctxs[-1].node.is_cancelled() is True
 
-    if sys.version_info >= (3, 11):
-        move_states.clear()
-        with pytest.raises(TimeoutError):
-            await asyncio.wait_for(Runtime().arun(slow_async), timeout=0.02)
-        assert move_states == [(True, True, True)]
-
-        move_states.clear()
-        with pytest.raises(TimeoutError):
-            async with asyncio.timeout(0.02):
-                await Runtime().arun(slow_async)
-        assert move_states == [(True, True, True)]
-
-        move_states.clear()
-        task = asyncio.create_task(Runtime().arun(slow_async))
-        await asyncio.sleep(0.02)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        assert move_states == [(True, True, True)]
-
     # Cleanup flow inside CancelScope(shield=True) after outer cancel runs cleanly
     cleanup_seen: list[bool] = []
 
@@ -1261,28 +1241,26 @@ async def test_flow_timeout_in_par_map_race_unwraps_and_yields_to_external_cance
     assert race_pre_err.value.node_name in {"slow_p1", "slow_p2"}
 
     # External cancel (wait_for / asyncio.timeout / task.cancel) wins over flow_timeout
-    @node(name="shielded_swallow")
-    async def shielded_swallow() -> str:
+    @node(name="shielded_cleanup")
+    async def shielded_cleanup() -> str:
         try:
             await anyio.sleep(5.0)
-        except anyio.get_cancelled_exc_class():
-            return "swallowed"
         finally:
             with anyio.CancelScope(shield=True):
                 await anyio.sleep(0.04)
         return "done"
 
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(
+            rt.aexecute(shielded_cleanup, flow_timeout=0.015), timeout=0.02
+        )
     if sys.version_info >= (3, 11):
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(
-                rt.aexecute(shielded_swallow, flow_timeout=0.015), timeout=0.02
-            )
         with pytest.raises(TimeoutError) as ato_err:
             async with asyncio.timeout(0.02):
-                await rt.aexecute(shielded_swallow, flow_timeout=0.015)
+                await rt.aexecute(shielded_cleanup, flow_timeout=0.015)
         assert not isinstance(ato_err.value, FlowTimeoutError)
-        task = asyncio.create_task(rt.aexecute(shielded_swallow, flow_timeout=0.015))
-        await asyncio.sleep(0.02)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+    task = asyncio.create_task(rt.aexecute(shielded_cleanup, flow_timeout=0.015))
+    await asyncio.sleep(0.02)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task

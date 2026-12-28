@@ -19,7 +19,6 @@ from streamlet._concurrency import (
     _AttemptCancelEvent,
     _build_flow_timeout_error,
     _check_not_cancelled,
-    _has_inner_scope_cancelled,
     _with_cancel_scope,
 )
 from streamlet._primitives import safe_str, validate_bool, validate_positive_finite
@@ -87,18 +86,6 @@ def _resolve_timeout_budget(
     return best_timeout, best_deadline
 
 
-async def _yield_if_externally_cancelled(err: Exception) -> None:
-    flow_ctx = _FLOW_TIMEOUT_CTX.get()
-    if (
-        not isinstance(err, FlowTimeoutError)
-        or flow_ctx is None
-        or flow_ctx.scope is None
-        or not flow_ctx.scope.cancel_called
-        or _has_inner_scope_cancelled(flow_ctx.scope)
-    ):
-        await anyio.lowlevel.checkpoint()
-
-
 async def _raise_timeout_error(
     call: spi.NodeCall,
     attempt_call: spi.NodeCall,
@@ -106,26 +93,11 @@ async def _raise_timeout_error(
     cause: BaseException | None = None,
 ) -> NoReturn:
     err = _build_timeout_error(attempt_call, timeout_s)
-    await _yield_if_externally_cancelled(err)
+    await anyio.lowlevel.checkpoint()
     _latch_cancel_event(call.cancel_event, force=isinstance(err, FlowTimeoutError))
     if cause is None:
         raise err
     raise err from cause
-
-
-def _is_active_flow_timeout(call: spi.NodeCall) -> bool:
-    if call._flow_deadline_mono is None:
-        return False
-    flow_ctx = _FLOW_TIMEOUT_CTX.get()
-    if (
-        flow_ctx is None
-        or flow_ctx.scope is None
-        or not flow_ctx.scope.cancel_called
-        or _has_inner_scope_cancelled(flow_ctx.scope)
-    ):
-        return False
-    flow_ctx.record_node(call.spec.name)
-    return True
 
 
 class TimeoutMiddleware:
@@ -141,41 +113,61 @@ class TimeoutMiddleware:
             expired_call = replace(call, _deadline_mono=effective_deadline)
             reported = call.timeout_s if call.timeout_s is not None else 0.0
             await _raise_timeout_error(call, expired_call, reported)
-        attempt_event = _AttemptCancelEvent(
-            parent=call.cancel_event,
-            scopes=_ACTIVE_CANCEL_SCOPES.get(),
-            per_attempt=True,
+        flow_ctx = _FLOW_TIMEOUT_CTX.get()
+        if (
+            flow_ctx is not None
+            and call._flow_deadline_mono is not None
+            and effective_deadline >= call._flow_deadline_mono
+        ):
+            # LocalRunner._eval_root exclusively owns flow_timeout via its outer
+            # fail_after scope; skip creating a competing inner scope here.
+            return await call_next(call)
+        return await self._run_with_scope(
+            call, call_next, effective_timeout, effective_deadline
         )
-        attempt_call = replace(
-            call,
-            timeout_s=effective_timeout,
-            cancel_event=attempt_event,
-            _deadline_mono=effective_deadline,
-        )
+
+    async def _run_with_scope(
+        self,
+        call: spi.NodeCall,
+        call_next: spi.NextCall,
+        effective_timeout: float,
+        effective_deadline: float,
+    ) -> Any:
+        attempt_call = call
         try:
             with (
                 anyio.fail_after(effective_timeout) as scope,
                 _with_cancel_scope(scope),
             ):
-                attempt_event.attach_scope(scope)
-                result = await call_next(attempt_call)
-        except FlowTimeoutError:
-            attempt_event.set()
-            _latch_cancel_event(call.cancel_event, force=True)
-            raise
+                attempt_event = _AttemptCancelEvent(
+                    parent=call.cancel_event,
+                    scopes=_ACTIVE_CANCEL_SCOPES.get(),
+                    per_attempt=True,
+                )
+                attempt_call = replace(
+                    call,
+                    timeout_s=effective_timeout,
+                    cancel_event=attempt_event,
+                    _deadline_mono=effective_deadline,
+                )
+                try:
+                    result = await call_next(attempt_call)
+                except anyio.get_cancelled_exc_class():
+                    attempt_event.set()
+                    _latch_cancel_event(call.cancel_event)
+                    raise
+                finally:
+                    if scope.cancel_called:
+                        attempt_event.set()
+                    attempt_event.mark_finished()
         except TimeoutError as exc:
+            if isinstance(exc, FlowTimeoutError):
+                _latch_cancel_event(call.cancel_event, force=True)
+                raise
             if not scope.cancelled_caught and not scope.cancel_called:
                 raise
-            attempt_event.set()
             await _raise_timeout_error(call, attempt_call, effective_timeout, exc)
-        except anyio.get_cancelled_exc_class():
-            attempt_event.set()
-            _latch_cancel_event(call.cancel_event, force=_is_active_flow_timeout(call))
-            raise
-        finally:
-            attempt_event.mark_finished()
         if scope.cancel_called:
-            attempt_event.set()
             await _raise_timeout_error(call, attempt_call, effective_timeout)
         return result
 

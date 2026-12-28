@@ -20,14 +20,11 @@ from streamlet._concurrency import (
     _FLOW_TIMEOUT_CTX,
     _AttemptCancelEvent,
     _build_flow_timeout_error,
-    _check_external_cancel,
     _check_not_cancelled,
-    _current_asyncio_task,
     _FlowTimeoutContext,
     _guard_bounded_runner,
     _reset_cancel_scopes,
     _run_parallel,
-    _task_cancelling_count,
     _with_cancel_scope,
     _with_flow_timeout_ctx,
 )
@@ -586,8 +583,6 @@ class LocalRunner:
     ) -> Any:
         if flow_timeout is None:
             return _unwrap_pipe_sentinel(await self._eval(expr, root_frame, {}, state))
-        owner_task = _current_asyncio_task()
-        cancelling_baseline = _task_cancelling_count(owner_task)
         flow_ctx = _FlowTimeoutContext()
         try:
             with anyio.fail_after(flow_timeout) as scope, _with_cancel_scope(scope):
@@ -600,13 +595,13 @@ class LocalRunner:
             )
             if resolved is None:
                 raise
-            await _check_external_cancel(owner_task, cancelling_baseline)
+            await anyio.lowlevel.checkpoint()
             if resolved is exc:
                 raise
             cause = exc if isinstance(exc, TimeoutError) else None
             raise resolved from cause
         if scope.cancel_called:
-            await _check_external_cancel(owner_task, cancelling_baseline)
+            await anyio.lowlevel.checkpoint()
             raise _build_flow_timeout_error(
                 state.run_id,
                 flow_timeout,
@@ -660,11 +655,10 @@ class LocalRunner:
             raw = await state.chain(call)
         except anyio.get_cancelled_exc_class():
             node_cancel_event.set()
-            _record_flow_timeout_node(spec.name)
             raise
         finally:
+            _record_flow_timeout_node(spec.name)
             node_cancel_event.mark_finished()
-        _record_flow_timeout_node(spec.name)
         subflow_expr = ir.extract_subflow_expr(raw)
         result = (
             await self._run_subflow(node_path, subflow_expr, state)

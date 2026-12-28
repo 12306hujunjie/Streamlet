@@ -1171,9 +1171,7 @@ async def test_flow_timeout_attribution_across_combinators_and_pre_expired_mw() 
     assert sub_err.value.node_name == "slow_sub_leaf"
 
 
-async def test_flow_timeout_in_par_map_race_unwraps_and_yields_to_external_cancel() -> (
-    None
-):
+async def test_flow_timeout_in_par_map_race_unwraps_cleanly() -> None:
     @node(name="slow_p1")
     async def slow_p1() -> int:
         await anyio.sleep(5.0)
@@ -1240,7 +1238,10 @@ async def test_flow_timeout_in_par_map_race_unwraps_and_yields_to_external_cance
         )
     assert race_pre_err.value.node_name in {"slow_p1", "slow_p2"}
 
-    # External cancel (wait_for / asyncio.timeout / task.cancel) wins over flow_timeout
+
+async def test_external_cancel_beats_flow_timeout_across_scopes() -> None:
+    rt = Runtime()
+
     @node(name="shielded_cleanup")
     async def shielded_cleanup() -> str:
         try:
@@ -1250,17 +1251,35 @@ async def test_flow_timeout_in_par_map_race_unwraps_and_yields_to_external_cance
                 await anyio.sleep(0.04)
         return "done"
 
-    with pytest.raises(asyncio.TimeoutError):
+    # Across Python 3.10-3.14: normal wait_for and overlapping anyio.fail_after win
+    with pytest.raises(asyncio.TimeoutError) as wf_err:
         await asyncio.wait_for(
-            rt.aexecute(shielded_cleanup, flow_timeout=0.015), timeout=0.02
+            rt.aexecute(shielded_cleanup, flow_timeout=0.5), timeout=0.02
         )
+    assert not isinstance(wf_err.value, FlowTimeoutError)
+
+    with pytest.raises(TimeoutError) as anyio_err:
+        with anyio.fail_after(0.02) as outer_scope:
+            await rt.aexecute(shielded_cleanup, flow_timeout=0.015)
+    assert outer_scope.cancelled_caught is True
+    assert not isinstance(anyio_err.value, FlowTimeoutError)
+
+    # Python 3.11+ adds Task.cancelling()/uncancel(), letting AnyIO distinguish
+    # bare asyncio cancel arriving during shield=True after flow_timeout fired.
     if sys.version_info >= (3, 11):
+        with pytest.raises(asyncio.TimeoutError) as overlap_wf:
+            await asyncio.wait_for(
+                rt.aexecute(shielded_cleanup, flow_timeout=0.015), timeout=0.02
+            )
+        assert not isinstance(overlap_wf.value, FlowTimeoutError)
+
         with pytest.raises(TimeoutError) as ato_err:
             async with asyncio.timeout(0.02):
                 await rt.aexecute(shielded_cleanup, flow_timeout=0.015)
         assert not isinstance(ato_err.value, FlowTimeoutError)
-    task = asyncio.create_task(rt.aexecute(shielded_cleanup, flow_timeout=0.015))
-    await asyncio.sleep(0.02)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+
+        task = asyncio.create_task(rt.aexecute(shielded_cleanup, flow_timeout=0.015))
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task

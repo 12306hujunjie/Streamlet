@@ -238,7 +238,13 @@ def bind_signature(
     *,
     partial: bool = False,
 ) -> inspect.BoundArguments:
-    """Bind ``args``/``kwargs`` to ``signature`` with ``POSITIONAL_ONLY + **kw``."""
+    """Bind ``args``/``kwargs`` to ``signature`` with ``POSITIONAL_ONLY + **kw``.
+
+    Python routes keyword arguments whose name matches an omitted optional
+    ``POSITIONAL_ONLY`` parameter into ``**kwargs``, whereas stdlib
+    ``Signature.bind`` raises ``TypeError``. Separating those keys before
+    binding keeps compile-time and validation binding faithful to runtime calls.
+    """
     bind_fn = signature.bind_partial if partial else signature.bind
     params = tuple(signature.parameters.values())
     var_kw_name = next(

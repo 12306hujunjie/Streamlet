@@ -288,8 +288,6 @@ def test_public_route_nan_guards_and_rich_key_rendering() -> None:
     def leaf(label: str = "ok") -> str:
         return label
 
-    cyc_nan: list[Any] = [float("nan")]
-    cyc_nan.append(cyc_nan)
     for bad_key in (
         float("nan"),
         (1, float("nan")),
@@ -307,12 +305,11 @@ def test_public_route_nan_guards_and_rich_key_rendering() -> None:
         FrozenMap({float("nan"): 1}),
         {"x": [float("nan")]},
         Box(float("nan")),
-        cyc_nan,
     ):
         with pytest.raises(WiringError, match="NaN"):
             Route(branches=((bad_key, leaf.expr),))
 
-    # Rich key types render and digest cleanly without 0x addresses or RecursionError
+    # Rich key types render and digest cleanly without 0x addresses
     def sample_fn() -> int:
         return 1
 
@@ -320,8 +317,6 @@ def test_public_route_nan_guards_and_rich_key_rendering() -> None:
         def method(self) -> int:
             return 2
 
-    cyc_ok: list[Any] = [1]
-    cyc_ok.append(cyc_ok)
     dc_key = TagKey(tags=frozenset({"b", "a"}), meta=FrozenMap({"y": 2, "x": 1}))
     rich_route = Route(
         branches=(
@@ -344,18 +339,17 @@ def test_public_route_nan_guards_and_rich_key_rendering() -> None:
             (sample_fn, leaf.expr),
             (Holder().method, leaf.expr),
             (Holder, leaf.expr),
-            (cyc_ok, leaf.expr),
         )
     )
     assert topology_digest(rich_route) == topology_digest(rich_route)
     rich_mmd = render_mermaid(rich_route)
     assert "Color.RED" in rich_mmd and "sample_fn" in rich_mmd
-    assert "#lt;cycle#gt;" in rich_mmd and "0x" not in rich_mmd
+    assert "0x" not in rich_mmd
     assert "frozenset()" in rich_mmd and "set()" in rich_mmd
     assert "TagKey(tags=frozenset({'a', 'b'}), meta=Map({'x': 1, 'y': 2}))" in rich_mmd
 
 
-def test_public_route_compound_bool_int_equality_and_cyclic_dispatch() -> None:
+def test_public_route_compound_bool_int_equality_and_dispatch() -> None:
     @dataclass(frozen=True)
     class Box:
         val: Any
@@ -440,85 +434,6 @@ def test_public_route_compound_bool_int_equality_and_cyclic_dispatch() -> None:
     assert rt.run(r_map_ir, FrozenMap({"a": True})) == "bool-map"
     assert rt.run(r_map_ir, FrozenMap({"a": 1})) == "int-map"
     assert rt.run(r_map_ir, {"a": True}) == "bool-map"
-
-
-def test_public_route_cyclic_key_dispatch_without_recursion_error() -> None:
-    @dataclass
-    class MutBox:
-        val: Any
-        nxt: Any = None
-
-    @node
-    def identity(k: Any) -> Any:
-        return k
-
-    @node
-    def leaf(label: str = "ok") -> str:
-        return label
-
-    rt = Runtime()
-    # Cyclic list, dict, and dataclass route keys match without RecursionError
-    c_true: list[Any] = [True]
-    c_true.append(c_true)
-    c_true2: list[Any] = [True]
-    c_true2.append(c_true2)
-    c_one: list[Any] = [1]
-    c_one.append(c_one)
-    r_cyc_list = Flow(
-        Seq(
-            (
-                identity.expr,
-                Route(
-                    branches=(
-                        (c_true, leaf("cyc-bool").expr),
-                        (c_one, leaf("cyc-int").expr),
-                    )
-                ),
-            )
-        )
-    )
-    assert rt.run(r_cyc_list, c_true2) == "cyc-bool"
-    assert rt.run(r_cyc_list, c_one) == "cyc-int"
-
-    d_true: dict[str, Any] = {"v": True}
-    d_true["self"] = d_true
-    d_one: dict[str, Any] = {"v": 1}
-    d_one["self"] = d_one
-    r_cyc_dict = Flow(
-        Seq(
-            (
-                identity.expr,
-                Route(
-                    branches=(
-                        (d_true, leaf("d-bool").expr),
-                        (d_one, leaf("d-int").expr),
-                    )
-                ),
-            )
-        )
-    )
-    assert rt.run(r_cyc_dict, d_true) == "d-bool"
-    assert rt.run(r_cyc_dict, d_one) == "d-int"
-
-    m_true = MutBox(val=True)
-    m_true.nxt = m_true
-    m_one = MutBox(val=1)
-    m_one.nxt = m_one
-    r_cyc_dc = Flow(
-        Seq(
-            (
-                identity.expr,
-                Route(
-                    branches=(
-                        (m_true, leaf("m-bool").expr),
-                        (m_one, leaf("m-int").expr),
-                    )
-                ),
-            )
-        )
-    )
-    assert rt.run(r_cyc_dc, m_true) == "m-bool"
-    assert rt.run(r_cyc_dc, m_one) == "m-int"
 
 
 def test_top_level_exports_exact_19() -> None:

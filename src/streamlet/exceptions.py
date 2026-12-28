@@ -19,71 +19,6 @@ __all__ = [
 ]
 
 
-def _collect_slots(cls: type[BaseException]) -> tuple[str, ...]:
-    names: list[str] = []
-    seen: set[str] = set()
-    for base in cls.__mro__:
-        raw_slots = base.__dict__.get("__slots__", ())
-        slot_iter = (raw_slots,) if isinstance(raw_slots, str) else raw_slots
-        stripped = base.__name__.lstrip("_")
-        for slot in slot_iter:
-            if slot in ("__dict__", "__weakref__"):
-                continue
-            attr_name = (
-                f"_{stripped}{slot}"
-                if stripped and slot.startswith("__") and not slot.endswith("__")
-                else slot
-            )
-            if attr_name not in seen:
-                seen.add(attr_name)
-                names.append(attr_name)
-    return tuple(names)
-
-
-def _extract_error_state(
-    exc: BaseException,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    dict_state = dict(getattr(exc, "__dict__", ()))
-    slot_state = {
-        slot: getattr(exc, slot)
-        for slot in _collect_slots(type(exc))
-        if hasattr(exc, slot)
-    }
-    return dict_state, slot_state
-
-
-def _allocate_exception(
-    cls: type[BaseException], args: tuple[Any, ...]
-) -> BaseException:
-    base = next(
-        (
-            b
-            for b in cls.__mro__
-            if b.__module__ == "builtins" and issubclass(b, BaseException)
-        ),
-        BaseException,
-    )
-    inst: BaseException = base.__new__(cls)
-    BaseException.__init__(inst, *args)
-    return inst
-
-
-def _restore_error_state(inst: BaseException, state: Any) -> None:
-    if isinstance(state, dict):
-        dict_state: Mapping[str, Any] = state
-        slot_state: Mapping[str, Any] = {}
-    elif isinstance(state, tuple) and len(state) == 2:
-        raw_dict, raw_slot = state
-        dict_state = raw_dict or {}
-        slot_state = raw_slot or {}
-    else:
-        raise TypeError(f"Unsupported exception state: {type(state).__name__}")
-    if dict_state:
-        inst.__dict__.update(dict_state)
-    for slot, value in slot_state.items():
-        setattr(inst, slot, value)
-
-
 class FlowControlSignal(BaseException):
     """Non-error control-flow signal (e.g. HITL suspend) bypassing Catch/Safe/Retry."""
 
@@ -93,16 +28,6 @@ class FlowControlSignal(BaseException):
         self.step_path = step_path
         self.payload = payload
         super().__init__(message)
-
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (
-            _allocate_exception,
-            (type(self), self.args),
-            _extract_error_state(self),
-        )
-
-    def __setstate__(self, state: Any) -> None:
-        _restore_error_state(self, state)
 
 
 class StreamletError(Exception):
@@ -123,16 +48,6 @@ class StreamletError(Exception):
             self.retryable = retryable
         self.context: dict[str, Any] = dict(context) if context else {}
         super().__init__(message)
-
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (
-            _allocate_exception,
-            (type(self), self.args),
-            _extract_error_state(self),
-        )
-
-    def __setstate__(self, state: Any) -> None:
-        _restore_error_state(self, state)
 
 
 class WiringError(StreamletError):

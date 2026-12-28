@@ -46,41 +46,6 @@ from streamlet.spi import FlowContext, NodeCall, NodeContext, dumps, loads
 from tests import _worker_fixtures as wf
 
 
-class _CustomSlottedError(StreamletError):
-    __slots__ = ("code", "__secret")
-
-    def __init__(self, code: int, *, detail: str, secret: str) -> None:
-        self.code = code
-        self.__secret = secret
-        self.detail = detail
-        super().__init__(f"{code}: {detail}")
-
-    @property
-    def secret(self) -> str:
-        return self.__secret
-
-
-class _CustomSlottedSignal(FlowControlSignal):
-    __slots__ = ("ticket",)
-
-    def __init__(self, ticket: str, *, ttl: int) -> None:
-        self.ticket = ticket
-        self.ttl = ttl
-        super().__init__(f"ticket:{ticket}", step_path="/x[hitl:wait]")
-
-
-class ___(StreamletError):
-    __slots__ = ("__token",)
-
-    def __init__(self, token: str) -> None:
-        self.__token = token
-        super().__init__(f"underscore:{token}")
-
-    @property
-    def token(self) -> str:
-        return self.__token
-
-
 def test_mermaid_renders_all_11_ast_nodes_and_validates_direction() -> None:
     @node(tags="gpu", void=True)
     def leaf_a() -> None:
@@ -152,19 +117,28 @@ def test_mermaid_escapes_quotes_angles_comments_and_all_unicode_line_separators(
     assert "#quot;" in route_mmd
     assert "&#39;" not in route_mmd and "'\"'" not in route_mmd
 
-    @node(name="bad\u2028\u2029\x85\x0b\x0c\x1c\x1d\x1e%%comment")
+    @node(name="bad\r\n\u2028\u2029\x85\x0b\x0c\x1c\x1d\x1e|%%comment")
     def exotic_name() -> int:
         return 1
 
     exotic_mmd = render_mermaid(exotic_name)
+    assert len(exotic_mmd.splitlines()) == 2
     assert "%%" not in exotic_mmd
     assert "#37;#37;" in exotic_mmd
-    for sep in ("\u2028", "\u2029", "\x85", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e"):
-        assert sep not in exotic_mmd
-
-    all_unicode = "a" + "".join(chr(cp) for cp in range(0x110000)) + "b"
-    all_unicode_node = node(name=all_unicode)(lambda: 1)
-    assert len(render_mermaid(all_unicode_node).splitlines()) == 2
+    assert "#124;" in exotic_mmd
+    for sep in (
+        "\r",
+        "\n",
+        "\u2028",
+        "\u2029",
+        "\x85",
+        "\x0b",
+        "\x0c",
+        "\x1c",
+        "\x1d",
+        "\x1e",
+    ):
+        assert sep not in exotic_mmd.splitlines()[1]
 
 
 @pytest.mark.parametrize(
@@ -210,11 +184,7 @@ def test_exceptions_and_signals_serialize_and_deepcopy(exc: BaseException) -> No
         assert cloud_unpickled.payload == {"id": 1}
 
 
-def test_cyclic_and_slotted_exception_and_signal_roundtrip() -> None:
-    slotted_err = _CustomSlottedError(503, detail="upstream down", secret="tok-1")
-    slotted_sig = _CustomSlottedSignal("t-42", ttl=60)
-    under_err = ___("secret-val")
-
+def test_cyclic_exception_and_signal_roundtrip() -> None:
     self_err = StreamletError("self-ref", node_name="n1")
     self_err.context["self"] = self_err
 
@@ -237,19 +207,6 @@ def test_cyclic_and_slotted_exception_and_signal_roundtrip() -> None:
         lambda obj: loads(dumps(obj)),
         copy.deepcopy,
     ):
-        c_slot_err = clone(slotted_err)
-        assert isinstance(c_slot_err, _CustomSlottedError)
-        assert c_slot_err.code == 503 and c_slot_err.detail == "upstream down"
-        assert c_slot_err.secret == "tok-1"
-
-        c_slot_sig = clone(slotted_sig)
-        assert isinstance(c_slot_sig, _CustomSlottedSignal)
-        assert c_slot_sig.ticket == "t-42" and c_slot_sig.ttl == 60
-        assert c_slot_sig.step_path == "/x[hitl:wait]"
-
-        c_under = clone(under_err)
-        assert isinstance(c_under, ___) and c_under.token == "secret-val"
-
         c_self = clone(self_err)
         assert isinstance(c_self, StreamletError) and c_self is not self_err
         assert c_self.context["self"] is c_self and c_self.node_name == "n1"

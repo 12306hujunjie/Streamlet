@@ -188,6 +188,11 @@ def _reconstruct_node_spec_by_ref(
 
 
 def _importable_node_ref(fn: Callable[..., Any]) -> tuple[str, str] | None:
+    # Top-level @node replaces the module attribute with a Node wrapper rather
+    # than the raw function, so plain pickle/cloudpickle cannot look up fn by
+    # name. Verify the live module attribute's .spec.fn is still this exact
+    # function before serializing by reference; closures, lambdas, __main__,
+    # and shadowed/redefined functions safely fall back to by-value pickling.
     if not inspect.isfunction(fn):
         return None
     module = getattr(fn, "__module__", None)
@@ -250,6 +255,9 @@ class NodeSpec:
         object.__setattr__(self, "meta", _freeze_ir_mapping(self.meta))
 
     def __reduce__(self) -> tuple[Any, ...]:
+        # Serialize importable @node functions by (module, qualname) reference
+        # to keep function identity across workers; fall back to by-value for
+        # dynamic callables (closures, lambdas, __main__, redefined symbols).
         ref = _importable_node_ref(self.fn)
         if ref is not None:
             module, qualname = ref

@@ -718,6 +718,7 @@ class RetryPolicy:
   - 单个节点跳过：`@node(metadata={"validate": False})`；
   - 只校验入参、不校验出参：`PydanticValidationMiddleware(validate_outputs=False)`；
   - 动态重定义类型后清空校验缓存：`streamlet.validation.clear_validation_cache()`。
+- **校验边界与自定义对象容器**：运行时校验完全遵循 Pydantic v2 公开 `TypeAdapter` 契约；超出原生 `TypeAdapter` 支持范围的注解（如 `typing.Self`、含任意自定义对象字段的裸 `dataclass`/`TypedDict`，或无法解析的局部前向引用）会安全跳过校验而不中断执行；需要严格校验自定义对象容器时，请使用 `BaseModel`（配置 `model_config = ConfigDict(arbitrary_types_allowed=True)`）或为 `dataclass`/`TypedDict` 声明 `__pydantic_config__ = ConfigDict(arbitrary_types_allowed=True)`。
 
 ### 4.3 内置中间件速查
 

@@ -532,6 +532,8 @@ def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
 
     assert identity.discard_output is False
     assert identity.metadata == FrozenMap({"tier": "fast"})
+    assert not hasattr(identity, "__dict__")
+    assert not hasattr(identity >> identity, "__dict__")
 
     plain_call = NodeCall("r", "f", "/@id", identity.spec, args=(1,))
     assert plain_call.remaining_timeout() is None

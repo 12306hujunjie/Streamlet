@@ -1,18 +1,18 @@
 # Streamlet
 
-[![Tests](https://github.com/12306hujunjie/Streamlet/actions/workflows/test.yml/badge.svg)](https://github.com/12306hujunjie/Streamlet/actions/workflows/test.yml) [![codecov](https://codecov.io/gh/12306hujunjie/Streamlet/branch/main/graph/badge.svg)](https://codecov.io/gh/12306hujunjie/Streamlet) [![PyPI](https://img.shields.io/pypi/v/streamlet-py.svg)](https://pypi.org/project/streamlet-py/) [![Python](https://img.shields.io/pypi/pyversions/streamlet-py.svg)](https://pypi.org/project/streamlet-py/) [![License](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/12306hujunjie/Streamlet/blob/main/LICENSE)
+[![Tests](https://github.com/12306hujunjie/Streamlet/actions/workflows/test.yml/badge.svg)](https://github.com/12306hujunjie/Streamlet/actions/workflows/test.yml) [![codecov](https://codecov.io/gh/12306hujunjie/Streamlet/branch/main/graph/badge.svg)](https://codecov.io/gh/12306hujunjie/Streamlet) [![PyPI](https://img.shields.io/pypi/v/streamlet-py.svg)](https://pypi.org/project/streamlet-py/) [![Python](https://img.shields.io/pypi/pyversions/streamlet-py.svg)](https://pypi.org/project/streamlet-py/) [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-**用自然 Python 表达式编排工作流，本地脚本开箱即跑，按需平滑扩展到并发集群。**
+**通用 Python 并发韧性流水线**——把普通 `def` / `async def` 函数拼成流程，自动接管同步/异步混排、并发限流、超时重试、Pydantic 输入输出校验与故障隔离。
 
-在 Python 里写多步数据处理、自动化脚本或 AI Agent 流水线时，手写胶水代码很快就会被并发控制、超时重试、异常兜底和参数校验淹没；而直接引入 Airflow、Temporal 这类重型调度平台，开发和部署成本又太高。Streamlet 让你直接用 `@node` 和 `>>`、`[...]`、`{...}`、`|` 把普通函数拼成清晰可读的工作流——零服务依赖即可在本地运行，随着业务增长，同一份流程定义还能通过插件无缝接入多进程、GPU Worker 或外部编排系统。
+写数据处理脚本、接口聚合或 AI Agent 流水线时，业务本身往往只有几十行函数，真正把代码写乱的是到处重复的并发限流、重试循环、超时取消、异常兜底和入参出参校验。Streamlet 让你直接用 `@node` 和几个直观组合函数把普通函数拼成流程，本地零服务依赖即可开箱运行，需要接入追踪日志、结果缓存或自定义执行器时也能按需扩展。
 
 ## 核心特色
 
-- **表达式即工作流**：用 `>>` 串联、`par()` / `[a, b]` 并行、`each()` / `[fn, ...]` 批量并发、`route()` / `{k: b}` 条件路由、`|` 异常兜底、`loop` 循环与 `named` 引用上游中间结果，流程结构一眼看清。
-- **同步与异步无缝混排**：`def` 与 `async def` 节点随意混用，内置并发限流、单次超时、整流超时与指数退避重试，不再手写 `asyncio.Semaphore` 和重试循环。
-- **开箱即用的 Pydantic 校验与输出自愈**：直接根据函数的类型注解自动转换和校验入参/出参；配合 `RetryPolicy`，当大模型返回格式不对时自动触发自愈重试。
-- **保持普通 Python 函数体验**：被 `@node` 装饰的函数保留完整类型提示，通过 `.fn` 随时独立单测；任意流程调用 `flow.to_mermaid()` 一行导出 Mermaid 流程图。
-- **同一份流定义，平滑插拔扩展**：本地默认直接跑；需要时无需改业务流程，通过插件即可切换多进程/GPU 执行器、接入链路追踪、缓存断点，或自定义人工审批等扩展语法。
+- **函数直接拼成流程**：用 `>>` 串联、`parallel()` / `[a, b]` 并行、`each()` / `[fn, ...]` 批量并发限流、`route()` / `{k: b}` 条件分支、`|` 异常兜底、`loop()` 循环，以及 `alias()` + `.output` 跨步引用前面步骤的结果。
+- **同步与异步无缝混排**：`def` 与 `async def` 函数随意混用，内置并发上限、单步超时、整条流程超时与指数退避重试，不再手写信号量和重试样板代码。
+- **开箱即用的 Pydantic 校验与输出自愈**：直接根据函数类型注解自动校验和转换输入输出；配合 `RetryPolicy`，当模型返回格式不合法时自动重试直到输出合格。
+- **保留普通 Python 函数体验**：被 `@node` 装饰的函数保留完整类型提示，通过 `.fn` 随时独立做单元测试。
+- **按需扩展，不改业务代码**：本地直接运行；需要时通过中间件或执行器插件即可挂载追踪日志、缓存断点、多进程/GPU 派发或人工审批等自定义步骤。
 
 ## 30 秒快速开始
 
@@ -24,10 +24,10 @@ uv add streamlet-py
 pip install streamlet-py
 ```
 
-写下你的第一个工作流——同步函数和异步函数可以直接混排，既能用 `.run()` 同步执行，也能在异步环境中用 `await .arun()` 执行：
+写下你的第一条流水线——同步函数和异步函数可以直接混排，既能 `.run()` 同步运行，也能在异步环境里 `await .arun()` 运行：
 
 ```python
-import asyncio
+import anyio
 from streamlet import node
 
 
@@ -38,7 +38,7 @@ def clean(text: str) -> str:
 
 @node
 async def count_words(text: str) -> dict[str, int]:
-    await asyncio.sleep(0)
+    await anyio.sleep(0)
     words = text.split()
     return {"chars": len(text), "words": len(words)}
 
@@ -49,17 +49,17 @@ pipeline = clean >> count_words
 assert pipeline.run("  Hello Streamlet  ") == {"chars": 15, "words": 2}
 
 # 异步运行
-assert asyncio.run(pipeline.arun("  Fast & Clean  ")) == {"chars": 12, "words": 3}
+assert anyio.run(pipeline.arun, "  Fast & Clean  ") == {"chars": 12, "words": 3}
 ```
 
-## 常用功能直观速览
+## 日常高频场景速览
 
-### 1. 串联、并行扇出与批量并发限流
+### 1. 串联、并行与批量并发限流
 
-用 `par(a, b)` / `[a, b]` 同时跑多个分支（结果按精确必填元数自动解包传给多参下游），用 `each(item_fn, concurrency=...)`（或简写 `[item_fn, ...]`）对列表元素并发批处理，并可按单步 `concurrency` 或 `Runtime(concurrency=...)` 控制最大并发数。强类型或需要独立配置（如步骤级 `concurrency`、入口绑参、独立运行）时优先使用 `par` / `each` / `route`；简单内联管道可使用 `[...]` / `>> {...}` 简写，且路由字典 `{...}` 仅支持放在 `>>` 右侧：
+用 `parallel(a, b)`（或内联简写 `[a, b]`）同时跑多个分支：当下游必填参数个数刚好等于并行分支数时，Streamlet 会自动把结果拆开传给下游；用 `each(step, concurrency=...)`（或简写 `[step, ...]`）对列表里的每条数据并发处理并控制并发上限：
 
 ```python
-from streamlet import Runtime, each, node
+from streamlet import Runtime, each, node, parallel
 
 
 @node
@@ -82,11 +82,11 @@ def batch_ids() -> list[int]:
     return [1, 2, 3, 4]
 
 
-# 静态并行：fetch_profile 和 fetch_score 并发执行，结果自动解包传给 merge
-user_flow = [fetch_profile, fetch_score] >> merge
+# 并行执行两个分支，结果自动拆开传给 merge(name, score)
+user_flow = parallel(fetch_profile, fetch_score) >> merge
 assert user_flow.run(7) == "user-7:70"
 
-# 批量并发：一等组合子 each() 支持步骤级 concurrency 限流与独立运行
+# 对列表中的每条数据并发执行，最多同时跑 2 个
 batch_flow = batch_ids >> each(user_flow, concurrency=2)
 assert batch_flow.run() == [
     "user-1:10",
@@ -95,7 +95,7 @@ assert batch_flow.run() == [
     "user-4:40",
 ]
 
-# 亦保留 [step, ...] 简写配合 Runtime(concurrency=...) 统一限流
+# 也可以用简写 [step, ...] 配合 Runtime(concurrency=...) 统一限流
 assert Runtime(concurrency=2).run(batch_ids >> [user_flow, ...]) == [
     "user-1:10",
     "user-2:20",
@@ -104,12 +104,12 @@ assert Runtime(concurrency=2).run(batch_ids >> [user_flow, ...]) == [
 ]
 ```
 
-### 2. 条件路由与上游中间结果引用
+### 2. 条件分支与跨步引用上游结果
 
-用 `route({key: branch}, default=...)`（或简写 `{key: branch, ...: default}`）根据上游返回值做分支路由；需要跨步骤复用较早节点的输出时，用 `named()` 命名并通过 `.out` 显式绑定：
+用 `route({key: branch}, default=...)` 按上一步返回值走不同分支；如果后面步骤还要用到前面某一步的结果，用 `alias()` 给步骤起个别名，再用 `.output` 直接传参即可：
 
 ```python
-from streamlet import named, node, route
+from streamlet import alias, node, route
 
 
 @node
@@ -132,31 +132,31 @@ def std_channel(user: dict[str, str]) -> str:
     return f"normal:{user['id']}"
 
 
-loaded = named("user", load_user)
+loaded = alias("user", load_user)
 route_flow = (
     loaded
     >> classify
     >> route(
-        {"vip": vip_channel(user=loaded.out)},
-        default=std_channel(user=loaded.out),
+        {"vip": vip_channel(user=loaded.output)},
+        default=std_channel(user=loaded.output),
     )
 )
 assert route_flow.run("v-01") == "priority:v-01"
 assert route_flow.run("u-99") == "normal:u-99"
 ```
 
-### 3. 容错兜底、安全包装 `safe()`、重试与超时
+### 3. 故障隔离 `safe()`、异常兜底、重试与超时
 
-用 `@node(retry=..., timeout=...)` 声明重试和单次超时；用 `|` 指定异常兜底（支持按异常类型分派并通过 `Error` 拿到错误详情）；批处理中用 `safe()` 隔离单条失败，避免一处报错拖垮整批任务：
+用 `@node(retry=..., timeout=...)` 给不稳定接口加重试和超时；用 `|` 指定异常兜底并用 `CAUGHT_ERROR` 拿到出错详情；在批量处理中用 `safe()` 把单条失败包成 `Result`，避免一条报错拖垮整批任务：
 
 ```python
-from streamlet import Error, ErrorRecord, Result, RetryPolicy, node, safe
+from streamlet import CAUGHT_ERROR, ErrorRecord, Result, RetryPolicy, node, safe
 
 attempts = 0
 
 
 @node(
-    retry=RetryPolicy(max_attempts=3, backoff_s=0.0),
+    retry=RetryPolicy(max_attempts=3, delay_seconds=0.0),
     timeout=1.0,
 )
 def flaky_api(x: int) -> int:
@@ -180,9 +180,12 @@ def fallback(x: int, err: ErrorRecord) -> str:
 
 
 assert flaky_api.run(5) == 10
-assert (parse_positive | {ValueError: fallback(err=Error)}).run(-3) == "fallback(-3):True"
+assert (
+    (parse_positive | {ValueError: fallback(err=CAUGHT_ERROR)}).run(-3)
+    == "fallback(-3):True"
+)
 
-# safe() 将成功/失败都封装为 Result，不会中断整个批处理
+# safe() 把成功或失败都包装成 Result，不会中断整批执行
 results: list[Result[int]] = [
     safe(parse_positive).run(-1),
     safe(parse_positive).run(4),
@@ -190,44 +193,13 @@ results: list[Result[int]] = [
 assert not results[0].ok and results[1].unwrap() == 40
 ```
 
-### 4. 循环迭代与动态子流
+### 4. Pydantic 校验与输出自愈重试
 
-用 `loop(step, until=..., max_steps=...)` 或 `step * n` 做有界循环；如果流程下一步需要在运行时动态决定（例如 AI Agent 现场规划任务），节点直接返回一个新的 `Flow` 即可自动衔接执行：
-
-```python
-from streamlet import Flow, loop, node
-
-
-@node
-def improve(score: int) -> int:
-    return score + 25
-
-
-# 循环直到满足条件（最多 10 轮）
-assert loop(improve, until=lambda s: s >= 80, max_steps=10).run(10) == 85
-assert (improve * 3).run(0) == 75
-
-
-@node
-def notify(msg: str) -> str:
-    return f"sent:{msg}"
-
-
-@node
-def dynamic_plan(urgent: bool) -> Flow[str]:
-    # 运行时动态决定返回的后续子流
-    tag = "SMS" if urgent else "EMAIL"
-    return notify(msg=f"[{tag}] done")
-
-
-assert dynamic_plan.run(True) == "sent:[SMS] done"
-```
-
-### 5. Pydantic 自动校验与 LLM 输出自愈重试
-
-直接给节点写 Pydantic 模型和类型注解，Streamlet 会自动把 `dict` / 字符串安全转换成目标类型；当模型输出格式不合格触发 `OutputValidationError` 时，配上 `RetryPolicy` 即可自动重试自愈：
+直接给节点写上 Pydantic 模型和类型注解，Streamlet 会自动校验并转换输入输出；当模型或外部接口返回脏数据触发 `OutputValidationError` 时，在 `RetryPolicy` 中声明重试该异常即可自动重跑自愈：
 
 ```python
+from typing import Any
+
 from pydantic import BaseModel
 
 from streamlet import OutputValidationError, RetryPolicy, node
@@ -244,17 +216,20 @@ calls = 0
 @node(
     retry=RetryPolicy(
         max_attempts=3,
-        backoff_s=0.0,
+        delay_seconds=0.0,
         retry_on=(OutputValidationError,),
     )
 )
 def extract_summary(raw_text: str) -> Summary:
     global calls
     calls += 1
+    payload: Any
     if calls == 1:
-        # 模拟第一次 LLM 返回了无法转成 int 的脏数据
-        return {"title": raw_text, "score": "not-a-number"}  # type: ignore[return-value]
-    return {"title": raw_text, "score": "95"}  # type: ignore[return-value]
+        # 模拟第一次返回了无法转成 int 的脏数据
+        payload = {"title": raw_text, "score": "not-a-number"}
+    else:
+        payload = {"title": raw_text, "score": "95"}
+    return payload  # type: ignore[no-any-return]
 
 
 res = extract_summary.run("Quarterly Report")
@@ -262,47 +237,91 @@ assert isinstance(res, Summary) and res.score == 95
 assert calls == 2
 ```
 
-### 6. 一行生成 Mermaid 流程图
+### 5. 循环迭代与动态子流
 
-任何编排好的流程都可以直接导出为标准 Mermaid 流程图，贴到 Markdown、文档站或 PR 描述里就能渲染：
+用 `loop(step, until=..., max_steps=...)` 或 `step * n` 做有上限的循环；如果下一步流程要在运行时临时决定（例如 Agent 按条件规划后续步骤），节点直接返回一个新的 `Flow` 即可自动衔接执行：
 
 ```python
-from streamlet import node
+from streamlet import Flow, loop, node
 
 
 @node
-def load(x: int) -> int:
-    return x
+def improve(score: int) -> int:
+    return score + 25
+
+
+# 循环直到分数达到 80（最多 10 轮）
+assert loop(improve, until=lambda s: s >= 80, max_steps=10).run(10) == 85
+assert (improve * 3).run(0) == 75
 
 
 @node
-def check_a(x: int) -> int:
-    return x + 1
+def notify(msg: str) -> str:
+    return f"sent:{msg}"
 
 
 @node
-def check_b(x: int) -> int:
-    return x * 2
+def dynamic_plan(urgent: bool) -> Flow[str]:
+    tag = "SMS" if urgent else "EMAIL"
+    return notify(msg=f"[{tag}] done")
 
 
-@node
-def finish(a: int, b: int) -> int:
-    return a + b
-
-
-diagram = (load >> [check_a, check_b] >> finish).to_mermaid()
-assert diagram.startswith("flowchart LR")
-assert "check_a" in diagram and "check_b" in diagram
+assert dynamic_plan.run(True) == "sent:[SMS] done"
 ```
 
-## 完整场景示例：订单风控与批量履约流水线
+### 6. 运行时配置、覆盖与自定义中间件
 
-下面用一个完整示例串起真实业务场景：接收原始订单字典自动做 Pydantic 校验 -> 并行计算风控分和 VIP 资格 -> 按规则分流审批 -> 并发履约每个商品并容错汇总：
+用 `Runtime` 统一注入共享资源、并发上限与中间件，用 `rt.override(...)` 派生不同环境配置，用 `rt.run_with(...)` 传入 `run_id`、`metadata` 或整条流程超时 `flow_timeout`：
+
+```python
+from typing import Any
+
+from streamlet import Runtime, current_context, node
+from streamlet.plugins import NextCall, NodeCall
+from streamlet.runner import default_middlewares
+
+trace: list[str] = []
+
+
+class TraceMiddleware:
+    async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+        trace.append(f"{call.run_id}:{call.spec.name}")
+        return await call_next(call)
+
+
+@node
+def format_order(order_id: str) -> str:
+    ctx = current_context()
+    prefix = str(ctx.resource("prefix"))
+    env = str(ctx.metadata.get("env", "dev"))
+    return f"{env}:{prefix}:{order_id}"
+
+
+base_rt = Runtime(
+    resources={"prefix": "DEV"},
+    middlewares=default_middlewares(before_retry=[TraceMiddleware()]),
+)
+prod_rt = base_rt.override(resources={"prefix": "PROD"})
+
+out = prod_rt.run_with(
+    format_order,
+    args=("ORD-7",),
+    run_id="req-1",
+    metadata={"env": "prod"},
+    flow_timeout=5.0,
+)
+assert out == "prod:PROD:ORD-7"
+assert trace == ["req-1:format_order"]
+```
+
+## 完整示例：订单风控与批量履约流水线
+
+下面用一个完整示例串起常见业务流程：接收原始订单字典做 Pydantic 校验 → 并行计算风控分与 VIP 资格 → 按规则分流审批 → 并发履约每个商品并隔离单件缺货错误：
 
 ```python
 from pydantic import BaseModel
 
-from streamlet import Result, Runtime, named, node, safe
+from streamlet import Result, Runtime, alias, each, node, parallel, route, safe
 
 
 class Order(BaseModel):
@@ -358,25 +377,32 @@ def reject_order(order: Order) -> dict[str, object]:
     return {"order_id": order.order_id, "status": "manual_review"}
 
 
-parsed = named("order", parse_order)
+parsed = alias("order", parse_order)
 order_pipeline = (
     parsed
-    >> [risk_score, check_vip]
-    >> decide(order=parsed.out)
-    >> {
-        "approve": (
-            extract_items(order=parsed.out)
-            >> [safe(fulfill_item), ...]
-            >> build_receipt(order=parsed.out)
-        ),
-        ...: reject_order(order=parsed.out),
-    }
+    >> parallel(risk_score, check_vip)
+    >> decide(order=parsed.output)
+    >> route(
+        {
+            "approve": (
+                extract_items(order=parsed.output)
+                >> each(safe(fulfill_item), concurrency=4)
+                >> build_receipt(order=parsed.output)
+            ),
+        },
+        default=reject_order(order=parsed.output),
+    )
 )
 
 rt = Runtime(concurrency=4)
 assert rt.run(
     order_pipeline,
-    {"order_id": "ORD-1", "amount": "1200", "items": ["SKU-1", "OOS-2", "SKU-3"], "vip": True},
+    {
+        "order_id": "ORD-1",
+        "amount": "1200",
+        "items": ["SKU-1", "OOS-2", "SKU-3"],
+        "vip": True,
+    },
 ) == {
     "order_id": "ORD-1",
     "shipped": ["shipped:SKU-1", "shipped:SKU-3"],
@@ -390,9 +416,9 @@ assert rt.run(
 
 ## 文档导航
 
-- **[API 参考手册](https://github.com/12306hujunjie/Streamlet/blob/main/docs/API%E5%8F%82%E8%80%83.md)**：全部功能与参数速查——`@node`、全套流程编排语法、`Runtime` 与运行期上下文、重试/超时/校验、完整异常表。
-- **[插件开发指南](https://github.com/12306hujunjie/Streamlet/blob/main/docs/%E6%8F%92%E4%BB%B6%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97.md)**：手把手编写中间件（追踪/缓存）、自定义执行器（多进程/GPU 标签路由）、自定义整图运行器、导出器与人工审批等扩展语法。
-- **[核心架构设计文档](https://github.com/12306hujunjie/Streamlet/blob/main/docs/%E6%A0%B8%E5%BF%83%E6%9E%B6%E6%9E%84%E8%AE%BE%E8%AE%A1%E6%96%87%E6%A1%A3.md)**：底层 IR、静态编译原理与微内核设计契约（供框架贡献者与深度定制者查阅）。
+- **[API 参考手册](docs/API参考.md)**：全部 20 个顶层导出与日常接口速查——`@node`、流程编排、`Runtime` 与上下文、重试/超时/校验、完整异常表。
+- **[插件开发指南](docs/插件开发指南.md)**：手把手编写中间件（追踪/缓存）、自定义执行器（多进程/GPU 标签路由）、整图运行器与自定义流程步骤。
+- **[核心架构设计文档](docs/核心架构设计文档.md)**：13 模块分层结构、代码阅读顺序规范、统一领域语言与并发/超时内部设计（供维护者与深度定制者查阅）。
 
 ## 本地开发与测试
 
@@ -404,4 +430,4 @@ uv run --frozen ruff check src/ tests/ && uv run --frozen mypy src/streamlet/ te
 
 ## 许可证
 
-MIT — 详见 [LICENSE](https://github.com/12306hujunjie/Streamlet/blob/main/LICENSE)。
+MIT — 详见 [LICENSE](LICENSE)。

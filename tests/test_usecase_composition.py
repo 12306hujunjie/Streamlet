@@ -314,9 +314,12 @@ def test_each_combinator_composition_empty_and_input_validation() -> None:
     assert (each(inc) | fallback_zero).run("not-a-list") == 0
     assert each(inc, concurrency=2).compile()
 
-    for invalid in (None, "abc", b"bytes", bytearray(b"x"), {"a": 1}, 42):
-        with pytest.raises(InputValidationError, match="iterable"):
-            each(inc).run(invalid)
+    for invalid_scalar in (None, 42):
+        with pytest.raises(InputValidationError, match="requires an iterable"):
+            each(inc).run(invalid_scalar)
+    for rejected_container in ("abc", b"bytes", bytearray(b"x"), {"a": 1}):
+        with pytest.raises(InputValidationError, match="rejects str/bytes/Mapping"):
+            each(inc).run(rejected_container)
 
     with pytest.raises(FlowDefinitionError, match="expects exactly 1 positional"):
         each(inc).run(1, 2)
@@ -439,7 +442,9 @@ def test_lexical_out_scoping_reuse_ambiguity_and_void_rejections() -> None:
         (sub >> sub).compile()
     with pytest.raises(FlowDefinitionError, match="Ambiguous .output"):
         (parallel(add_one, add_one) >> join_ref(ref=add_one.output)).compile()
-    with pytest.raises(FlowDefinitionError, match="outside current lexical scope"):
+    with pytest.raises(
+        FlowDefinitionError, match="has not run yet or belongs to a different branch"
+    ):
         (safe(add_one) >> join_ref(ref=add_one.output)).compile()
 
     for bad_void_expr in (
@@ -463,7 +468,10 @@ def test_lexical_out_scoping_reuse_ambiguity_and_void_rejections() -> None:
         alias("empty_loop", loop(void_fn, max_steps=2)),
         (add_one >> void_fn)(1),
     ):
-        with pytest.raises(FlowDefinitionError, match="outside current lexical scope"):
+        with pytest.raises(
+            FlowDefinitionError,
+            match="has not run yet or belongs to a different branch",
+        ):
             (empty_named >> consumer(x=empty_named.output)).compile()
 
     bound_empty_seq = (add_one >> void_fn)(1)
@@ -585,7 +593,7 @@ def test_maybe_empty_pipe_propagation_across_route_catch_and_loop() -> None:
     mixed_route = pick >> {"v": void_branch, "r": real_branch}
     mixed_catch = fail_or_real | void_fallback
     for mixed in (mixed_route, mixed_catch):
-        with pytest.raises(FlowDefinitionError, match="may be empty"):
+        with pytest.raises(FlowDefinitionError, match="may produce no output"):
             (mixed >> required_consumer).compile()
         with pytest.raises(FlowDefinitionError, match=r"each\(\) requires"):
             (mixed >> [optional_consumer, ...]).compile()
@@ -612,7 +620,7 @@ def test_maybe_empty_pipe_propagation_across_route_catch_and_loop() -> None:
     assert rt.run(mixed_catch >> optional_consumer, False) == "DEF"
     assert rt.run(mixed_catch >> optional_consumer, True) == "real"
 
-    with pytest.raises(FlowDefinitionError, match="may be empty"):
+    with pytest.raises(FlowDefinitionError, match="may produce no output"):
         loop(mixed_route, max_steps=2).compile()
     with pytest.raises(FlowDefinitionError, match=r"each\(\) requires"):
         loop(
@@ -693,7 +701,7 @@ def test_par_strict_unpacking_preserves_optional_defaults() -> None:
         in (parallel(inc, dbl) >> merge).compile().pipe_modes.values()
     )
     assert rt.run(parallel(inc, dbl) >> merge, 3) == (4, 6, "ok")
-    with pytest.raises(FlowDefinitionError, match=r"rejects parallel\(3\)"):
+    with pytest.raises(FlowDefinitionError, match=r"cannot accept parallel\(3\)"):
         (parallel(inc, dbl, sqr) >> merge).compile()
 
     assert (
@@ -760,7 +768,7 @@ def test_route_and_catch_par_arity_merging() -> None:
     assert rt.run(same_par_route, "b") == 22
 
     hetero_route = pick >> {"a": parallel(inc, dbl), "b": parallel(inc, dbl, sqr)}
-    with pytest.raises(FlowDefinitionError, match="single pipe"):
+    with pytest.raises(FlowDefinitionError, match="upstream produces a single value"):
         (hetero_route >> merge_two).compile()
     assert rt.run(hetero_route >> accept_tuple, "a") == (2, 2)
     assert rt.run(hetero_route >> accept_tuple, "b") == (2, 2, 1)
@@ -773,7 +781,7 @@ def test_route_and_catch_par_arity_merging() -> None:
     assert rt.run(same_par_catch, -1) == -20
 
     hetero_catch = parallel(maybe_fail, dbl) | parallel(inc, dbl, sqr)
-    with pytest.raises(FlowDefinitionError, match="single pipe"):
+    with pytest.raises(FlowDefinitionError, match="upstream produces a single value"):
         (hetero_catch >> merge_two).compile()
     assert rt.run(hetero_catch >> accept_tuple, -1) == (0, -2, 1)
 
@@ -891,7 +899,7 @@ def test_entry_par_discards_args_while_direct_and_safe_reject_extra_args() -> No
     assert rt.run(parallel(inc, health), 5) == (6, "ok")
     assert rt.run(parallel(inc, fb_ab(a=1)), 5) == (6, (1, 0))
 
-    with pytest.raises(InputValidationError, match="Binding failed"):
+    with pytest.raises(InputValidationError, match="Invalid arguments for node"):
         rt.run(fb_zero, 5)
     safe_bad = rt.run(safe(fb_zero), 5)
     assert not safe_bad.ok and safe_bad.error is not None
@@ -920,7 +928,7 @@ def test_positional_only_with_var_kwargs_wiring() -> None:
     rt = Runtime()
     assert rt.run(inc >> posonly_kw(x=99), 1) == (2, {"x": 99})
     assert rt.run(parallel(inc, inc) >> posonly_pair_kw(x=99), 1) == (2, 2, {"x": 99})
-    with pytest.raises(FlowDefinitionError, match="Invalid binding"):
+    with pytest.raises(FlowDefinitionError, match="Invalid arguments for node"):
         (inc >> posonly_no_kw(x=99)).compile()
 
 
@@ -1009,29 +1017,38 @@ def test_compiler_static_wiring_guards_and_compiled_metadata() -> None:
 
     with pytest.raises(FlowDefinitionError, match="keyword-only"):
         (one_arg >> need_kw).compile()
-    with pytest.raises(FlowDefinitionError, match="blocked by kwarg"):
+    with pytest.raises(
+        FlowDefinitionError,
+        match="cannot receive upstream input for 'b' because an earlier parameter",
+    ):
         (one_arg >> two_pos(a=1)).compile()
-    with pytest.raises(FlowDefinitionError, match="Invalid binding"):
+    with pytest.raises(FlowDefinitionError, match="Invalid arguments for node"):
         one_arg(unknown_kw=1).compile()
     with pytest.raises(FlowDefinitionError, match="Duplicate keyword"):
         two_pos(a=1)(a=2).compile()
-    with pytest.raises(FlowDefinitionError, match="empty pipe"):
+    with pytest.raises(FlowDefinitionError, match="has no upstream output"):
         (void_step >> one_arg).compile()
     with pytest.raises(FlowDefinitionError, match=r"each\(\) requires"):
         (void_step >> [one_arg, ...]).compile()
     with pytest.raises(FlowDefinitionError, match=r"route\(\) requires"):
         (void_step >> {1: one_arg}).compile()
-    with pytest.raises(FlowDefinitionError, match="Cannot bind arguments"):
+    with pytest.raises(
+        FlowDefinitionError, match=r"Cannot pre-fill arguments directly on route\(\)"
+    ):
         each(one_arg)(1).compile()
-    with pytest.raises(FlowDefinitionError, match="Cannot bind arguments"):
+    with pytest.raises(
+        FlowDefinitionError, match=r"Cannot pre-fill arguments directly on route\(\)"
+    ):
         (one_arg | zero_arg)(10).compile()
-    with pytest.raises(FlowDefinitionError, match="Cannot bind arguments"):
+    with pytest.raises(
+        FlowDefinitionError, match=r"Cannot pre-fill arguments directly on route\(\)"
+    ):
         (one_arg >> (one_arg | zero_arg)(10)).compile()
-    with pytest.raises(FlowDefinitionError, match="rejects parallel"):
+    with pytest.raises(FlowDefinitionError, match=r"cannot accept parallel\(2\)"):
         ([one_arg, one_arg] >> three_args).compile()
-    with pytest.raises(FlowDefinitionError, match="single pipe"):
+    with pytest.raises(FlowDefinitionError, match="upstream produces a single value"):
         (one_arg >> two_pos).compile()
-    with pytest.raises(FlowDefinitionError, match="CAUGHT_ERROR"):
+    with pytest.raises(FlowDefinitionError, match="error fallback handler"):
         one_arg(CAUGHT_ERROR).compile()
 
     assert loop(two_pos(b=1), max_steps=2).compile().loop_repeat_modes
@@ -1058,3 +1075,52 @@ def test_compiler_static_wiring_guards_and_compiled_metadata() -> None:
     assert (d1 >> d1).compile()
     with pytest.raises(FlowDefinitionError, match="pass explicit id= to @node"):
         (d1 >> d2).compile()
+
+
+def test_newcomer_error_messages_and_runtime_guards() -> None:
+    from streamlet import RetryPolicy
+
+    @node
+    def echo(item: Any) -> Any:
+        return item
+
+    rt = Runtime()
+    for raw_args in ("ORD-7", b"raw", bytearray(b"raw")):
+        with pytest.raises(TypeError, match=r"args must be a sequence of arguments"):
+            rt.run_with(echo, args=raw_args)
+
+    with pytest.raises(
+        InputValidationError,
+        match=r"rejects str/bytes/Mapping.*wrap it in a list",
+    ):
+        rt.run(each(echo), "hello")
+    with pytest.raises(
+        InputValidationError,
+        match=r"rejects str/bytes/Mapping.*dict keys",
+    ):
+        rt.run(each(echo), {"a": 1})
+    with pytest.raises(InputValidationError, match=r"each\(\) requires an iterable"):
+        rt.run(each(echo), 123)
+
+    small_route = route({"a": echo("A"), "b": echo("B")})
+    with pytest.raises(
+        RoutingError,
+        match=r"available keys: 'a', 'b'; add a branch or pass default=\.\.\.",
+    ):
+        rt.run(small_route, "z")
+
+    large_route = route({f"k{i}": echo(i) for i in range(10)})
+    with pytest.raises(RoutingError, match=r"'k0'.*'k7', \.\.\.; add a branch"):
+        rt.run(large_route, "missing")
+
+    with pytest.raises(
+        ValueError,
+        match=r"hint: wrap a single class as \(ConnectionError,\)",
+    ):
+        RetryPolicy(retry_on=ConnectionError)  # type: ignore[arg-type]
+
+    with pytest.raises(
+        FlowDefinitionError,
+        match=r"Cannot read \.output directly from parallel\(\)",
+    ):
+        _ = parallel(echo, echo).output

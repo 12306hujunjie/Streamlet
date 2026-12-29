@@ -350,7 +350,7 @@ def test_default_self_healing_output_retry_and_hard_input_error() -> None:
         rt.run(strict_in, "not-an-int")
     assert in_calls == 0
 
-    with pytest.raises(InputValidationError, match="Binding failed"):
+    with pytest.raises(InputValidationError, match="Invalid arguments for node"):
         rt.run(strict_in, 1, 2)
 
 
@@ -673,7 +673,7 @@ def test_posonly_optional_with_var_kwargs_validation_parity() -> None:
     assert rt_val.run(void_src >> g(x=99)) == (0, {"x": 99})
     assert rt_raw.run(void_src >> g(x=99)) == (0, {"x": 99})
 
-    with pytest.raises(InputValidationError, match="Binding failed"):
+    with pytest.raises(InputValidationError, match="Invalid arguments for node"):
         rt_val.run(no_var_kw, x=99)
 
 

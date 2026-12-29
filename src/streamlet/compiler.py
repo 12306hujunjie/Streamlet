@@ -501,7 +501,7 @@ def _validate_partial_bind(
         _helpers.bind_signature(signature, bind.args, bind.kwargs, partial=True)
     except TypeError as exc:
         raise FlowDefinitionError(
-            f"Invalid binding for {spec.id!r}: {exc}", node_name=spec.name
+            f"Invalid arguments for node {spec.name!r}: {exc}", node_name=spec.name
         ) from exc
 
 
@@ -561,14 +561,16 @@ def _compute_remaining_args(
     inspected = _inspect_unbound_params(params, bind)
     if inspected.missing_kwonly:
         raise FlowDefinitionError(
-            f"Node {spec.id!r} missing required keyword-only argument "
+            f"Node {spec.name!r} is missing required keyword-only argument "
             f"{inspected.missing_kwonly[0].name!r}",
             node_name=spec.name,
         )
     if inspected.blocked_required:
+        param_name = inspected.blocked_required[0].name
         raise FlowDefinitionError(
-            f"Node {spec.id!r} param {inspected.blocked_required[0].name!r} "
-            "blocked by kwarg",
+            f"Node {spec.name!r} cannot receive upstream input for {param_name!r} "
+            "because an earlier parameter was pre-filled by keyword; pass earlier "
+            f"arguments positionally or pass {param_name}=... explicitly",
             node_name=spec.name,
         )
     has_varargs = any(
@@ -592,15 +594,18 @@ def _select_pipe_mode(spec: NodeSpec, pipe: _PipeShape, arity: _ParamArity) -> P
     if pipe.kind == "empty":
         if arity.min_positional > 0:
             raise FlowDefinitionError(
-                f"Node {spec.id!r} needs {arity.min_positional} arg(s); empty pipe",
+                f"Node {spec.name!r} requires {arity.min_positional} arg(s), but "
+                "has no upstream output; pass data via alias() + .output or "
+                "pre-fill with step(k=v)",
                 node_name=spec.name,
             )
         return PipeMode.NONE
     if pipe.maybe_empty:
         if arity.min_positional > 0:
             raise FlowDefinitionError(
-                f"Node {spec.id!r} needs {arity.min_positional} arg(s); "
-                "upstream pipe may be empty",
+                f"Node {spec.name!r} requires {arity.min_positional} arg(s), but "
+                "an upstream branch may produce no output; pass data via "
+                "alias() + .output or pre-fill with step(k=v)",
                 node_name=spec.name,
             )
         return PipeMode.DISCARD if arity.max_positional == 0 else PipeMode.SINGLE
@@ -612,13 +617,17 @@ def _select_pipe_mode(spec: NodeSpec, pipe: _PipeShape, arity: _ParamArity) -> P
         if arity.accepts(1):
             return PipeMode.SINGLE
         raise FlowDefinitionError(
-            f"Node {spec.id!r} rejects parallel({pipe.branch_count})",
+            f"Node {spec.name!r} cannot accept parallel({pipe.branch_count}): "
+            f"requires {arity.min_positional} positional arg(s) "
+            f"(expected {pipe.branch_count} to unpack, or 1 to receive the tuple)",
             node_name=spec.name,
         )
     if arity.accepts(1):
         return PipeMode.SINGLE
     raise FlowDefinitionError(
-        f"Node {spec.id!r} needs >= {arity.min_positional} args for single pipe",
+        f"Node {spec.name!r} requires {arity.min_positional} positional arg(s), "
+        "but upstream produces a single value; pass extra arguments via "
+        "alias() + .output or pre-fill with step(k=v)",
         node_name=spec.name,
     )
 
@@ -666,7 +675,8 @@ def _check_bound_value(
     if value is steps.CAUGHT_ERROR:
         if not ctx.in_catch_fallback:
             raise FlowDefinitionError(
-                "CAUGHT_ERROR is only valid inside a CatchStep handler"
+                "CAUGHT_ERROR is only valid inside an error fallback handler "
+                "(primary | fallback)"
             )
         return
     if not isinstance(value, steps.OutputRef):
@@ -679,11 +689,13 @@ def _check_bound_value(
     target_entry = ctx.visible_outputs.get(target_id)
     if target_entry is None:
         raise FlowDefinitionError(
-            "Cannot reference .output outside current lexical scope"
+            "Cannot reference .output: step has not run yet or belongs to a "
+            "different branch"
         )
     if isinstance(target_entry, _DuplicateOutputTarget):
         raise FlowDefinitionError(
-            "Ambiguous .output in current lexical scope; wrap with alias()"
+            "Ambiguous .output: this step appears multiple times in the flow; "
+            "wrap each with alias('name', step)"
         )
     state.resolved_refs[site] = ResolvedRef(
         target_static_path=target_entry.target_static_path,
@@ -708,19 +720,22 @@ def _merge_bind(outer: _PendingBind, inner: steps.BoundStep) -> _PendingBind:
 
 def _require_no_bind(step: FlowStep, pending_bind: _PendingBind) -> None:
     if not pending_bind.is_empty:
+        del step
         raise FlowDefinitionError(
-            f"Cannot bind arguments onto {type(step).__name__} entry layer"
+            "Cannot pre-fill arguments directly on route() / each() / fallback; "
+            "pre-fill an inner step instead"
         )
 
 
 def _require_non_empty_pipe(pipe: _PipeShape, label: str, needed: str) -> None:
     if pipe.kind == "empty":
         raise FlowDefinitionError(
-            f"{label} requires {needed}, but upstream cleared pipe"
+            f"{label} requires {needed}, but has no upstream output "
+            "(upstream step discarded or cleared output)"
         )
     if pipe.maybe_empty:
         raise FlowDefinitionError(
-            f"{label} requires {needed}, but upstream pipe may be empty"
+            f"{label} requires {needed}, but an upstream branch may produce no output"
         )
 
 

@@ -164,7 +164,7 @@ class _RunSession:
             structure_hash=self.structure_hash,
             cancel_event=node_cancel_event,
             _flow_deadline_mono=self.flow_deadline_mono,
-            _flow_timeout_s=self.flow_timeout_seconds,
+            _flow_timeout_seconds=self.flow_timeout_seconds,
         )
         try:
             raw = await self.middleware_chain(call)
@@ -586,6 +586,15 @@ def _resolve_bound_value(
 # --- Route, Catch, Each, Custom & Utility Helpers ---
 
 
+def _format_available_route_keys(step: steps.RouteStep) -> str:
+    formatted = [
+        _route_key.format_route_key(branch_key) for branch_key, _ in step.branches
+    ]
+    if len(formatted) > 8:
+        return ", ".join(formatted[:8]) + ", ..."
+    return ", ".join(formatted)
+
+
 def _match_route(
     step: steps.RouteStep, key: Any, decision_path: str
 ) -> tuple[str, FlowStep]:
@@ -594,9 +603,11 @@ def _match_route(
             return _step_ops.route_branch_segment(index), branch_step
     if step.default is not None:
         return _step_ops.PATH_ROUTE_DEFAULT, step.default
+    preview = _format_available_route_keys(step)
     raise RoutingError(
         f"route() at {decision_path!r} has no branch matching "
-        f"{_route_key.format_route_key(key)}",
+        f"{_route_key.format_route_key(key)} "
+        f"(available keys: {preview}; add a branch or pass default=...)",
         step_path=decision_path,
     )
 
@@ -650,9 +661,13 @@ def _extract_single_input(ctx: _EvalContext, construct_name: str) -> Any:
 
 
 def _validate_each_items(value: Any) -> list[Any]:
-    if isinstance(value, (str, bytes, bytearray, Mapping)) or not isinstance(
-        value, Iterable
-    ):
+    if isinstance(value, (str, bytes, bytearray, Mapping)):
+        raise InputValidationError(
+            "each() rejects str/bytes/Mapping to avoid splitting characters or dict "
+            f"keys (got {type(value).__name__}); wrap it in a list or pass "
+            ".items()/.values()"
+        )
+    if not isinstance(value, Iterable):
         raise InputValidationError(
             f"each() requires an iterable, got {type(value).__name__}"
         )

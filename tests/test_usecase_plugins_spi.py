@@ -342,7 +342,7 @@ async def test_logging_middleware_lifecycle_contextvars_and_callable_helpers(
         "r", "f", "/@a", async_step.spec, args=(2,), timeout_seconds=5.0
     )
     assert await run_node_callable(call_async) == 3
-    with pytest.raises(TypeError, match="cannot run via sync helper"):
+    with pytest.raises(TypeError, match=r"cannot run via run_node_callable_sync\(\)"):
         run_node_callable_sync(call_async)
 
     sync_call = NodeCall("r", "f", "/@sync_ctx_node", sync_ctx_node.spec, args=(4,))

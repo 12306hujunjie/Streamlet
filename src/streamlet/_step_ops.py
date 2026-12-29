@@ -1,4 +1,4 @@
-"""Layer 2a (internal): Step-path codec, segment builders, and step field helpers."""
+"""Layer 2a (internal): Step-path formatting, segment builders, and field helpers."""
 
 from __future__ import annotations
 
@@ -138,6 +138,11 @@ def validate_exception_types(
     exc_types: Any, *, field_name: str, error_cls: type[Exception]
 ) -> None:
     """Validate that ``exc_types`` is a non-empty tuple of ``Exception`` subclasses."""
+    if isinstance(exc_types, type) and issubclass(exc_types, Exception):
+        raise error_cls(
+            f"{field_name} must be a non-empty tuple of Exception classes "
+            f"(hint: wrap a single class as ({exc_types.__name__},))"
+        )
     if not isinstance(exc_types, tuple) or not exc_types:
         raise error_cls(f"{field_name} must be a non-empty tuple of Exception classes")
     for exc_type in exc_types:

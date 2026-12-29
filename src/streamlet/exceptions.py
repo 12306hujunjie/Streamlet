@@ -114,7 +114,7 @@ class UnexpectedAwaitableError(StreamletError, TypeError):
 
 
 class FlowControlSignal(BaseException):
-    """Non-error control-flow signal (e.g. HITL suspend) bypassing catch/safe/retry."""
+    """Non-error control signal (e.g. human approval suspend) bypassing catch/safe."""
 
     def __init__(
         self, message: str = "", *, step_path: str | None = None, payload: Any = None

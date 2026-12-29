@@ -200,7 +200,7 @@ class NodeCall:
     cancel_event: threading.Event | None = None
     _deadline_mono: float | None = field(default=None, repr=False, compare=False)
     _flow_deadline_mono: float | None = field(default=None, repr=False, compare=False)
-    _flow_timeout_s: float | None = field(default=None, repr=False, compare=False)
+    _flow_timeout_seconds: float | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "args", tuple(self.args))
@@ -393,7 +393,10 @@ def loads(data: bytes) -> Any:
 def run_node_callable_sync(call: NodeCall) -> Any:
     """Invoke a synchronous ``NodeCall`` with :func:`current_context` mounted."""
     if call.spec.is_async:
-        raise TypeError(f"Async node {call.spec.id!r} cannot run via sync helper")
+        raise TypeError(
+            f"Async node {call.spec.name!r} cannot run via run_node_callable_sync(); "
+            "use run_node_callable() instead"
+        )
     with use_flow_context(_build_flow_context(call)):
         return _check_sync_result(call.spec, call.spec.fn(*call.args, **call.kwargs))
 
@@ -419,7 +422,7 @@ _LOCAL_ONLY_CALL_FIELDS: Final[frozenset[str]] = frozenset(
         "cancel_event",
         "_deadline_mono",
         "_flow_deadline_mono",
-        "_flow_timeout_s",
+        "_flow_timeout_seconds",
     }
 )
 
@@ -568,7 +571,8 @@ def _check_sync_result(spec: NodeSpec, raw: Any) -> Any:
         if inspect.iscoroutine(raw):
             raw.close()
         raise UnexpectedAwaitableError(
-            f"Sync node {spec.id!r} returned awaitable ({type(raw).__name__!r})",
+            f"Sync node {spec.name!r} returned awaitable ({type(raw).__name__!r}); "
+            "declare the node with 'async def'",
             node_name=spec.name,
         )
     return raw

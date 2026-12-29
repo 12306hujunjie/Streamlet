@@ -145,7 +145,7 @@ class RetryMiddleware:
                 effective_timeout = _concurrency.cap_timeout_to_flow_deadline(
                     call.timeout_seconds,
                     flow_deadline_mono=call._flow_deadline_mono,
-                    flow_timeout_seconds=call._flow_timeout_s,
+                    flow_timeout_seconds=call._flow_timeout_seconds,
                     run_id=call.run_id,
                     node_name=call.spec.name,
                     detail="before retry",
@@ -295,8 +295,8 @@ def _build_timeout_error(call: plugins.NodeCall, timeout_seconds: float) -> Exce
         or time.monotonic() >= flow_deadline
     ):
         flow_timeout = (
-            call._flow_timeout_s
-            if call._flow_timeout_s is not None
+            call._flow_timeout_seconds
+            if call._flow_timeout_seconds is not None
             else timeout_seconds
         )
         return _build_flow_timeout_error(
@@ -371,7 +371,7 @@ def _check_retry_budgets(
     ):
         raise _build_flow_timeout_error(
             call.run_id,
-            call._flow_timeout_s,
+            call._flow_timeout_seconds,
             detail="during retry backoff",
             node_name=node_name,
         ) from exc

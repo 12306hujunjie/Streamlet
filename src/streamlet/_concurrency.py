@@ -236,7 +236,9 @@ def _prevent_concurrency_reentry(
     active = _ACTIVE_CONCURRENCY_LIMITED_RUNNERS.get()
     if runner_id in active:
         raise FlowDefinitionError(
-            f"Cannot re-enter bounded Runtime/LocalRunner (concurrency={concurrency})"
+            f"Cannot re-enter bounded Runtime/LocalRunner (concurrency={concurrency}); "
+            "this can deadlock the concurrency limiter; use a separate Runtime or "
+            "return a dynamic Flow"
         )
     token = _ACTIVE_CONCURRENCY_LIMITED_RUNNERS.set(active | {runner_id})
     try:
@@ -265,7 +267,7 @@ async def _check_not_cancelled(
             call.cancel_event.set()
         raise _build_flow_timeout_error(
             call.run_id,
-            call._flow_timeout_s,
+            call._flow_timeout_seconds,
             detail=f"before {call.step_path!r}",
             node_name=call.spec.name,
         )

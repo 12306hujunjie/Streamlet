@@ -140,7 +140,7 @@ def _validate_inputs(
         bound = _helpers.bind_signature(signature, args, kwargs)
     except TypeError as exc:
         raise InputValidationError(
-            f"Binding failed for {node_name}: {exc}", node_name=node_name
+            f"Invalid arguments for node {node_name!r}: {exc}", node_name=node_name
         ) from exc
     for name, raw_value in list(bound.arguments.items()):
         if name not in hints:

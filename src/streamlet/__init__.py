@@ -1,8 +1,8 @@
 """Lightweight Python workflow library for concurrent, resilient pipelines.
 
 Compose plain sync and async functions into concurrent, resilient pipelines.
-Layer 10 (top-level package facade): exports the 20 everyday symbols for
-defining, composing, and running workflows. Advanced building blocks live in
+Top-level package facade: exports the 20 everyday symbols for defining,
+composing, and running workflows. Advanced building blocks live in
 ``streamlet.steps``, ``streamlet.compiler``, ``streamlet.plugins``,
 ``streamlet.validation``, ``streamlet.runner``, ``streamlet.runtime``,
 ``streamlet.flow``, and ``streamlet.exceptions``.
@@ -43,7 +43,7 @@ __all__ = [
     "RetryPolicy",
     "Result",
     "ErrorRecord",
-    # Flow combinators (7)
+    # Flow builders (7)
     "parallel",
     "each",
     "route",

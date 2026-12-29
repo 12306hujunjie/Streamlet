@@ -134,7 +134,9 @@ class LocalRunner:
             return best_executor
         if self.strict_tags:
             raise FlowDefinitionError(
-                f"No executor matches {sorted(spec.tags)!r}",
+                f"No executor matches {sorted(spec.tags)!r} for node {spec.name!r} "
+                "(strict_tags=True); register a matching NodeExecutor or set "
+                "strict_tags=False",
                 node_name=spec.name,
             )
         return self.default_executor

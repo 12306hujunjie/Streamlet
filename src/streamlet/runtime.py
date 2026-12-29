@@ -223,6 +223,11 @@ class Runtime:
         flow_timeout: float | None = None,
     ) -> Any:
         """Compile and execute ``flow`` asynchronously with explicit run options."""
+        if isinstance(args, (str, bytes, bytearray)):
+            raise TypeError(
+                f"args must be a sequence of arguments (e.g. args=({args!r},)), "
+                f"not {type(args).__name__}"
+            )
         if flow_timeout is not None:
             flow_timeout = _helpers.validate_positive_finite(
                 "flow_timeout", flow_timeout

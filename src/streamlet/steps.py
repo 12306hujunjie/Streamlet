@@ -299,18 +299,22 @@ class CatchStep:
     def __post_init__(self) -> None:
         if not self.handlers and self.default is None:
             raise FlowDefinitionError(
-                "CatchStep requires at least one handler or a default"
+                "error fallback handler (primary | fallback) requires at least one "
+                "handler or a default"
             )
         normalized: list[tuple[tuple[type[Exception], ...], FlowStep]] = []
         for exc_spec, handler in self.handlers:
             exc_types: Any = exc_spec if isinstance(exc_spec, tuple) else (exc_spec,)
             _step_ops.validate_exception_types(
-                exc_types, field_name="CatchStep", error_cls=FlowDefinitionError
+                exc_types,
+                field_name="error fallback handler (primary | fallback)",
+                error_cls=FlowDefinitionError,
             )
             for exc_type in exc_types:
                 if issubclass(exc_type, _helpers.UNCATCHABLE_ERRORS):
                     raise FlowDefinitionError(
-                        f"CatchStep cannot handle uncatchable error {exc_type.__name__}"
+                        "error fallback handler (primary | fallback) cannot handle "
+                        f"uncatchable error {exc_type.__name__}"
                     )
             normalized.append((exc_types, handler))
         object.__setattr__(self, "handlers", tuple(normalized))
@@ -431,8 +435,11 @@ class OutputRef:
 
     def __post_init__(self) -> None:
         if not isinstance(self.target, (NodeStep, BoundStep, AliasStep, CustomStep)):
+            target_label = _OUTPUT_TARGET_LABELS.get(
+                type(self.target), type(self.target).__name__
+            )
             raise FlowDefinitionError(
-                f"Invalid OutputRef target {type(self.target).__name__!r}; "
+                f"Cannot read .output directly from {target_label}; "
                 "wrap with alias('name', flow)"
             )
         underlying = _unwrap_output_target(self.target)
@@ -601,6 +608,17 @@ def _flatten_steps(steps: Iterable[FlowStep]) -> tuple[FlowStep, ...]:
     if not flat:
         raise FlowDefinitionError("SequenceStep requires at least one step")
     return tuple(flat)
+
+
+_OUTPUT_TARGET_LABELS: Final[dict[type[Any], str]] = {
+    SequenceStep: "pipeline (>>)",
+    ParallelStep: "parallel()",
+    EachStep: "each()",
+    RouteStep: "route()",
+    CatchStep: "error fallback handler (primary | fallback)",
+    SafeStep: "safe()",
+    LoopStep: "loop()",
+}
 
 
 def _unwrap_output_target(step: FlowStep) -> FlowStep:

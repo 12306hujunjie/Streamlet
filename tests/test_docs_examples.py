@@ -114,6 +114,12 @@ def _execute_example(block: MarkdownBlock) -> None:
 PYTHON_BLOCKS = _load_blocks_by_language("python")
 
 
+def test_docs_have_python_examples_and_zero_mermaid_fences() -> None:
+    assert PYTHON_BLOCKS, "Expected runnable Python examples across docs"
+    mermaid_blocks = _load_blocks_by_language("mermaid")
+    assert not mermaid_blocks, f"Unexpected mermaid fences: {mermaid_blocks!r}"
+
+
 @pytest.mark.parametrize("block", PYTHON_BLOCKS, ids=_block_id)
 def test_documented_python_block(block: MarkdownBlock) -> None:
     if _python_execution(block) == "compile-only":

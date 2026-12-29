@@ -52,10 +52,26 @@ jobs:
         import re
         from pathlib import Path
         import streamlet
-        from pydantic import BaseModel
         from immutables import Map as FrozenMap
-        from streamlet import OutputValidationError, RetryPolicy, Runtime, node, par
-        from streamlet.spi import dumps, loads
+        from pydantic import BaseModel
+        from streamlet import (
+            CAUGHT_ERROR,
+            ErrorRecord,
+            FlowDefinitionError,
+            InputValidationError,
+            OutputValidationError,
+            RetryPolicy,
+            RoutingError,
+            Runtime,
+            alias,
+            current_context,
+            each,
+            node,
+            parallel,
+            route,
+            safe,
+        )
+        from streamlet.plugins import dumps, loads
 
         pyproject_text = Path("pyproject.toml").read_text(encoding="utf-8")
         match = re.search(r"(?m)^version\s*=\s*\"([^\"]+)\"", pyproject_text)
@@ -65,11 +81,17 @@ jobs:
             f"streamlet.__version__={streamlet.__version__!r}"
         )
 
-        assert len(streamlet.__all__) == 19
+        assert len(streamlet.__all__) == 20
         for mod in (
-            "streamlet", "streamlet.exceptions", "streamlet.ir", "streamlet.compiler",
-            "streamlet.spi", "streamlet.validation", "streamlet.local",
-            "streamlet.runtime", "streamlet.mermaid", "streamlet.dsl",
+            "streamlet",
+            "streamlet.exceptions",
+            "streamlet.steps",
+            "streamlet.compiler",
+            "streamlet.plugins",
+            "streamlet.validation",
+            "streamlet.runner",
+            "streamlet.runtime",
+            "streamlet.flow",
         ):
             __import__(mod)
 
@@ -78,33 +100,74 @@ jobs:
 
         attempts = 0
 
-        @node(retry=RetryPolicy(max_attempts=2, backoff_s=0.0, retry_on=(OutputValidationError,)))
+        @node(
+            retry=RetryPolicy(
+                max_attempts=2,
+                delay_seconds=0.0,
+                retry_on=(OutputValidationError,),
+            )
+        )
         def score_it(x: int) -> Score:
             global attempts
             attempts += 1
             if attempts == 1:
                 return {"value": "bad"}
-            return {"value": x + 1}
+            bias = int(current_context().resource("bias"))
+            return {"value": x + bias}
 
         @node
         def extract(s: Score) -> int:
             return s.value
 
-        flow = par(score_it >> extract, node(lambda x: int(x) * 2))
+        @node
+        def tag_label(n: int) -> str:
+            return "high" if n >= 5 else "low"
+
+        @node
+        def fmt(label: str, score: int) -> str:
+            return f"{label}:{score}"
+
+        @node
+        def handle_err(err: ErrorRecord) -> str:
+            return err.type_name
+
+        scored = alias("scored", score_it >> extract)
+        routed = scored >> tag_label >> route(
+            {"high": fmt(label="H", score=scored.output)},
+            default=fmt(label="L", score=scored.output),
+        )
+        flow = parallel(routed, each(node(lambda v: int(v) * 2, id="smoke.dbl")))
         compiled = flow.compile()
         assert isinstance(compiled.node_specs, FrozenMap)
         restored = loads(dumps(compiled))
-        assert restored.topology_digest == compiled.topology_digest
-        assert Runtime().run(flow, "4") == (5, 8)
+        assert restored.structure_hash == compiled.structure_hash
+
+        rt = Runtime(resources={"bias": 0}).override(resources={"bias": 1})
+        assert rt.run_with(routed, args=("4",), run_id="smoke-1") == "H:5"
         assert attempts == 2
+        assert rt.run(each(node(lambda v: int(v) * 2, id="smoke.dbl2")), [2, 3]) == [4, 6]
+
+        miss = safe(route({"only": node(lambda: "ok", id="smoke.ok")})).run("other")
+        assert not miss.ok and miss.error is not None and miss.error.matches(RoutingError)
+        bad_in = safe(extract).run("not-a-score")
+        assert not bad_in.ok and bad_in.error is not None and bad_in.error.matches(InputValidationError)
+        caught = (node(lambda: (_ for _ in ()).throw(ValueError("x")), id="smoke.fail") | {ValueError: handle_err(err=CAUGHT_ERROR)}).run()
+        assert caught == "builtins.ValueError"
+        try:
+            parallel()
+        except FlowDefinitionError:
+            pass
+        else:
+            raise AssertionError("parallel() must raise FlowDefinitionError")
         '
 
     - name: Run quality gates
       run: |
         uv run --frozen ruff check src/ tests/
         uv run --frozen ruff format --check src/ tests/
-        uv run --frozen mypy src/streamlet/ tests/typecheck/
-        uv run --frozen bandit -r src/
+        uv run --frozen mypy --strict src/streamlet/ tests/typecheck/
+        uv run --frozen mypy --strict --python-version 3.10 src/streamlet/ tests/typecheck/
+        uv run --frozen bandit -r src/ -q
 
     - name: Run tests with pytest
       run: |
@@ -149,7 +212,7 @@ jobs:
       uses: EnricoMi/publish-unit-test-result-action@v2
       if: >-
         always()
-        && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        && (github.event_name != 'pull_request' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
       with:
         files: reports/junit.xml
         check_name: "Unit Test Results (Python ${{ matrix.python-version }})"

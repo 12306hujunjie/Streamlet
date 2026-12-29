@@ -664,3 +664,24 @@ def test_suite_hygiene_imports_monkeypatch_and_compact_tests() -> None:
                 assert length < 100, (
                     f"{py_file.name}:{stmt.name} is {length} lines (must be < 100)"
                 )
+
+
+def test_frozen_map_metadata_still_recursively_freezes_nested_dicts() -> None:
+    nested_inner = {"x": 1}
+    outer = FrozenMap({"a": nested_inner})
+    captured: list[Any] = []
+
+    @node(metadata=outer)
+    def inspect_meta() -> None:
+        captured.append(current_context().metadata)
+
+    # NodeSpec metadata recursively freezes nested dict inside FrozenMap
+    assert isinstance(inspect_meta.spec.metadata["a"], FrozenMap)
+    assert inspect_meta.spec.metadata["a"]["x"] == 1
+
+    # Runtime.run_with metadata recursively freezes nested dict inside FrozenMap
+    Runtime().run_with(inspect_meta, metadata=outer)
+    assert isinstance(captured[0]["a"], FrozenMap)
+    nested_inner["x"] = 999
+    assert inspect_meta.spec.metadata["a"]["x"] == 1
+    assert captured[0]["a"]["x"] == 1

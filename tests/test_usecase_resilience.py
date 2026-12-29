@@ -5,19 +5,22 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import pickle
 import sys
 import threading
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 import anyio
 import anyio.lowlevel
 import pytest
+from pydantic import BaseModel
 
 from streamlet import (
     CAUGHT_ERROR,
     ErrorRecord,
+    Flow,
     FlowDefinitionError,
     Result,
     RetryPolicy,
@@ -41,7 +44,7 @@ from streamlet.exceptions import (
     UnexpectedAwaitableError,
 )
 from streamlet.flow import custom_step
-from streamlet.plugins import NextCall, NodeCall
+from streamlet.plugins import NextCall, NodeCall, NodeContext, dumps, loads
 from streamlet.runner import (
     LoggingMiddleware,
     RetryMiddleware,
@@ -1291,3 +1294,357 @@ async def test_external_cancel_beats_flow_timeout_across_scopes() -> None:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+
+
+class _HttpStatusError(RuntimeError):
+    def __init__(self, status: int, detail: str = "") -> None:
+        self.status = status
+        super().__init__(f"HTTP {status}: {detail}")
+
+
+class _UnhashablePredicate:
+    __hash__ = None  # type: ignore[assignment]
+
+    def __call__(self, exc: BaseException) -> bool:
+        return isinstance(exc, _HttpStatusError) and exc.status in (429, 503)
+
+
+class _ReportModel(BaseModel):
+    title: str
+    score: int
+
+
+@dataclass(frozen=True)
+class _FrozenDomainError(Exception):
+    code: str
+
+    def __str__(self) -> str:
+        return f"frozen:{self.code}"
+
+
+def test_retry_policy_retry_if_filtering_hashability_and_cloudpickle() -> None:
+    with pytest.raises(FlowDefinitionError, match="retry_if must be callable"):
+        RetryPolicy(retry_if="not-callable")  # type: ignore[arg-type]
+
+    # Unhashable callable predicate remains hashable on policy and Flow/Node
+    pred = _UnhashablePredicate()
+    policy = RetryPolicy(max_attempts=3, delay_seconds=0.0, retry_if=pred)
+    assert isinstance(hash(policy), int)
+
+    calls: list[int] = []
+
+    @node(retry=policy)
+    def fetch_status(statuses: list[int]) -> str:
+        status = statuses[len(calls)]
+        calls.append(status)
+        if status >= 400:
+            raise _HttpStatusError(status, "api failure")
+        return f"ok:{status}"
+
+    assert len({fetch_status, fetch_status}) == 1
+    rt = Runtime()
+    assert rt.run(fetch_status, [429, 503, 200]) == "ok:200"
+    assert calls == [429, 503, 200]
+
+    calls.clear()
+    with pytest.raises(_HttpStatusError) as non_retry:
+        rt.run(fetch_status, [400, 200])
+    assert non_retry.value.status == 400 and calls == [400]
+
+    # Always-true retry_if NEVER overrides unretryable errors or OutputValidationError
+    always = RetryPolicy(retry_if=lambda _e: True)
+    for blocked in (
+        FlowTimeoutError("t"),
+        InputValidationError("i"),
+        FlowDefinitionError("d"),
+        FlowControlSignal("pause"),
+        asyncio.CancelledError(),
+        OutputValidationError("o"),
+    ):
+        assert always.should_retry(blocked) is False
+
+    # Explicit OutputValidationError in retry_on collaborates with retry_if
+    selective_out = RetryPolicy(
+        retry_on=(OutputValidationError,),
+        retry_if=lambda e: "score" in str(e),
+    )
+    assert selective_out.should_retry(OutputValidationError("bad score")) is True
+    assert selective_out.should_retry(OutputValidationError("bad title")) is False
+
+    # ExceptionGroup requires ALL leaves to match retry_on AND retry_if
+    eg_ok = ExcGroup("eg", [_HttpStatusError(429), _HttpStatusError(503)])
+    eg_mixed = ExcGroup("eg", [_HttpStatusError(429), _HttpStatusError(400)])
+    eg_wrong = ExcGroup("eg", [ValueError("v")])
+    assert policy.should_retry(eg_ok) is True
+    assert policy.should_retry(eg_mixed) is False
+    assert RetryPolicy(retry_on=(_HttpStatusError,)).should_retry(eg_wrong) is False
+    assert RetryPolicy(retry_on=(_HttpStatusError,)).should_retry(eg_ok) is True
+    assert (
+        RetryPolicy(retry_on=(_HttpStatusError,)).should_retry(ValueError("v")) is False
+    )
+
+    # cloudpickle preserves lambda retry_if
+    @node(
+        retry=RetryPolicy(
+            max_attempts=2,
+            delay_seconds=0.0,
+            retry_if=lambda e: isinstance(e, ValueError) and "retry" in str(e),
+        )
+    )
+    def pickled_retry(flag: str) -> str:
+        if current_context().node.attempt == 1:
+            raise ValueError(flag)
+        return "recovered"
+
+    restored = loads(dumps(pickled_retry))
+    assert rt.run(restored, "retry-me") == "recovered"
+    with pytest.raises(ValueError, match="stop-now"):
+        rt.run(restored, "stop-now")
+
+
+def test_last_error_self_healing_isolation_and_context_pickle() -> None:
+    seen_errors: list[ErrorRecord | None] = []
+    downstream_last: list[ErrorRecord | None] = []
+    subflow_last: list[ErrorRecord | None] = []
+
+    @node(
+        retry=RetryPolicy(
+            max_attempts=3,
+            delay_seconds=0.0,
+            retry_on=(OutputValidationError,),
+        )
+    )
+    def extract_report(title: str) -> _ReportModel:
+        err = current_context().node.last_error
+        seen_errors.append(err)
+        if err is None:
+            return {"title": title}  # type: ignore[return-value]
+        assert "score" in err.message
+        assert err.node_name == "extract_report"
+        assert err.step_path is not None and "@extract_report" in err.step_path
+        return {"title": title, "score": 98}  # type: ignore[return-value]
+
+    @node
+    def child_check(score: int) -> int:
+        subflow_last.append(current_context().node.last_error)
+        return score
+
+    @node
+    def after_heal(report: _ReportModel) -> Flow[int]:
+        downstream_last.append(current_context().node.last_error)
+        return child_check(report.score)
+
+    rt = Runtime()
+    assert rt.run(extract_report >> after_heal, "Q4") == 98
+    assert seen_errors[0] is None and seen_errors[1] is not None
+    assert seen_errors[1].matches(OutputValidationError)
+    assert downstream_last == [None]
+    assert subflow_last == [None]
+
+    # NodeContext preserves last_error across pickle and cloudpickle
+    sample_err = ErrorRecord.from_exception(ValueError("bad"))
+    ctx = NodeContext(path="s0/@n", attempt=2, last_error=sample_err)
+    for roundtripped in (pickle.loads(pickle.dumps(ctx)), loads(dumps(ctx))):
+        assert roundtripped == ctx
+        assert roundtripped.last_error == sample_err
+
+
+async def test_retry_exhausted_attempt_errors_truncation_and_setstate() -> None:
+    rt = Runtime()
+
+    # 3 heterogeneous failures: ConnectionError -> NodeTimeout -> OutputValidation
+    @node(
+        timeout=0.02,
+        retry=RetryPolicy(
+            max_attempts=3,
+            delay_seconds=0.0,
+            retry_on=(Exception, OutputValidationError),
+        ),
+    )
+    async def hetero_fail() -> _ReportModel:
+        attempt = current_context().node.attempt
+        if attempt == 1:
+            raise ConnectionError("net-down")
+        if attempt == 2:
+            await anyio.sleep(0.2)
+        return {"title": "only-title"}  # type: ignore[return-value]
+
+    with pytest.raises(RetryExhaustedError) as hetero_info:
+        await rt.arun(hetero_fail)
+    err = hetero_info.value
+    assert err.attempts == 3
+    assert err.step_path == "/@hetero_fail"
+    assert len(err.attempt_errors) == 3
+    assert "#1 ConnectionError: net-down" in err.attempt_errors[0]
+    assert "#2 NodeTimeoutError:" in err.attempt_errors[1]
+    assert "#3 OutputValidationError:" in err.attempt_errors[2]
+    if sys.version_info >= (3, 11):
+        notes = "\n".join(getattr(err, "__notes__", ()))
+        assert "Attempt history:" in notes and "#1 ConnectionError" in notes
+
+    # >10 retries truncates Attempt history note with omitted count
+    @node(retry=RetryPolicy(max_attempts=12, delay_seconds=0.0))
+    def fail_twelve() -> int:
+        raise RuntimeError(f"fail-{current_context().node.attempt}")
+
+    with pytest.raises(RetryExhaustedError) as twelve_info:
+        await rt.arun(fail_twelve)
+    assert len(twelve_info.value.attempt_errors) == 12
+    if sys.version_info >= (3, 11):
+        notes12 = "\n".join(getattr(twelve_info.value, "__notes__", ()))
+        assert "... (2 more attempt(s) omitted)" in notes12
+
+    # max_total_seconds message includes attempt count and last error summary
+    @node(
+        retry=RetryPolicy(max_attempts=5, delay_seconds=0.05, max_total_seconds=0.02),
+    )
+    def budget_exhaust() -> int:
+        raise RuntimeError("transient-outage")
+
+    with pytest.raises(RetryExhaustedError) as budget_info:
+        await rt.arun(budget_exhaust)
+    assert "after 1 attempt(s): RuntimeError: transient-outage" in str(
+        budget_info.value
+    )
+    assert len(budget_info.value.attempt_errors) == 1
+    assert budget_info.value.step_path == "/@budget_exhaust"
+
+    # Backward-compatible __setstate__ with legacy state dict missing new attributes
+    cause = ValueError("legacy-cause")
+    restored_with_cause = RetryExhaustedError.__new__(RetryExhaustedError)
+    restored_with_cause.__setstate__(
+        {"attempts": 2, "last_exception": cause, "node_name": "old", "context": {}}
+    )
+    assert restored_with_cause.attempt_errors == ()
+    assert restored_with_cause.step_path is None
+    assert restored_with_cause.__cause__ is cause
+
+    restored_no_cause = RetryExhaustedError.__new__(RetryExhaustedError)
+    restored_no_cause.__setstate__(
+        {"attempts": 1, "last_exception": None, "node_name": "old", "context": {}}
+    )
+    assert restored_no_cause.attempt_errors == ()
+    assert restored_no_cause.__cause__ is None
+
+
+async def test_non_mutating_error_attribution_across_combinators() -> None:
+    rt = Runtime()
+
+    @node
+    def step_a(x: int) -> int:
+        return x + 1
+
+    @node
+    def step_b(x: int) -> int:
+        if x < 0:
+            raise KeyError("missing-key")
+        raise ValueError("bad-val")
+
+    @node
+    def step_c(x: int) -> int:
+        return x
+
+    # safe(a >> b >> c)
+    res_seq = await rt.arun(safe(step_a >> step_b >> step_c), 1)
+    assert not res_seq.ok
+    seq_err = res_seq.unwrap_error()
+    assert seq_err.node_name == "step_b" and seq_err.step_path == "/safe/s1/@step_b"
+
+    # a | fallback
+    captured: list[ErrorRecord] = []
+
+    @node
+    def capture_err(err: ErrorRecord) -> str:
+        captured.append(err)
+        return f"{err.node_name}:{err.step_path}"
+
+    assert (
+        await rt.arun(step_b | {KeyError: capture_err(err=CAUGHT_ERROR)}, -1)
+        == "step_b:/try/@step_b"
+    )
+    assert captured[0].matches(KeyError)
+
+    # each(safe(fn)) and safe(each(fn)) with ExceptionGroup sub_errors
+    res_each_safe = await rt.arun(each(safe(step_b), concurrency=2), [-1, 2])
+    assert res_each_safe[0].unwrap_error().step_path == "/m0/safe/@step_b"
+    assert res_each_safe[1].unwrap_error().step_path == "/m1/safe/@step_b"
+
+    ready = anyio.Event()
+    arrived = 0
+
+    @node
+    async def group_fail(x: int) -> int:
+        nonlocal arrived
+        arrived += 1
+        if arrived == 2:
+            ready.set()
+        await ready.wait()
+        raise ValueError(f"v-{x}")
+
+    res_eg = await rt.arun(safe(each(group_fail, concurrency=2)), [1, 2])
+    eg_err = res_eg.unwrap_error()
+    assert len(eg_err.sub_errors) == 2
+    assert {se.step_path for se in eg_err.sub_errors} == {
+        "/safe/m0/@group_fail",
+        "/safe/m1/@group_fail",
+    }
+
+
+async def test_frozen_exception_singleton_notes_and_timeout_step_paths() -> None:
+    rt = Runtime()
+
+    # Counter-example: frozen dataclass exception must not raise FrozenInstanceError
+    @node
+    def raise_frozen(x: int) -> int:
+        raise _FrozenDomainError(f"E{x}")
+
+    res_frozen = await rt.arun(safe(raise_frozen), 7)
+    assert res_frozen.unwrap_error().node_name == "raise_frozen"
+    assert res_frozen.unwrap_error().step_path == "/safe/@raise_frozen"
+    res_each_frozen = await rt.arun(each(safe(raise_frozen), concurrency=2), [1, 2])
+    assert res_each_frozen[0].unwrap_error().node_name == "raise_frozen"
+    with pytest.raises(_FrozenDomainError, match="frozen:E9"):
+        await rt.arun(raise_frozen, 9)
+
+    # Singleton re-raised exception does not duplicate [streamlet] notes
+    singleton_exc = ValueError("shared-singleton")
+
+    @node
+    def raise_singleton() -> int:
+        raise singleton_exc
+
+    for _ in range(3):
+        with pytest.raises(ValueError, match="shared-singleton"):
+            await rt.arun(raise_singleton)
+    if sys.version_info >= (3, 11):
+        streamlet_notes = [
+            n
+            for n in getattr(singleton_exc, "__notes__", ())
+            if isinstance(n, str) and n.startswith("[streamlet]")
+        ]
+        assert len(streamlet_notes) == 1
+
+    # NodeTimeoutError & FlowTimeoutError carry step_path and node_name in message
+    @node
+    def step_a(x: int) -> int:
+        return x + 1
+
+    @node(timeout=0.01)
+    async def slow_node() -> int:
+        await anyio.sleep(0.5)
+        return 1
+
+    with pytest.raises(NodeTimeoutError) as nt_err:
+        await rt.arun(step_a >> slow_node, 1)
+    assert nt_err.value.step_path == "/s1/@slow_node"
+
+    @node
+    async def slow_flow_node() -> int:
+        await anyio.sleep(0.5)
+        return 1
+
+    with pytest.raises(FlowTimeoutError) as ft_err:
+        await rt.arun_with(slow_flow_node, flow_timeout=0.02)
+    assert ft_err.value.node_name == "slow_flow_node"
+    assert ft_err.value.step_path == "/@slow_flow_node"
+    assert "while running 'slow_flow_node'" in str(ft_err.value)

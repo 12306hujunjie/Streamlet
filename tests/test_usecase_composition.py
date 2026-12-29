@@ -9,6 +9,7 @@ import pickle
 from dataclasses import dataclass
 from typing import Any
 
+import anyio
 import pytest
 from immutables import Map as FrozenMap
 
@@ -17,8 +18,10 @@ from streamlet import (
     ErrorRecord,
     Flow,
     FlowDefinitionError,
+    Result,
     Runtime,
     alias,
+    current_context,
     each,
     loop,
     node,
@@ -1124,3 +1127,161 @@ def test_newcomer_error_messages_and_runtime_guards() -> None:
         match=r"Cannot read \.output directly from parallel\(\)",
     ):
         _ = parallel(echo, echo).output
+
+
+async def test_flow_run_with_result_helpers_and_compiled_cache_serialization() -> None:
+    @node
+    def read_ctx(x: int) -> dict[str, Any]:
+        ctx = current_context()
+        return {
+            "x": x,
+            "res": ctx.resource("prefix"),
+            "run_id": ctx.run_id,
+            "meta": dict(ctx.metadata),
+        }
+
+    rt = Runtime(resources={"prefix": "PROD"})
+    flow = read_ctx
+
+    # Flow.compile() lazy cache identity + pickle/cloudpickle/deepcopy safety
+    compiled1 = flow.compile()
+    assert flow.compile() is compiled1
+    picklable = wf.double_value >> wf.double_value
+    assert picklable.compile() is picklable.compile()
+    for cloned in (
+        copy.deepcopy(flow),
+        pickle.loads(pickle.dumps(picklable)),
+        loads(dumps(flow)),
+    ):
+        assert cloned.compile() is cloned.compile()
+    assert await pickle.loads(pickle.dumps(picklable)).arun(2) == 8
+
+    # Flow.run_with / Flow.arun_with reuse active Runtime inside `with rt:`
+    def _sync_run_with() -> dict[str, Any]:
+        with rt:
+            return flow.run_with(
+                args=(7,),
+                run_id="r-sync",
+                metadata={"env": "staging"},
+                flow_timeout=5.0,
+            )
+
+    assert await anyio.to_thread.run_sync(_sync_run_with) == {
+        "x": 7,
+        "res": "PROD",
+        "run_id": "r-sync",
+        "meta": {"env": "staging"},
+    }
+    with rt:
+        async_out = await flow.arun_with(
+            args=(8,),
+            run_id="r-async",
+            metadata={"env": "prod"},
+            flow_timeout=5.0,
+        )
+    assert async_out == {
+        "x": 8,
+        "res": "PROD",
+        "run_id": "r-async",
+        "meta": {"env": "prod"},
+    }
+
+    # Result.unwrap_or & Result.unwrap_error
+    ok_val = Result.success(42)
+    ok_none: Result[None] = Result.success(None)
+    fail_res: Result[int] = Result.failure(ErrorRecord.from_exception(ValueError("x")))
+    assert ok_val.unwrap_or(0) == 42
+    assert ok_none.unwrap_or("fallback") is None
+    assert fail_res.unwrap_or(-1) == -1
+    assert fail_res.unwrap_error().matches(ValueError)
+    with pytest.raises(ValueError, match="Cannot call unwrap_error"):
+        ok_val.unwrap_error()
+
+
+def test_compact_flow_repr_all_11_steps_and_broken_repr_bound_arg() -> None:
+    @node
+    def a(x: int) -> int:
+        return x
+
+    @node
+    def b(x: int) -> int:
+        return x
+
+    @node
+    def c(x: int) -> int:
+        return x
+
+    class _ExplodingRepr:
+        def __repr__(self) -> str:
+            raise RuntimeError("repr exploded")
+
+    assert repr(Flow(a.step)) == "Flow(a)"
+    assert repr(a(_ExplodingRepr())) == "Flow(a(...))"
+    assert repr(a >> b >> c) == "Flow(a >> b >> c)"
+    assert repr(parallel(a, b)) == "Flow(parallel(a, b))"
+    assert repr(each(a)) == "Flow(each(a))"
+    assert repr(each(a, concurrency=4)) == "Flow(each(a, concurrency=4))"
+    assert repr(route({"k": a})) == "Flow(route({'k': a}))"
+    assert repr(route({"k": a}, default=b)) == "Flow(route({'k': a, ...: b}))"
+    assert repr(a | b) == "Flow(a | b)"
+    assert (
+        repr((a >> b) | {(ValueError, KeyError): c, ...: b})
+        == "Flow((a >> b) | {(ValueError, KeyError): c, ...: b})"
+    )
+    assert repr(a | {ValueError: b}) == "Flow(a | {ValueError: b})"
+    assert repr((a | b) >> c) == "Flow((a | b) >> c)"
+    assert repr(safe(a)) == "Flow(safe(a))"
+    assert repr(loop(a, max_steps=3)) == "Flow(loop(a, max_steps=3))"
+    assert (
+        repr(loop(a, until=lambda x: x > 0, max_steps=5))
+        == "Flow(loop(a, until=..., max_steps=5))"
+    )
+    assert repr(alias("s", a)) == "Flow(alias('s', a))"
+    assert repr(custom_step("hitl", "wait")) == "Flow(custom('hitl', 'wait'))"
+
+
+def test_newcomer_plain_callable_and_output_ref_error_messages() -> None:
+    def plain_fn(x: int) -> int:
+        return x + 1
+
+    @node
+    def ok_node(x: int) -> int:
+        return x
+
+    @node
+    def consumer(x: int, ref: int) -> int:
+        return x + ref
+
+    # Missing @node hints in DSL composition and Runtime.run
+    with pytest.raises(FlowDefinitionError, match=r"plain callable 'plain_fn'.*@node"):
+        _ = ok_node >> plain_fn  # type: ignore[operator]
+    with pytest.raises(FlowDefinitionError, match=r"plain callable 'plain_fn'.*@node"):
+        Runtime().run(plain_fn, 1)  # type: ignore[arg-type]
+
+    # .output error messages name target step and reference path
+    ext = alias("ext_step", ok_node)
+    with pytest.raises(
+        FlowDefinitionError,
+        match=r"alias 'ext_step' at '/s1/\$kw\[ref\]': step is outside this workflow",
+    ):
+        (ok_node >> consumer(ref=ext.output)).compile()
+
+    custom_out = custom_step("k", "c1")
+    with pytest.raises(
+        FlowDefinitionError,
+        match=r"custom step k:'c1' at '/s0/\$kw\[ref\]': step has not run yet",
+    ):
+        (consumer(ref=custom_out.output) >> custom_out).compile()
+
+    bound_target = ok_node(1)
+    with pytest.raises(
+        FlowDefinitionError,
+        match=r"bound node 'ok_node' at '/s0/\$kw\[ref\]': step has not run yet",
+    ):
+        (consumer(ref=bound_target.output) >> bound_target).compile()
+
+    with pytest.raises(
+        FlowDefinitionError,
+        match=r"Ambiguous \.output for node 'ok_node' at '/s2/\$kw\[ref\]'",
+    ):
+        (ok_node >> ok_node >> consumer(ref=ok_node.output)).compile()

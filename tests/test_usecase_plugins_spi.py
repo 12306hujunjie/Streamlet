@@ -6,24 +6,27 @@ import asyncio
 import concurrent.futures
 import contextvars
 import copy
+import inspect
 import logging
 import multiprocessing
 import pickle
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any
 
 import anyio
 import anyio.lowlevel
 import pytest
+from pydantic import BaseModel
 
 import streamlet
 from streamlet import (
     ErrorRecord,
     Flow,
     FlowDefinitionError,
+    Node,
     RetryPolicy,
     Runtime,
     alias,
@@ -41,18 +44,21 @@ from streamlet.exceptions import (
     InputValidationError,
     NodeTimeoutError,
     OutputValidationError,
+    RoutingError,
 )
 from streamlet.flow import custom_step
 from streamlet.plugins import (
     ExtensionContext,
     NextCall,
     NodeCall,
+    NodeExecutor,
     dumps,
     loads,
     run_node_callable,
     run_node_callable_sync,
 )
 from streamlet.runner import (
+    LocalExecutor,
     LocalRunner,
     LoggingMiddleware,
     RetryMiddleware,
@@ -1672,3 +1678,160 @@ async def test_timeout_budget_monotonic_upper_bound_and_nested_clamping() -> Non
     with pytest.raises(FlowTimeoutError) as flow_capped:
         await rt_pre_enlarge.arun_with(medium_work, flow_timeout=0.02)
     assert flow_capped.value.node_name == "medium_work"
+
+
+class _MockExecutor:
+    def __init__(
+        self,
+        inner: NodeExecutor,
+        mocks: Mapping[Node[Any, Any] | str, Callable[..., Any]],
+    ) -> None:
+        self._inner = inner
+        self._local = LocalExecutor()
+        self._mocks = {
+            (k.spec.id if isinstance(k, Node) else k): fn for k, fn in mocks.items()
+        }
+
+    @property
+    def tags(self) -> frozenset[str]:
+        return self._inner.tags
+
+    async def execute(self, call: NodeCall) -> Any:
+        mock_fn = self._mocks.get(call.step_path) or self._mocks.get(call.spec.id)
+        if mock_fn is None:
+            return await self._inner.execute(call)
+        mock_spec = replace(
+            call.spec, fn=mock_fn, is_async=inspect.iscoroutinefunction(mock_fn)
+        )
+        return await self._local.execute(replace(call, spec=mock_spec))
+
+
+def _with_mocks(
+    rt: Runtime,
+    mocks: Mapping[Node[Any, Any] | str, Callable[..., Any]],
+) -> Runtime:
+    if not isinstance(rt.runner, LocalRunner):
+        raise TypeError("with_mocks requires a LocalRunner-backed Runtime")
+    return rt.override(
+        default_executor=_MockExecutor(rt.runner.default_executor, mocks),
+        executors=[_MockExecutor(ex, mocks) for ex in rt.runner.executors],
+    )
+
+
+class _AnswerModel(BaseModel):
+    answer: str
+    score: int
+
+
+async def test_mock_executor_recipe_preserves_validation_retry_timeout_and_tags() -> (
+    None
+):
+    real_sdk_calls: list[str] = []
+
+    @node(
+        tags="gpu",
+        timeout=0.05,
+        retry=RetryPolicy(
+            max_attempts=3, delay_seconds=0.0, retry_on=(ConnectionError,)
+        ),
+    )
+    def call_llm(prompt: str) -> _AnswerModel:
+        real_sdk_calls.append(prompt)
+        raise AssertionError("real SDK should never be invoked")
+
+    @node
+    def format_answer(ans: _AnswerModel) -> str:
+        return f"{ans.answer}:{ans.score}"
+
+    gpu_exec = TaggedFuncExecutor({"gpu"}, label="real-gpu")
+    prod_rt = Runtime(executors=[gpu_exec], resources={"env": "test"})
+    pipeline = call_llm >> format_answer
+
+    # 1. Transient failure triggers RetryPolicy + current_context() works inside mock
+    attempts: list[int] = []
+
+    def flaky_mock(prompt: str) -> dict[str, Any]:
+        ctx = current_context()
+        attempts.append(ctx.node.attempt)
+        if ctx.node.attempt == 1:
+            raise ConnectionError("blip")
+        return {"answer": f"{ctx.resource('env')}:{prompt}", "score": 99}
+
+    rt_ok = _with_mocks(prod_rt, {call_llm: flaky_mock})
+    assert await rt_ok.arun(pipeline, "hi") == "test:hi:99"
+    assert attempts == [1, 2]
+    assert real_sdk_calls == [] and gpu_exec.calls == []
+
+    # 2. Invalid mock return still triggers OutputValidationError
+    rt_bad = _with_mocks(prod_rt, {call_llm.spec.id: lambda _p: {"answer": "x"}})
+    with pytest.raises(OutputValidationError) as out_err:
+        await rt_bad.arun(pipeline, "hi")
+    assert out_err.value.node_name == "call_llm"
+
+    # 3. Slow mock still triggers NodeTimeoutError
+    async def slow_mock(_p: str) -> dict[str, Any]:
+        await anyio.sleep(0.5)
+        return {"answer": "late", "score": 1}
+
+    rt_slow = _with_mocks(prod_rt, {"/s0/@call_llm": slow_mock})
+    with pytest.raises(NodeTimeoutError) as to_err:
+        await rt_slow.arun(pipeline, "hi")
+    assert to_err.value.node_name == "call_llm"
+    assert real_sdk_calls == [] and gpu_exec.calls == []
+
+
+def test_route_by_plugin_recipe_forwards_upstream_object_directly() -> None:
+    def route_by(
+        branches: Mapping[Any, Flow[Any]],
+        *,
+        key: Callable[[Any], Any],
+        default: Flow[Any] | None = None,
+    ) -> Flow[Any]:
+        keys = tuple(branches)
+        children: list[Flow[Any]] = list(branches.values())
+        if default is not None:
+            children.append(default)
+        return custom_step(
+            "route_by",
+            "route_by",
+            children=children,
+            config={"keys": keys, "has_default": default is not None, "key_fn": key},
+            pipe_out="single",
+            child_pipe="single",
+        )
+
+    async def route_by_handler(ctx: ExtensionContext) -> Any:
+        route_key = ctx.step.config["key_fn"](ctx.pipe)
+        keys: tuple[Any, ...] = ctx.step.config["keys"]
+        for idx, candidate in enumerate(keys):
+            if candidate == route_key and type(candidate) is type(route_key):
+                return await ctx.eval_child(idx)
+        if ctx.step.config["has_default"]:
+            return await ctx.eval_child(len(keys))
+        raise RoutingError(
+            f"No route_by branch matched key {route_key!r}",
+            step_path=ctx.step_path,
+        )
+
+    @node
+    def load_user(uid: str) -> dict[str, str]:
+        return {"id": uid, "tier": "vip" if uid.startswith("v") else "std"}
+
+    @node
+    def vip_flow(user: dict[str, str]) -> str:
+        return f"vip:{user['id']}"
+
+    @node
+    def std_flow(user: dict[str, str]) -> str:
+        return f"std:{user['id']}"
+
+    rt = Runtime(extensions={"route_by": route_by_handler})
+    flow = load_user >> route_by(
+        {"vip": vip_flow}, key=lambda u: u["tier"], default=std_flow
+    )
+    assert rt.run(flow, "v-1") == "vip:v-1"
+    assert rt.run(flow, "u-2") == "std:u-2"
+
+    strict_flow = load_user >> route_by({"vip": vip_flow}, key=lambda u: u["tier"])
+    with pytest.raises(RoutingError, match="matched key 'std'"):
+        rt.run(strict_flow, "u-2")

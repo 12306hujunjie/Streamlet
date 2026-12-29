@@ -1330,3 +1330,111 @@ def test_lazy_validator_iterator_translates_errors_and_preserves_laziness() -> N
     with pytest.raises(OutputValidationError) as gen_err:
         next(gen_it)
     assert gen_err.value.node_name == "stream_gen"
+
+
+def test_validation_plan_fast_path_coercion_identity_and_arity_errors() -> None:
+    rt = Runtime()
+
+    # Identity coercion counter-examples: True == 1 and 1 == 1.0 MUST coerce types
+    @node
+    def exact_types(a: int, b: float) -> tuple[type[Any], Any, type[Any], Any]:
+        return (type(a), a, type(b), b)
+
+    t_a, v_a, t_b, v_b = rt.run(exact_types, True, 1)
+    assert t_a is int and v_a == 1
+    assert t_b is float and v_b == 1.0
+
+    # Zero-copy fast path when already exact types
+    assert rt.run(exact_types, 7, 2.5) == (int, 7, float, 2.5)
+
+    # Fast path after first arg allocates new_args (unannotated & unchanged tail)
+    @node
+    def mixed_pos(a: int, raw, c: int = 5) -> tuple[type[Any], Any, Any, int]:  # type: ignore[no-untyped-def]
+        return (type(a), a, raw, c)
+
+    marker = object()
+    ta, va, raw_out, vc = rt.run(mixed_pos, True, marker, 9)
+    assert ta is int and va == 1 and raw_out is marker and vc == 9
+    assert rt.run(mixed_pos, "3", marker) == (int, 3, marker, 5)
+
+    # Unannotated function with wrong argument count still raises InputValidationError
+    @node
+    def unannotated(x):  # type: ignore[no-untyped-def]
+        return x
+
+    with pytest.raises(InputValidationError) as arity_err:
+        rt.run(unannotated, 1, 2)
+    assert arity_err.value.node_name == "unannotated"
+    assert arity_err.value.step_path == "/@unannotated"
+
+
+def test_validation_plan_complex_signatures_step_path_and_cache_lifecycle() -> None:
+    rt = Runtime()
+
+    @node
+    def complex_sig(
+        pos_only: int,
+        /,
+        opt: float = 1.5,
+        *args: int,
+        kw_only: str,
+        **kwargs: float,
+    ) -> dict[str, Any]:
+        return {
+            "pos": (type(pos_only), pos_only),
+            "opt": (type(opt), opt),
+            "args": [(type(x), x) for x in args],
+            "kw": kw_only,
+            "kwargs": {k: (type(v), v) for k, v in kwargs.items()},
+        }
+
+    out = rt.run(complex_sig, True, 2, True, "4", kw_only="ok", x=3, y=4.5)
+    assert out == {
+        "pos": (int, 1),
+        "opt": (float, 2.0),
+        "args": [(int, 1), (int, 4)],
+        "kw": "ok",
+        "kwargs": {"x": (float, 3.0), "y": (float, 4.5)},
+    }
+    # Zero-copy slow path when nothing requires coercion
+    out_same = rt.run(complex_sig, 1, 1.5, 2, kw_only="ok", x=3.0)
+    assert out_same["args"] == [(int, 2)] and out_same["kwargs"] == {"x": (float, 3.0)}
+
+    # Step path propagation on input, output, and lazy iterator validation errors
+    @node
+    def bad_out(x: int) -> int:
+        return "not-an-int"  # type: ignore[return-value]
+
+    @node
+    def bad_stream() -> Iterable[int]:
+        return iter(["1", "oops"])  # type: ignore[arg-type]
+
+    flow_in = complex_sig(kw_only="ok")
+    with pytest.raises(InputValidationError) as in_err:
+        rt.run(flow_in, "bad")
+    assert in_err.value.step_path == "/@complex_sig"
+
+    with pytest.raises(OutputValidationError) as out_err:
+        rt.run(bad_out, 1)
+    assert out_err.value.step_path == "/@bad_out"
+
+    it = iter(rt.run(bad_stream))
+    assert next(it) == 1
+    with pytest.raises(OutputValidationError) as iter_err:
+        next(it)
+    assert iter_err.value.step_path == "/@bad_stream"
+
+    # clear_validation_cache + weakref eviction
+    def _make_ephemeral() -> tuple[weakref.ref[Any], int]:
+        def tmp(v: int) -> int:
+            return v + 1
+
+        res = rt.run(node(tmp), "10")
+        return weakref.ref(tmp), res
+
+    ref, val = _make_ephemeral()
+    assert val == 11
+    gc.collect()
+    assert ref() is None
+    clear_validation_cache()
+    assert rt.run(complex_sig, 1, kw_only="after-clear")["kw"] == "after-clear"

@@ -18,6 +18,7 @@ from streamlet import (
     RetryPolicy,
     Runtime,
     StreamletError,
+    alias,
     current_context,
     each,
     node,
@@ -668,3 +669,118 @@ async def test_runtime_and_local_runner_argument_validation() -> None:
             return read_k.run(5)
 
     assert await anyio.to_thread.run_sync(_sync_with_ctx) == 15
+
+
+async def test_each_bounded_worker_pool_order_concurrency_and_isolation() -> None:
+    active = 0
+    max_active = 0
+
+    @node
+    async def process_item(x: int) -> int:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            await anyio.sleep(0.001 if x % 5 == 0 else 0.0)
+            return x * 3 + 1
+        finally:
+            active -= 1
+
+    rt = Runtime()
+    items = list(range(300))
+    out = await rt.arun(each(process_item, concurrency=8), items)
+    assert out == [x * 3 + 1 for x in items]
+    assert 1 <= max_active <= 8
+
+    # Single-item fast path and strict sequential concurrency=1
+    assert await rt.arun(each(process_item, concurrency=4), [42]) == [127]
+    seq_order: list[int] = []
+
+    @node
+    async def record_seq(x: int) -> int:
+        seq_order.append(x)
+        await anyio.sleep(0.001 if x == 0 else 0.0)
+        return x * 2
+
+    assert await rt.arun(each(record_seq, concurrency=1), [0, 1, 2, 3]) == [0, 2, 4, 6]
+    assert seq_order == [0, 1, 2, 3]
+
+    # Saved outputs via alias().output stay isolated per iteration
+    @node
+    def seed(x: int) -> int:
+        return x + 100
+
+    @node
+    async def combine(val: int, orig: int) -> tuple[int, int]:
+        await anyio.sleep(0.001 * (3 - orig % 4))
+        return (orig, val)
+
+    s = alias("s", seed)
+    per_item = s >> combine(orig=s.output)
+    assert await rt.arun(each(per_item, concurrency=4), [1, 2, 3, 4]) == [
+        (101, 101),
+        (102, 102),
+        (103, 103),
+        (104, 104),
+    ]
+
+
+async def test_each_worker_pool_fail_fast_group_and_atomic_generator() -> None:
+    started: list[int] = []
+    cancelled_items: list[int] = []
+    gate = anyio.Event()
+
+    @node
+    async def fail_fast_item(x: int) -> int:
+        started.append(x)
+        if x == 0:
+            await gate.wait()
+            raise ValueError("boom-0")
+        if x == 1:
+            gate.set()
+        try:
+            await anyio.sleep(5.0)
+        except anyio.get_cancelled_exc_class():
+            cancelled_items.append(x)
+            raise
+        return x
+
+    rt = Runtime()
+    with pytest.raises(ValueError, match="boom-0"):
+        await rt.arun(each(fail_fast_item, concurrency=3), list(range(50)))
+    assert len(started) <= 4
+    assert cancelled_items
+
+    # Simultaneous worker failures collect into ExceptionGroup
+    ready = anyio.Event()
+    arrived = 0
+
+    @node
+    async def dual_boom(x: int) -> int:
+        nonlocal arrived
+        arrived += 1
+        if arrived == 2:
+            ready.set()
+        await ready.wait()
+        raise KeyError(f"bad-{x}")
+
+    with pytest.raises(ExcGroup) as eg_info:
+        await rt.arun(each(dual_boom, concurrency=2), [10, 20])
+    assert sorted(str(e) for e in eg_info.value.exceptions) == ["'bad-10'", "'bad-20'"]
+
+    # Counter-example: lazy generator failing mid-stream triggers 0 item side effects
+    side_effects: list[int] = []
+
+    @node
+    def touch(x: int) -> int:
+        side_effects.append(x)
+        return x
+
+    def broken_gen() -> Any:
+        yield 0
+        yield 1
+        raise RuntimeError("generator exploded")
+
+    with pytest.raises(RuntimeError, match="generator exploded"):
+        await rt.arun(each(touch, concurrency=4), broken_gen())
+    assert side_effects == []

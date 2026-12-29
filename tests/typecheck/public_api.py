@@ -30,6 +30,7 @@ from streamlet import (
     safe,
 )
 from streamlet.compiler import CompiledFlow, PipeMode, ResolvedRef
+from streamlet.exceptions import RetryExhaustedError
 from streamlet.flow import custom_step
 from streamlet.plugins import (
     EMPTY_MAPPING,
@@ -151,6 +152,11 @@ async def check_combinator_inference() -> None:
     assert_type(res_str.unwrap_or("fallback"), str)
     assert_type(res_str.unwrap_or(0), str | int)
     assert_type(res_str.unwrap_error(), ErrorRecord)
+    res_int = safe(inc).run(1)
+    res_obj: Result[object] = res_int
+    assert_type(res_int.unwrap_or(0), int)
+    assert_type(res_int.unwrap_or("none"), int | str)
+    del res_obj
 
     f_loop = loop(inc, until=lambda v: v.bit_length() > 3, max_steps=3)
     assert_type(f_loop, Flow[int])
@@ -224,7 +230,11 @@ async def check_combinator_inference() -> None:
     _ = InputValidationError("i")
     _ = OutputValidationError("o")
     _ = RoutingError("r")
-    _ = StreamletError("x")
+    err_base = StreamletError("x")
+    assert_type(err_base.step_path, str | None)
+    err_retry = RetryExhaustedError("r")
+    assert_type(err_retry.attempt_errors, tuple[str, ...])
+    assert_type(err_retry.step_path, str | None)
     _ = FlowDefinitionError("w")
 
 
@@ -232,6 +242,7 @@ class _MyMiddleware:
     async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
         assert_type(call.remaining_timeout(), float | None)
         assert_type(call.is_cancelled(), bool)
+        assert_type(call.last_error, ErrorRecord | None)
         return await call_next(call)
 
 

@@ -497,14 +497,16 @@ def test_top_level_exports_exact_20() -> None:
 def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
     assert len(exceptions_mod.__all__) == 10
     assert len(compiler_mod.__all__) == 5
-    assert len(plugins_mod.__all__) == 19
+    assert len(plugins_mod.__all__) == 20
     assert len(validation_mod.__all__) == 4
     assert len(runner_mod.__all__) == 6
     assert len(runtime_mod.__all__) == 2
     assert len(flow_mod.__all__) == 10
-    assert len(steps_mod.__all__) == 28
+    assert len(steps_mod.__all__) == 27
 
     assert not hasattr(runner_mod, "toggle_validation_middleware")
+    assert "freeze_mapping" not in steps_mod.__all__
+    assert "EMPTY_MAPPING" in plugins_mod.__all__
     assert "ChildEvaluator" in plugins_mod.__all__
     assert "_seen" not in inspect.signature(ErrorRecord.from_exception).parameters
 
@@ -551,28 +553,30 @@ def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
     assert timed_call.is_cancelled() is True
 
 
-def test_architecture_13_module_dag_layers_and_zero_asyncio() -> None:
+def test_architecture_15_module_dag_layers_and_zero_asyncio() -> None:
     pkg_dir = Path(__file__).resolve().parents[1] / "src" / "streamlet"
     py_files = sorted(pkg_dir.rglob("*.py"))
-    layers = {
-        "exceptions": 0,
-        "_route_key": 0,
-        "_helpers": 1,
-        "steps": 2,
-        "compiler": 3,
-        "plugins": 4,
-        "validation": 5,
-        "_concurrency": 5,
-        "_middlewares": 6,
-        "runner": 7,
-        "runtime": 8,
-        "flow": 9,
-        "streamlet": 10,
+    layers: dict[str, tuple[int, int]] = {
+        "exceptions": (0, 0),
+        "_route_key": (0, 0),
+        "_helpers": (1, 0),
+        "_step_ops": (2, 0),
+        "steps": (2, 1),
+        "compiler": (3, 0),
+        "plugins": (4, 0),
+        "validation": (5, 0),
+        "_concurrency": (5, 0),
+        "_middlewares": (6, 0),
+        "_evaluator": (7, 0),
+        "runner": (7, 1),
+        "runtime": (8, 0),
+        "flow": (9, 0),
+        "streamlet": (10, 0),
     }
     actual_mods = {"streamlet" if p.stem == "__init__" else p.stem for p in py_files}
     assert actual_mods == set(layers)
-    assert len(py_files) == 13
-    assert len([m for m in actual_mods if m.startswith("_")]) == 4
+    assert len(py_files) == 15
+    assert len([m for m in actual_mods if m.startswith("_")]) == 6
     assert len([m for m in actual_mods if not m.startswith("_")]) == 9
 
     dispatch_guards = 0
@@ -605,6 +609,9 @@ def test_architecture_13_module_dag_layers_and_zero_asyncio() -> None:
                 if (
                     isinstance(ast_node.func, ast.Name)
                     and ast_node.func.id == "assert_all_step_types_covered"
+                ) or (
+                    isinstance(ast_node.func, ast.Attribute)
+                    and ast_node.func.attr == "assert_all_step_types_covered"
                 ):
                     dispatch_guards += 1
                 if (
@@ -620,7 +627,7 @@ def test_architecture_13_module_dag_layers_and_zero_asyncio() -> None:
                 f"Layer violation: {mod} (L{layers[mod]}) imports "
                 f"{dep} (L{layers[dep]})"
             )
-    assert dispatch_guards == 5
+    assert dispatch_guards == 4
 
 
 def test_suite_hygiene_imports_monkeypatch_and_compact_tests() -> None:

@@ -24,6 +24,7 @@ from streamlet.exceptions import (
 from streamlet.plugins import NodeCall
 
 _T = TypeVar("_T")
+_UNSET: Final[object] = object()
 
 
 # --- Core Concurrency Primitives ---
@@ -96,20 +97,6 @@ class _ScopedCancelEvent(threading.Event):
     def tracks_all_scopes(self, scopes: tuple[anyio.CancelScope, ...]) -> bool:
         return not self._finished and all(scope in self._scopes for scope in scopes)
 
-    def _is_outer_or_deadline_cancelled(self) -> bool:
-        if self._parent is not None and self._parent.is_set():
-            return True
-        if any(scope.cancel_called for scope in self._scopes):
-            return True
-        return (
-            self._deadline_mono is not None and time.monotonic() >= self._deadline_mono
-        )
-
-    def _is_async_task_cancelled(self) -> bool:
-        return (
-            threading.get_ident() == self._owner_thread and _is_current_task_cancelled()
-        )
-
     def is_set(self) -> bool:
         if super().is_set():
             return True
@@ -134,14 +121,28 @@ class _ScopedCancelEvent(threading.Event):
             if self.is_set():
                 return True
             if deadline is None:
-                poll_interval_s = 0.02
+                poll_interval_seconds = 0.02
             else:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
+                remaining_seconds = deadline - time.monotonic()
+                if remaining_seconds <= 0.0:
                     return self.is_set()
-                poll_interval_s = min(0.02, remaining)
-            if super().wait(poll_interval_s):
+                poll_interval_seconds = min(0.02, remaining_seconds)
+            if super().wait(poll_interval_seconds):
                 return True
+
+    def _is_outer_or_deadline_cancelled(self) -> bool:
+        if self._parent is not None and self._parent.is_set():
+            return True
+        if any(scope.cancel_called for scope in self._scopes):
+            return True
+        return (
+            self._deadline_mono is not None and time.monotonic() >= self._deadline_mono
+        )
+
+    def _is_async_task_cancelled(self) -> bool:
+        return (
+            threading.get_ident() == self._owner_thread and _is_current_task_cancelled()
+        )
 
 
 @dataclass(slots=True)
@@ -154,10 +155,34 @@ class _FlowTimeoutTracker:
             self.timed_out_node = node_name
 
 
+def cap_timeout_to_flow_deadline(
+    node_timeout_seconds: float | None,
+    *,
+    flow_deadline_mono: float | None,
+    flow_timeout_seconds: float | None,
+    run_id: str,
+    node_name: str,
+    detail: str,
+) -> float | None:
+    """Cap a node attempt timeout to the remaining flow deadline."""
+    if flow_deadline_mono is None:
+        return node_timeout_seconds
+    remaining_seconds = flow_deadline_mono - time.monotonic()
+    if remaining_seconds <= 0.0:
+        raise _build_flow_timeout_error(
+            run_id,
+            flow_timeout_seconds,
+            detail=detail,
+            node_name=node_name,
+        )
+    if node_timeout_seconds is None:
+        return remaining_seconds
+    return min(node_timeout_seconds, remaining_seconds)
+
+
 # --- ContextVar Tracking & Internal Helpers ---
 
 
-_UNSET: Final[object] = object()
 # Track enclosing framework CancelScopes so sync worker threads can poll
 # cancellation reliably; reset on LocalRunner.arun() entry so a
 # CancelScope(shield=True) cleanup flow starts with an isolated scope stack.

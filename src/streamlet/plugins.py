@@ -1,4 +1,4 @@
-"""Layer 4: Plugin protocols, execution context, Result/ErrorRecord DTOs, and codecs."""
+"""Layer 4: Plugin protocols, execution context, outcomes, and serialization."""
 
 from __future__ import annotations
 
@@ -22,56 +22,14 @@ from typing import (
 
 import cloudpickle
 
-from streamlet._helpers import (
-    EMPTY_MAPPING,
-    exception_group_children,
-    flatten_exception_group,
-    freeze_mapping,
-    is_exception_retryable,
-    safe_str,
-    validate_bool,
-)
+from streamlet import _helpers
+from streamlet._helpers import EMPTY_MAPPING
 from streamlet.compiler import CompiledFlow
 from streamlet.exceptions import StreamletError, UnexpectedAwaitableError
 from streamlet.steps import CustomStep, NodeSpec, RetryPolicy
 
-__all__ = [
-    "NO_PIPE",
-    "ChildEvaluator",
-    "ErrorRecord",
-    "ExtensionContext",
-    "ExtensionHandler",
-    "FlowContext",
-    "FlowRunner",
-    "Middleware",
-    "NextCall",
-    "NodeCall",
-    "NodeContext",
-    "NodeExecutor",
-    "Result",
-    "current_context",
-    "dumps",
-    "loads",
-    "run_node_callable",
-    "run_node_callable_sync",
-    "use_flow_context",
-]
-
 _T_co = TypeVar("_T_co", covariant=True)
 _U = TypeVar("_U")
-
-
-class _NoPipeType:
-    __slots__ = ()
-
-    def __repr__(self) -> str:
-        return "NO_PIPE"
-
-    def __reduce__(self) -> str:
-        return "NO_PIPE"
-
-
-NO_PIPE: Final[_NoPipeType] = _NoPipeType()
 
 NextCall: TypeAlias = Callable[["NodeCall"], Awaitable[Any]]
 
@@ -111,7 +69,7 @@ class NodeExecutor(Protocol):
 
 @runtime_checkable
 class Middleware(Protocol):
-    """Explicit onion interceptor wrapping leaf node execution."""
+    """Layered interceptor wrapping leaf node execution."""
 
     async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
         """Intercept ``call`` and delegate downstream via ``call_next``."""
@@ -123,6 +81,19 @@ class ExtensionHandler(Protocol):
 
     async def __call__(self, ctx: ExtensionContext) -> Any:
         """Evaluate the custom step described by ``ctx``."""
+
+
+class _NoPipeType:
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "NO_PIPE"
+
+    def __reduce__(self) -> str:
+        return "NO_PIPE"
+
+
+NO_PIPE: Final[_NoPipeType] = _NoPipeType()
 
 
 class ChildEvaluator(Protocol):
@@ -195,9 +166,11 @@ class FlowContext:
     )
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "metadata", freeze_mapping(self.metadata))
+        object.__setattr__(self, "metadata", _helpers.freeze_mapping(self.metadata))
         object.__setattr__(
-            self, "_resources", freeze_mapping(self._resources, recursive=False)
+            self,
+            "_resources",
+            _helpers.freeze_mapping(self._resources, recursive=False),
         )
 
     def resource(self, key: str) -> Any:
@@ -205,7 +178,7 @@ class FlowContext:
         return self._resources[key]
 
 
-# --- Invocation Envelopes & Fault-Isolation DTOs ---
+# --- Invocation Envelopes & Fault-Isolation Records ---
 
 
 @dataclass(frozen=True, slots=True)
@@ -231,10 +204,14 @@ class NodeCall:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "args", tuple(self.args))
-        object.__setattr__(self, "kwargs", freeze_mapping(self.kwargs, recursive=False))
-        object.__setattr__(self, "metadata", freeze_mapping(self.metadata))
         object.__setattr__(
-            self, "resources", freeze_mapping(self.resources, recursive=False)
+            self, "kwargs", _helpers.freeze_mapping(self.kwargs, recursive=False)
+        )
+        object.__setattr__(self, "metadata", _helpers.freeze_mapping(self.metadata))
+        object.__setattr__(
+            self,
+            "resources",
+            _helpers.freeze_mapping(self.resources, recursive=False),
         )
 
     def remaining_timeout(self) -> float | None:
@@ -283,11 +260,15 @@ class ExtensionContext:
     def __post_init__(self) -> None:
         object.__setattr__(self, "entry_args", tuple(self.entry_args))
         object.__setattr__(
-            self, "entry_kwargs", freeze_mapping(self.entry_kwargs, recursive=False)
+            self,
+            "entry_kwargs",
+            _helpers.freeze_mapping(self.entry_kwargs, recursive=False),
         )
-        object.__setattr__(self, "metadata", freeze_mapping(self.metadata))
+        object.__setattr__(self, "metadata", _helpers.freeze_mapping(self.metadata))
         object.__setattr__(
-            self, "resources", freeze_mapping(self.resources, recursive=False)
+            self,
+            "resources",
+            _helpers.freeze_mapping(self.resources, recursive=False),
         )
 
     def remaining_timeout(self) -> float | None:
@@ -359,7 +340,7 @@ class Result(Generic[_T_co]):
     error: ErrorRecord | None = None
 
     def __post_init__(self) -> None:
-        validate_bool("ok", self.ok)
+        _helpers.validate_bool("ok", self.ok)
         if self.error is not None and not isinstance(self.error, ErrorRecord):
             raise TypeError(
                 "Result error must be ErrorRecord or None, "
@@ -461,20 +442,20 @@ def _extract_cause(exc: BaseException) -> BaseException | None:
     if cause is None and not exc.__suppress_context__:
         cause = exc.__context__
     if cause is None:
-        sub_exceptions = exception_group_children(exc)
+        sub_exceptions = _helpers.exception_group_children(exc)
         if sub_exceptions is not None:
             cause = sub_exceptions[0]
     return cause if isinstance(cause, BaseException) else None
 
 
 def _format_exception_message(exc: BaseException) -> str:
-    base_msg = safe_str(exc)
-    if exception_group_children(exc) is None:
+    base_msg = _helpers.safe_str(exc)
+    if _helpers.exception_group_children(exc) is None:
         return base_msg
-    leaves = flatten_exception_group(exc)
+    leaves = _helpers.flatten_exception_group(exc)
     parts: list[str] = []
     for leaf in leaves:
-        leaf_msg = safe_str(leaf)
+        leaf_msg = _helpers.safe_str(leaf)
         parts.append(
             f"{type(leaf).__name__}: {leaf_msg}" if leaf_msg else type(leaf).__name__
         )
@@ -495,7 +476,9 @@ def _error_record_from_exception(
         for base in exc_type.__mro__
         if issubclass(base, BaseException)
     )
-    resolved_retryable = is_exception_retryable(exc) if retryable is None else retryable
+    resolved_retryable = (
+        _helpers.is_exception_retryable(exc) if retryable is None else retryable
+    )
     next_seen = seen | {id(exc)}
     raw_cause = _extract_cause(exc)
     cause_record = (
@@ -507,10 +490,10 @@ def _error_record_from_exception(
     node_name = raw_node_name if isinstance(raw_node_name, str) else None
     raw_step_path = getattr(exc, "step_path", None)
     step_path = raw_step_path if isinstance(raw_step_path, str) else None
-    if exception_group_children(exc) is not None:
+    if _helpers.exception_group_children(exc) is not None:
         sub_errors = tuple(
             _error_record_from_exception(cls, leaf, retryable=None, seen=next_seen)
-            for leaf in flatten_exception_group(exc)
+            for leaf in _helpers.flatten_exception_group(exc)
             if id(leaf) not in next_seen
         )
     else:
@@ -589,3 +572,31 @@ def _check_sync_result(spec: NodeSpec, raw: Any) -> Any:
             node_name=spec.name,
         )
     return raw
+
+
+__all__ = [
+    # 4 core protocols & callback types (6)
+    "FlowRunner",
+    "NodeExecutor",
+    "Middleware",
+    "ExtensionHandler",
+    "ChildEvaluator",
+    "NextCall",
+    # Execution context (4)
+    "FlowContext",
+    "NodeContext",
+    "current_context",
+    "use_flow_context",
+    # Envelopes, outcomes & sentinels (6)
+    "NodeCall",
+    "ExtensionContext",
+    "Result",
+    "ErrorRecord",
+    "NO_PIPE",
+    "EMPTY_MAPPING",
+    # Serialization & invocation helpers (4)
+    "dumps",
+    "loads",
+    "run_node_callable",
+    "run_node_callable_sync",
+]

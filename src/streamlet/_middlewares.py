@@ -12,7 +12,7 @@ from typing import Any, NoReturn
 import anyio
 import anyio.lowlevel
 
-from streamlet import plugins
+from streamlet import _concurrency, _helpers, plugins
 from streamlet._concurrency import (
     _ACTIVE_CANCEL_SCOPES,
     _FLOW_TIMEOUT_TRACKER,
@@ -21,7 +21,6 @@ from streamlet._concurrency import (
     _ScopedCancelEvent,
     _with_cancel_scope,
 )
-from streamlet._helpers import safe_str, validate_bool, validate_positive_finite
 from streamlet.exceptions import (
     FlowControlSignal,
     FlowTimeoutError,
@@ -40,14 +39,14 @@ def default_middlewares(
     *,
     validate: bool = True,
 ) -> tuple[plugins.Middleware, ...]:
-    """Build the default explicit onion middleware stack in outer-to-inner order.
+    """Build the default explicit layered middleware stack in outer-to-inner order.
 
     Default order:
     ``(*before_retry, RetryMiddleware(), *per_attempt,
     [PydanticValidationMiddleware()], TimeoutMiddleware())``.
     """
     stack: list[plugins.Middleware] = [*before_retry, RetryMiddleware(), *per_attempt]
-    if validate_bool("validate", validate):
+    if _helpers.validate_bool("validate", validate):
         stack.append(PydanticValidationMiddleware())
     stack.append(TimeoutMiddleware())
     return tuple(stack)
@@ -74,7 +73,7 @@ class TimeoutMiddleware:
             and call._flow_deadline_mono is not None
             and effective_deadline >= call._flow_deadline_mono
         ):
-            # LocalRunner._eval_root exclusively owns flow_timeout via its outer
+            # _RunSession.run exclusively owns flow_timeout via its outer
             # fail_after scope; skip creating a competing inner scope here.
             return await call_next(call)
         return await self._run_with_scope(
@@ -143,16 +142,26 @@ class RetryMiddleware:
         while True:
             await _check_not_cancelled(call)
             try:
-                attempt_call = _cap_timeout_to_flow_deadline(
-                    replace(call, attempt=attempt)
+                effective_timeout = _concurrency.cap_timeout_to_flow_deadline(
+                    call.timeout_seconds,
+                    flow_deadline_mono=call._flow_deadline_mono,
+                    flow_timeout_seconds=call._flow_timeout_s,
+                    run_id=call.run_id,
+                    node_name=call.spec.name,
+                    detail="before retry",
+                )
+                attempt_call = replace(
+                    call, attempt=attempt, timeout_seconds=effective_timeout
                 )
                 return await _invoke_attempt(attempt_call, call_next)
             except Exception as exc:
                 if not policy.should_retry(exc):
                     raise
-                delay_s = _check_retry_budgets(call, policy, attempt, started_at, exc)
-                if delay_s > 0.0:
-                    await anyio.sleep(delay_s)
+                delay_seconds = _check_retry_budgets(
+                    call, policy, attempt, started_at, exc
+                )
+                if delay_seconds > 0.0:
+                    await anyio.sleep(delay_seconds)
                 attempt += 1
 
 
@@ -214,7 +223,7 @@ class LoggingMiddleware:
                 call.spec.name,
                 call.attempt,
                 duration_ms,
-                f"{type(exc).__name__}: {safe_str(exc)}",
+                f"{type(exc).__name__}: {_helpers.safe_str(exc)}",
             )
             raise
         duration_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
@@ -237,7 +246,7 @@ def _toggle_validation_middleware(
     current: tuple[plugins.Middleware, ...], validate: bool
 ) -> tuple[plugins.Middleware, ...]:
     """Return ``current`` with :class:`PydanticValidationMiddleware` toggled."""
-    if not validate_bool("validate", validate):
+    if not _helpers.validate_bool("validate", validate):
         return tuple(
             mw for mw in current if not isinstance(mw, PydanticValidationMiddleware)
         )
@@ -258,7 +267,7 @@ def _resolve_timeout_budget(
     call: plugins.NodeCall, now: float
 ) -> tuple[float, float] | None:
     requested_timeout = (
-        validate_positive_finite("timeout_seconds", call.timeout_seconds)
+        _helpers.validate_positive_finite("timeout_seconds", call.timeout_seconds)
         if call.timeout_seconds is not None
         else None
     )
@@ -269,9 +278,9 @@ def _resolve_timeout_budget(
     for deadline in (call._deadline_mono, call._flow_deadline_mono):
         if deadline is None:
             continue
-        remaining_s = deadline - now
-        if best_timeout is None or remaining_s < best_timeout:
-            best_timeout = remaining_s
+        remaining_seconds = deadline - now
+        if best_timeout is None or remaining_seconds < best_timeout:
+            best_timeout = remaining_seconds
             best_deadline = deadline
     if best_timeout is None or best_deadline is None:
         return None
@@ -326,25 +335,6 @@ async def _raise_timeout_error(
     raise err from cause
 
 
-def _cap_timeout_to_flow_deadline(call: plugins.NodeCall) -> plugins.NodeCall:
-    if call._flow_deadline_mono is None:
-        return call
-    remaining_s = call._flow_deadline_mono - time.monotonic()
-    if remaining_s <= 0.0:
-        raise _build_flow_timeout_error(
-            call.run_id,
-            call._flow_timeout_s,
-            detail="before retry",
-            node_name=call.spec.name,
-        )
-    effective_timeout = (
-        remaining_s
-        if call.timeout_seconds is None
-        else min(call.timeout_seconds, remaining_s)
-    )
-    return replace(call, timeout_seconds=effective_timeout)
-
-
 def _check_retry_budgets(
     call: plugins.NodeCall,
     policy: RetryPolicy,
@@ -358,15 +348,15 @@ def _check_retry_budgets(
             raise exc
         raise RetryExhaustedError(
             f"Node {node_name!r} exhausted {policy.max_attempts} attempts: "
-            f"{safe_str(exc)}",
+            f"{_helpers.safe_str(exc)}",
             attempts=policy.max_attempts,
             last_exception=exc,
             node_name=node_name,
         ) from exc
-    delay_s = policy.compute_delay(attempt)
+    delay_seconds = policy.compute_delay(attempt)
     if (
         policy.max_total_seconds is not None
-        and (time.monotonic() - started_at) + delay_s >= policy.max_total_seconds
+        and (time.monotonic() - started_at) + delay_seconds >= policy.max_total_seconds
     ):
         raise RetryExhaustedError(
             f"Node {node_name!r} exceeded max_total_seconds "
@@ -377,7 +367,7 @@ def _check_retry_budgets(
         ) from exc
     if (
         call._flow_deadline_mono is not None
-        and time.monotonic() + delay_s >= call._flow_deadline_mono
+        and time.monotonic() + delay_seconds >= call._flow_deadline_mono
     ):
         raise _build_flow_timeout_error(
             call.run_id,
@@ -385,7 +375,7 @@ def _check_retry_budgets(
             detail="during retry backoff",
             node_name=node_name,
         ) from exc
-    return delay_s
+    return delay_seconds
 
 
 async def _invoke_attempt(call: plugins.NodeCall, call_next: plugins.NextCall) -> Any:

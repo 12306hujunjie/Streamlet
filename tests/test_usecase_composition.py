@@ -689,7 +689,7 @@ def test_par_strict_unpacking_preserves_optional_defaults() -> None:
     assert rt.run(parallel(inc, dbl, sqr) >> summarize, 3) == ((4, 6, 9), "default")
 
     assert (
-        PipeMode.UNPACK_PAR
+        PipeMode.UNPACK_PARALLEL
         in (parallel(inc, dbl) >> merge).compile().pipe_modes.values()
     )
     assert rt.run(parallel(inc, dbl) >> merge, 3) == (4, 6, "ok")
@@ -697,7 +697,7 @@ def test_par_strict_unpacking_preserves_optional_defaults() -> None:
         (parallel(inc, dbl, sqr) >> merge).compile()
 
     assert (
-        PipeMode.UNPACK_PAR
+        PipeMode.UNPACK_PARALLEL
         in (parallel(inc, dbl) >> collect).compile().pipe_modes.values()
     )
     assert rt.run(parallel(inc) >> collect, 3) == (4,)
@@ -755,7 +755,7 @@ def test_route_and_catch_par_arity_merging() -> None:
     same_par_route = (
         pick >> {"a": parallel(inc, dbl), "b": parallel(dbl, inc)} >> merge_two
     ).compile()
-    assert PipeMode.UNPACK_PAR in same_par_route.pipe_modes.values()
+    assert PipeMode.UNPACK_PARALLEL in same_par_route.pipe_modes.values()
     assert rt.run(same_par_route, "a") == 22
     assert rt.run(same_par_route, "b") == 22
 
@@ -768,7 +768,7 @@ def test_route_and_catch_par_arity_merging() -> None:
     same_par_catch = (
         (parallel(maybe_fail, dbl) | parallel(dbl, inc)) >> merge_two
     ).compile()
-    assert PipeMode.UNPACK_PAR in same_par_catch.pipe_modes.values()
+    assert PipeMode.UNPACK_PARALLEL in same_par_catch.pipe_modes.values()
     assert rt.run(same_par_catch, 2) == 24
     assert rt.run(same_par_catch, -1) == -20
 

@@ -8,25 +8,10 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Final, Literal, TypeAlias
 
-from streamlet import steps
-from streamlet._helpers import (
-    EMPTY_MAPPING,
-    assert_all_step_types_covered,
-    bind_signature,
-    freeze_mapping,
-    inspect_signature,
-)
+from streamlet import _helpers, _step_ops, steps
+from streamlet._helpers import EMPTY_MAPPING
 from streamlet.exceptions import FlowDefinitionError
 from streamlet.steps import FlowStep, NodeSpec, StepPath
-
-__all__ = [
-    "CompiledFlow",
-    "PipeMode",
-    "ResolvedRef",
-    "compile_flow",
-    "to_static_path",
-]
-
 
 # --- Public Compilation Artifacts & Entry Points ---
 
@@ -36,26 +21,24 @@ class PipeMode(str, Enum):
 
     NONE = "none"
     SINGLE = "single"
-    UNPACK_PAR = "unpack_par"
+    UNPACK_PARALLEL = "unpack_parallel"
     DISCARD = "discard"
 
 
 @dataclass(frozen=True, slots=True)
 class ResolvedRef:
-    """Process-independent lexical address for an ``OutputRef``."""
+    """Process-independent location for an ``OutputRef``."""
 
     target_static_path: StepPath
     scope_depth: int
-    rel_path: StepPath
+    relative_path: StepPath
 
 
 @dataclass(frozen=True, slots=True)
 class CompiledFlow:
     """Frozen, serializable compilation artifact consumed by runners.
 
-    ``resolved_refs`` is keyed by canonical bind-site paths constructed via
-    :func:`~streamlet.steps.bound_arg_path` and
-    :func:`~streamlet.steps.bound_kwarg_path`.
+    ``resolved_refs`` maps each bound argument path to its :class:`ResolvedRef`.
     """
 
     step: FlowStep
@@ -79,7 +62,7 @@ def compile_flow(step: FlowStep) -> CompiledFlow:
     state = _CompileState(step_ids=step_ids)
     root_ctx = _CompileContext(
         static_path=(),
-        rel_path=(),
+        relative_path=(),
         scope_depth=0,
         is_entry=True,
         pipe=_PIPE_EMPTY,
@@ -94,10 +77,10 @@ def compile_flow(step: FlowStep) -> CompiledFlow:
     return CompiledFlow(
         step=step,
         structure_hash=steps.structure_hash(step),
-        node_specs=freeze_mapping(state.node_specs),
-        pipe_modes=freeze_mapping(state.pipe_modes),
-        loop_repeat_modes=freeze_mapping(state.loop_repeat_modes),
-        resolved_refs=freeze_mapping(state.resolved_refs),
+        node_specs=_helpers.freeze_mapping(state.node_specs),
+        pipe_modes=_helpers.freeze_mapping(state.pipe_modes),
+        loop_repeat_modes=_helpers.freeze_mapping(state.loop_repeat_modes),
+        resolved_refs=_helpers.freeze_mapping(state.resolved_refs),
         saved_output_paths=saved_output_paths,
         custom_kinds=frozenset(state.custom_kinds),
     )
@@ -108,7 +91,7 @@ def to_static_path(path: StepPath) -> StepPath:
     return tuple(_normalize_segment(segment) for segment in path)
 
 
-# --- Internal Compiler State ---
+# --- Internal Compiler State & Value Objects ---
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,10 +122,30 @@ _NO_BIND: Final[_PendingBind] = _PendingBind()
 
 
 @dataclass(frozen=True, slots=True)
+class _ParamArity:
+    min_positional: int
+    max_positional: int | None
+    only_star_args: bool = False
+
+    def accepts(self, arg_count: int) -> bool:
+        return arg_count >= self.min_positional and (
+            self.max_positional is None or arg_count <= self.max_positional
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _UnboundParams:
+    unbound: tuple[inspect.Parameter, ...]
+    blocked_required: tuple[inspect.Parameter, ...]
+    missing_kwonly: tuple[inspect.Parameter, ...]
+    blocked: bool
+
+
+@dataclass(frozen=True, slots=True)
 class _OutputTarget:
     target_static_path: StepPath
     scope_depth: int
-    rel_path: StepPath
+    relative_path: StepPath
 
 
 class _DuplicateOutputTarget:
@@ -156,7 +159,7 @@ _OutputScopeEntry: TypeAlias = _OutputTarget | _DuplicateOutputTarget
 @dataclass(frozen=True, slots=True)
 class _CompileContext:
     static_path: StepPath
-    rel_path: StepPath
+    relative_path: StepPath
     scope_depth: int
     is_entry: bool
     pipe: _PipeShape
@@ -170,7 +173,7 @@ class _CompileContext:
         return replace(
             self,
             static_path=(*self.static_path, *segments),
-            rel_path=(*self.rel_path, *segments),
+            relative_path=(*self.relative_path, *segments),
             bind_depth=0,
             **updates,
         )
@@ -194,6 +197,13 @@ class _CompileResult:
     exported: Mapping[int, _OutputScopeEntry]
 
 
+@dataclass(frozen=True, slots=True)
+class _LoopRepeatSpec:
+    pipe: _PipeShape
+    loop_path: StepPath
+    out_modes: dict[tuple[StepPath, StepPath], PipeMode]
+
+
 # --- Step Compilers ---
 
 
@@ -207,10 +217,10 @@ def _compile_node(
     step: steps.NodeStep, ctx: _CompileContext, state: _CompileState
 ) -> _CompileResult:
     spec = step.spec
-    segment = steps.node_segment(spec.name)
+    segment = _step_ops.node_segment(spec.name)
     leaf_static = (*ctx.static_path, segment)
-    leaf_rel = (*ctx.rel_path, segment)
-    signature = inspect_signature(spec.fn, node_name=spec.name)
+    leaf_relative = (*ctx.relative_path, segment)
+    signature = _helpers.inspect_signature(spec.fn, node_name=spec.name)
     if ctx.is_entry:
         _validate_partial_bind(signature, spec, ctx.pending_bind)
         mode = (
@@ -220,19 +230,15 @@ def _compile_node(
             else PipeMode.NONE
         )
     else:
-        min_positional, max_positional, only_star_args = _compute_remaining_args(
-            signature, spec, ctx.pending_bind
-        )
-        mode = _select_pipe_mode(
-            spec, ctx.pipe, min_positional, max_positional, only_star_args
-        )
+        arity = _compute_remaining_args(signature, spec, ctx.pending_bind)
+        mode = _select_pipe_mode(spec, ctx.pipe, arity)
     _register_spec(spec, state)
     state.pipe_modes[leaf_static] = mode
     output_shape = _PIPE_EMPTY if spec.discard_output else _PIPE_SINGLE
     target = _OutputTarget(
         target_static_path=leaf_static,
         scope_depth=ctx.scope_depth,
-        rel_path=leaf_rel,
+        relative_path=leaf_relative,
     )
     return _export_output_target(step, output_shape, target)
 
@@ -243,14 +249,14 @@ def _compile_bind(
     for index, arg in enumerate(step.args):
         _check_bound_value(
             arg,
-            steps.bound_arg_path(ctx.static_path, ctx.bind_depth, index),
+            _step_ops.bound_arg_path(ctx.static_path, ctx.bind_depth, index),
             ctx,
             state,
         )
     for key, value in step.kwargs.items():
         _check_bound_value(
             value,
-            steps.bound_kwarg_path(ctx.static_path, ctx.bind_depth, key),
+            _step_ops.bound_kwarg_path(ctx.static_path, ctx.bind_depth, key),
             ctx,
             state,
         )
@@ -263,7 +269,7 @@ def _compile_bind(
     target = _OutputTarget(
         target_static_path=ctx.static_path,
         scope_depth=ctx.scope_depth,
-        rel_path=ctx.rel_path,
+        relative_path=ctx.relative_path,
     )
     return _export_output_target(step, result.output, target, result.exported)
 
@@ -276,7 +282,7 @@ def _compile_sequence(
     pipe = ctx.pipe
     for index, child in enumerate(step.steps):
         child_ctx = ctx.enter(
-            steps.sequence_segment(index),
+            _step_ops.sequence_segment(index),
             is_entry=ctx.is_entry if index == 0 else False,
             pipe=pipe,
             pending_bind=ctx.pending_bind if index == 0 else _NO_BIND,
@@ -296,7 +302,9 @@ def _compile_parallel(
     for index, branch in enumerate(step.branches):
         branch_result = _compile_step(
             branch,
-            ctx.enter(steps.parallel_segment(index), allow_ignoring_entry_args=True),
+            ctx.enter(
+                _step_ops.parallel_segment(index), allow_ignoring_entry_args=True
+            ),
             state,
         )
         _merge_visible_outputs(exported, branch_result.exported)
@@ -313,8 +321,8 @@ def _compile_each(
     if not ctx.is_entry:
         _require_non_empty_pipe(ctx.pipe, "each()", "an iterable input")
     body_ctx = _CompileContext(
-        static_path=(*ctx.static_path, steps.PATH_EACH_WILDCARD),
-        rel_path=(),
+        static_path=(*ctx.static_path, _step_ops.PATH_EACH_WILDCARD),
+        relative_path=(),
         scope_depth=ctx.scope_depth + 1,
         is_entry=False,
         pipe=_PIPE_SINGLE,
@@ -341,13 +349,13 @@ def _compile_route(
     )
     outputs = [
         _compile_step(
-            branch, branch_base.enter(steps.route_branch_segment(index)), state
+            branch, branch_base.enter(_step_ops.route_branch_segment(index)), state
         ).output
         for index, (_, branch) in enumerate(step.branches)
     ]
     if step.default is not None:
         default_res = _compile_step(
-            step.default, branch_base.enter(steps.PATH_ROUTE_DEFAULT), state
+            step.default, branch_base.enter(_step_ops.PATH_ROUTE_DEFAULT), state
         )
         outputs.append(default_res.output)
     return _CompileResult(output=_merge_outputs(outputs), exported={})
@@ -357,7 +365,9 @@ def _compile_catch(
     step: steps.CatchStep, ctx: _CompileContext, state: _CompileState
 ) -> _CompileResult:
     _require_no_bind(step, ctx.pending_bind)
-    primary_res = _compile_step(step.primary, ctx.enter(steps.PATH_CATCH_TRY), state)
+    primary_res = _compile_step(
+        step.primary, ctx.enter(_step_ops.PATH_CATCH_TRY), state
+    )
     outputs = [primary_res.output]
     fallback_ctx = replace(
         ctx,
@@ -368,12 +378,12 @@ def _compile_catch(
     )
     for index, (_, handler) in enumerate(step.handlers):
         handler_res = _compile_step(
-            handler, fallback_ctx.enter(steps.catch_handler_segment(index)), state
+            handler, fallback_ctx.enter(_step_ops.catch_handler_segment(index)), state
         )
         outputs.append(handler_res.output)
     if step.default is not None:
         default_res = _compile_step(
-            step.default, fallback_ctx.enter(steps.PATH_CATCH_DEFAULT), state
+            step.default, fallback_ctx.enter(_step_ops.PATH_CATCH_DEFAULT), state
         )
         outputs.append(default_res.output)
     return _CompileResult(output=_merge_outputs(outputs), exported={})
@@ -382,43 +392,41 @@ def _compile_catch(
 def _compile_safe(
     step: steps.SafeStep, ctx: _CompileContext, state: _CompileState
 ) -> _CompileResult:
-    _compile_step(step.step, ctx.enter(steps.PATH_SAFE), state)
+    _compile_step(step.step, ctx.enter(_step_ops.PATH_SAFE), state)
     return _CompileResult(output=_PIPE_SINGLE, exported={})
 
 
 def _compile_loop(
     step: steps.LoopStep, ctx: _CompileContext, state: _CompileState
 ) -> _CompileResult:
-    loop_body_path = (*ctx.static_path, steps.PATH_LOOP_WILDCARD)
+    loop_body_path = (*ctx.static_path, _step_ops.PATH_LOOP_WILDCARD)
     iter0_ctx = replace(
         ctx,
         static_path=loop_body_path,
-        rel_path=(),
+        relative_path=(),
         scope_depth=ctx.scope_depth + 1,
         bind_depth=0,
     )
     iter0_result = _compile_step(step.body, iter0_ctx, state)
     if step.max_steps > 1:
-        _check_loop_next_iteration(
-            step.body,
-            loop_body_path,
-            iter0_result.output,
-            _NO_BIND,
-            ctx.static_path,
-            state.loop_repeat_modes,
+        repeat = _LoopRepeatSpec(
+            pipe=iter0_result.output,
+            loop_path=ctx.static_path,
+            out_modes=state.loop_repeat_modes,
         )
+        _check_loop_entry_frontier(step.body, loop_body_path, _NO_BIND, repeat)
     return _CompileResult(output=iter0_result.output, exported={})
 
 
 def _compile_alias(
     step: steps.AliasStep, ctx: _CompileContext, state: _CompileState
 ) -> _CompileResult:
-    segment = steps.alias_segment(step.alias)
+    segment = _step_ops.alias_segment(step.alias)
     result = _compile_step(step.step, ctx.enter(segment), state)
     target = _OutputTarget(
         target_static_path=(*ctx.static_path, segment),
         scope_depth=ctx.scope_depth,
-        rel_path=(*ctx.rel_path, segment),
+        relative_path=(*ctx.relative_path, segment),
     )
     return _export_output_target(step, result.output, target)
 
@@ -427,7 +435,7 @@ def _compile_custom(
     step: steps.CustomStep, ctx: _CompileContext, state: _CompileState
 ) -> _CompileResult:
     _require_no_bind(step, ctx.pending_bind)
-    segment = steps.custom_segment(step.kind, step.name)
+    segment = _step_ops.custom_segment(step.kind, step.name)
     state.custom_kinds.add(step.kind)
     child_overrides: dict[str, Any] = {"pending_bind": _NO_BIND}
     if step.child_pipe != "inherit":
@@ -438,8 +446,12 @@ def _compile_custom(
     for index, child in enumerate(step.children):
         child_ctx = replace(
             ctx,
-            static_path=(*ctx.static_path, segment, steps.custom_child_segment(index)),
-            rel_path=(),
+            static_path=(
+                *ctx.static_path,
+                segment,
+                _step_ops.custom_child_segment(index),
+            ),
+            relative_path=(),
             scope_depth=ctx.scope_depth + 1,
             bind_depth=0,
             **child_overrides,
@@ -449,7 +461,7 @@ def _compile_custom(
     target = _OutputTarget(
         target_static_path=(*ctx.static_path, segment),
         scope_depth=ctx.scope_depth,
-        rel_path=(*ctx.rel_path, segment),
+        relative_path=(*ctx.relative_path, segment),
     )
     return _export_output_target(step, output_shape, target)
 
@@ -468,7 +480,7 @@ _STEP_COMPILERS: Final[dict[type[Any], _CompilerFn]] = {
     steps.AliasStep: _compile_alias,
     steps.CustomStep: _compile_custom,
 }
-assert_all_step_types_covered(
+_helpers.assert_all_step_types_covered(
     _STEP_COMPILERS, steps.STEP_TYPES, "compiler._STEP_COMPILERS"
 )
 
@@ -486,7 +498,7 @@ def _validate_partial_bind(
     signature: inspect.Signature, spec: NodeSpec, bind: _PendingBind
 ) -> None:
     try:
-        bind_signature(signature, bind.args, bind.kwargs, partial=True)
+        _helpers.bind_signature(signature, bind.args, bind.kwargs, partial=True)
     except TypeError as exc:
         raise FlowDefinitionError(
             f"Invalid binding for {spec.id!r}: {exc}", node_name=spec.name
@@ -495,9 +507,7 @@ def _validate_partial_bind(
 
 def _inspect_unbound_params(
     params: list[inspect.Parameter], bind: _PendingBind
-) -> tuple[
-    list[inspect.Parameter], list[inspect.Parameter], list[inspect.Parameter], bool
-]:
+) -> _UnboundParams:
     positional = [param for param in params if param.kind in _POSITIONAL_KINDS]
     unbound_params: list[inspect.Parameter] = []
     blocked_required: list[inspect.Parameter] = []
@@ -520,7 +530,12 @@ def _inspect_unbound_params(
         and param.default is inspect.Parameter.empty
         and param.name not in bind.kwargs
     ]
-    return unbound_params, blocked_required, missing_kwonly, blocked
+    return _UnboundParams(
+        unbound=tuple(unbound_params),
+        blocked_required=tuple(blocked_required),
+        missing_kwonly=tuple(missing_kwonly),
+        blocked=blocked,
+    )
 
 
 def _all_params_bound(signature: inspect.Signature, bind: _PendingBind) -> bool:
@@ -530,84 +545,80 @@ def _all_params_bound(signature: inspect.Signature, bind: _PendingBind) -> bool:
         for param in params
     ):
         return False
-    unbound_params, blocked_required, missing_kwonly, _ = _inspect_unbound_params(
-        params, bind
+    inspected = _inspect_unbound_params(params, bind)
+    return (
+        not inspected.unbound
+        and not inspected.blocked_required
+        and not inspected.missing_kwonly
     )
-    return not unbound_params and not blocked_required and not missing_kwonly
 
 
 def _compute_remaining_args(
     signature: inspect.Signature, spec: NodeSpec, bind: _PendingBind
-) -> tuple[int, int | None, bool]:
+) -> _ParamArity:
     _validate_partial_bind(signature, spec, bind)
     params = list(signature.parameters.values())
-    unbound_params, blocked_required, missing_kwonly, blocked = _inspect_unbound_params(
-        params, bind
-    )
-    if missing_kwonly:
+    inspected = _inspect_unbound_params(params, bind)
+    if inspected.missing_kwonly:
         raise FlowDefinitionError(
             f"Node {spec.id!r} missing required keyword-only argument "
-            f"{missing_kwonly[0].name!r}",
+            f"{inspected.missing_kwonly[0].name!r}",
             node_name=spec.name,
         )
-    if blocked_required:
+    if inspected.blocked_required:
         raise FlowDefinitionError(
-            f"Node {spec.id!r} param {blocked_required[0].name!r} blocked by kwarg",
+            f"Node {spec.id!r} param {inspected.blocked_required[0].name!r} "
+            "blocked by kwarg",
             node_name=spec.name,
         )
     has_varargs = any(
         param.kind is inspect.Parameter.VAR_POSITIONAL for param in params
     )
     min_positional = sum(
-        1 for param in unbound_params if param.default is inspect.Parameter.empty
+        1 for param in inspected.unbound if param.default is inspect.Parameter.empty
     )
-    max_positional = None if (has_varargs and not blocked) else len(unbound_params)
-    only_star_args = has_varargs and not blocked and not unbound_params
-    return min_positional, max_positional, only_star_args
+    max_positional = (
+        None if (has_varargs and not inspected.blocked) else len(inspected.unbound)
+    )
+    only_star_args = has_varargs and not inspected.blocked and not inspected.unbound
+    return _ParamArity(
+        min_positional=min_positional,
+        max_positional=max_positional,
+        only_star_args=only_star_args,
+    )
 
 
-def _select_pipe_mode(
-    spec: NodeSpec,
-    pipe: _PipeShape,
-    min_positional: int,
-    max_positional: int | None,
-    only_star_args: bool = False,
-) -> PipeMode:
-    def _arg_count_fits(arg_count: int) -> bool:
-        return arg_count >= min_positional and (
-            max_positional is None or arg_count <= max_positional
-        )
-
+def _select_pipe_mode(spec: NodeSpec, pipe: _PipeShape, arity: _ParamArity) -> PipeMode:
     if pipe.kind == "empty":
-        if min_positional > 0:
+        if arity.min_positional > 0:
             raise FlowDefinitionError(
-                f"Node {spec.id!r} needs {min_positional} arg(s); empty pipe",
+                f"Node {spec.id!r} needs {arity.min_positional} arg(s); empty pipe",
                 node_name=spec.name,
             )
         return PipeMode.NONE
     if pipe.maybe_empty:
-        if min_positional > 0:
+        if arity.min_positional > 0:
             raise FlowDefinitionError(
-                f"Node {spec.id!r} needs {min_positional} arg(s); "
+                f"Node {spec.id!r} needs {arity.min_positional} arg(s); "
                 "upstream pipe may be empty",
                 node_name=spec.name,
             )
-        return PipeMode.DISCARD if max_positional == 0 else PipeMode.SINGLE
-    if max_positional == 0:
+        return PipeMode.DISCARD if arity.max_positional == 0 else PipeMode.SINGLE
+    if arity.max_positional == 0:
         return PipeMode.DISCARD
     if pipe.kind == "parallel":
-        if min_positional == pipe.branch_count or only_star_args:
-            return PipeMode.UNPACK_PAR
-        if _arg_count_fits(1):
+        if arity.min_positional == pipe.branch_count or arity.only_star_args:
+            return PipeMode.UNPACK_PARALLEL
+        if arity.accepts(1):
             return PipeMode.SINGLE
         raise FlowDefinitionError(
             f"Node {spec.id!r} rejects parallel({pipe.branch_count})",
             node_name=spec.name,
         )
-    if _arg_count_fits(1):
+    if arity.accepts(1):
         return PipeMode.SINGLE
     raise FlowDefinitionError(
-        f"Node {spec.id!r} needs >= {min_positional} args for single pipe",
+        f"Node {spec.id!r} needs >= {arity.min_positional} args for single pipe",
         node_name=spec.name,
     )
 
@@ -619,9 +630,9 @@ def _is_ascii_digits(text: str) -> bool:
 def _normalize_segment(segment: str) -> str:
     if len(segment) > 1 and _is_ascii_digits(segment[1:]):
         if segment[0] == "m":
-            return steps.PATH_EACH_WILDCARD
+            return _step_ops.PATH_EACH_WILDCARD
         if segment[0] == "i":
-            return steps.PATH_LOOP_WILDCARD
+            return _step_ops.PATH_LOOP_WILDCARD
     if segment.startswith("c") and "#" in segment:
         base, _, count = segment.partition("#")
         if len(base) > 1 and _is_ascii_digits(base[1:]) and _is_ascii_digits(count):
@@ -677,7 +688,7 @@ def _check_bound_value(
     state.resolved_refs[site] = ResolvedRef(
         target_static_path=target_entry.target_static_path,
         scope_depth=target_entry.scope_depth,
-        rel_path=target_entry.rel_path,
+        relative_path=target_entry.relative_path,
     )
 
 
@@ -689,7 +700,9 @@ def _merge_bind(outer: _PendingBind, inner: steps.BoundStep) -> _PendingBind:
         )
     return _PendingBind(
         args=(*inner.args, *outer.args),
-        kwargs=freeze_mapping({**inner.kwargs, **outer.kwargs}, recursive=False),
+        kwargs=_helpers.freeze_mapping(
+            {**inner.kwargs, **outer.kwargs}, recursive=False
+        ),
     )
 
 
@@ -737,186 +750,111 @@ def _export_output_target(
 # --- Loop Next-Iteration Entry Validation ---
 
 
-def _check_loop_next_iteration(
-    step: FlowStep,
-    static_path: StepPath,
-    pipe: _PipeShape,
-    pending_bind: _PendingBind,
-    loop_path: StepPath,
-    out_modes: dict[tuple[StepPath, StepPath], PipeMode],
-) -> None:
-    _LOOP_NEXT_ITERATION_HANDLERS[type(step)](
-        step, static_path, pipe, pending_bind, loop_path, out_modes
-    )
-
-
-def _check_loop_next_iteration_node(
-    step: steps.NodeStep,
-    static_path: StepPath,
-    pipe: _PipeShape,
-    pending_bind: _PendingBind,
-    loop_path: StepPath,
-    out_modes: dict[tuple[StepPath, StepPath], PipeMode],
-) -> None:
-    spec = step.spec
-    leaf_static = (*static_path, steps.node_segment(spec.name))
-    min_positional, max_positional, only_star_args = _compute_remaining_args(
-        inspect_signature(spec.fn, node_name=spec.name), spec, pending_bind
-    )
-    out_modes[(loop_path, leaf_static)] = _select_pipe_mode(
-        spec, pipe, min_positional, max_positional, only_star_args
-    )
-
-
-def _check_loop_next_iteration_parallel(
-    step: steps.ParallelStep,
-    static_path: StepPath,
-    pipe: _PipeShape,
-    pending_bind: _PendingBind,
-    loop_path: StepPath,
-    out_modes: dict[tuple[StepPath, StepPath], PipeMode],
-) -> None:
-    for index, branch in enumerate(step.branches):
-        _check_loop_next_iteration(
-            branch,
-            (*static_path, steps.parallel_segment(index)),
-            pipe,
-            pending_bind,
-            loop_path,
-            out_modes,
-        )
-
-
-def _check_loop_next_iteration_catch(
+def _check_loop_catch(
     step: steps.CatchStep,
     static_path: StepPath,
-    pipe: _PipeShape,
     pending_bind: _PendingBind,
-    loop_path: StepPath,
-    out_modes: dict[tuple[StepPath, StepPath], PipeMode],
+    repeat: _LoopRepeatSpec,
 ) -> None:
     _require_no_bind(step, pending_bind)
-    _check_loop_next_iteration(
-        step.primary,
-        (*static_path, steps.PATH_CATCH_TRY),
-        pipe,
-        _NO_BIND,
-        loop_path,
-        out_modes,
+    _check_loop_entry_frontier(
+        step.primary, (*static_path, _step_ops.PATH_CATCH_TRY), _NO_BIND, repeat
     )
     for index, (_, handler) in enumerate(step.handlers):
-        _check_loop_next_iteration(
+        _check_loop_entry_frontier(
             handler,
-            (*static_path, steps.catch_handler_segment(index)),
-            pipe,
+            (*static_path, _step_ops.catch_handler_segment(index)),
             _NO_BIND,
-            loop_path,
-            out_modes,
+            repeat,
         )
     if step.default is not None:
-        _check_loop_next_iteration(
+        _check_loop_entry_frontier(
             step.default,
-            (*static_path, steps.PATH_CATCH_DEFAULT),
-            pipe,
+            (*static_path, _step_ops.PATH_CATCH_DEFAULT),
             _NO_BIND,
-            loop_path,
-            out_modes,
+            repeat,
         )
 
 
-def _check_loop_next_iteration_require_input(
+def _check_loop_entry_frontier(
     step: FlowStep,
-    _static_path: StepPath,
-    pipe: _PipeShape,
-    pending_bind: _PendingBind,
-    _loop_path: StepPath,
-    _out_modes: dict[tuple[StepPath, StepPath], PipeMode],
-) -> None:
-    _require_no_bind(step, pending_bind)
-    label = "each()" if isinstance(step, steps.EachStep) else "route()"
-    needed = "an iterable input" if isinstance(step, steps.EachStep) else "a route key"
-    _require_non_empty_pipe(pipe, label, needed)
-
-
-def _check_loop_next_iteration_custom(
-    step: steps.CustomStep,
     static_path: StepPath,
-    pipe: _PipeShape,
     pending_bind: _PendingBind,
-    loop_path: StepPath,
-    out_modes: dict[tuple[StepPath, StepPath], PipeMode],
+    repeat: _LoopRepeatSpec,
 ) -> None:
-    _require_no_bind(step, pending_bind)
-    if step.child_pipe != "inherit":
-        return
-    segment = steps.custom_segment(step.kind, step.name)
-    for index, child in enumerate(step.children):
-        _check_loop_next_iteration(
-            child,
-            (*static_path, segment, steps.custom_child_segment(index)),
-            pipe,
-            _NO_BIND,
-            loop_path,
-            out_modes,
-        )
+    match step:
+        case steps.NodeStep(spec=spec):
+            leaf_static = (*static_path, _step_ops.node_segment(spec.name))
+            arity = _compute_remaining_args(
+                _helpers.inspect_signature(spec.fn, node_name=spec.name),
+                spec,
+                pending_bind,
+            )
+            repeat.out_modes[(repeat.loop_path, leaf_static)] = _select_pipe_mode(
+                spec, repeat.pipe, arity
+            )
+        case steps.BoundStep():
+            _check_loop_entry_frontier(
+                step.step, static_path, _merge_bind(pending_bind, step), repeat
+            )
+        case steps.SequenceStep():
+            _check_loop_entry_frontier(
+                step.steps[0],
+                (*static_path, _step_ops.sequence_segment(0)),
+                pending_bind,
+                repeat,
+            )
+        case steps.ParallelStep():
+            for index, branch in enumerate(step.branches):
+                _check_loop_entry_frontier(
+                    branch,
+                    (*static_path, _step_ops.parallel_segment(index)),
+                    pending_bind,
+                    repeat,
+                )
+        case steps.EachStep():
+            _require_no_bind(step, pending_bind)
+            _require_non_empty_pipe(repeat.pipe, "each()", "an iterable input")
+        case steps.RouteStep():
+            _require_no_bind(step, pending_bind)
+            _require_non_empty_pipe(repeat.pipe, "route()", "a route key")
+        case steps.CatchStep():
+            _check_loop_catch(step, static_path, pending_bind, repeat)
+        case steps.SafeStep():
+            _check_loop_entry_frontier(
+                step.step, (*static_path, _step_ops.PATH_SAFE), pending_bind, repeat
+            )
+        case steps.LoopStep():
+            _check_loop_entry_frontier(
+                step.body,
+                (*static_path, _step_ops.PATH_LOOP_WILDCARD),
+                pending_bind,
+                repeat,
+            )
+        case steps.AliasStep():
+            _check_loop_entry_frontier(
+                step.step,
+                (*static_path, _step_ops.alias_segment(step.alias)),
+                pending_bind,
+                repeat,
+            )
+        case steps.CustomStep():
+            _require_no_bind(step, pending_bind)
+            if step.child_pipe == "inherit":
+                segment = _step_ops.custom_segment(step.kind, step.name)
+                for index, child in enumerate(step.children):
+                    _check_loop_entry_frontier(
+                        child,
+                        (*static_path, segment, _step_ops.custom_child_segment(index)),
+                        _NO_BIND,
+                        repeat,
+                    )
 
 
-_LoopNextIterFn: TypeAlias = Callable[
-    [
-        Any,
-        StepPath,
-        _PipeShape,
-        _PendingBind,
-        StepPath,
-        dict[tuple[StepPath, StepPath], PipeMode],
-    ],
-    None,
+__all__ = [
+    "CompiledFlow",
+    "PipeMode",
+    "ResolvedRef",
+    "compile_flow",
+    "to_static_path",
 ]
-_LOOP_NEXT_ITERATION_HANDLERS: Final[dict[type[Any], _LoopNextIterFn]] = {
-    steps.NodeStep: _check_loop_next_iteration_node,
-    steps.BoundStep: lambda step, path, pipe, bind, loop_path, out: (
-        _check_loop_next_iteration(
-            step.step, path, pipe, _merge_bind(bind, step), loop_path, out
-        )
-    ),
-    steps.SequenceStep: lambda step, path, pipe, bind, loop_path, out: (
-        _check_loop_next_iteration(
-            step.steps[0],
-            (*path, steps.sequence_segment(0)),
-            pipe,
-            bind,
-            loop_path,
-            out,
-        )
-    ),
-    steps.ParallelStep: _check_loop_next_iteration_parallel,
-    steps.EachStep: _check_loop_next_iteration_require_input,
-    steps.RouteStep: _check_loop_next_iteration_require_input,
-    steps.CatchStep: _check_loop_next_iteration_catch,
-    steps.SafeStep: lambda step, path, pipe, bind, loop_path, out: (
-        _check_loop_next_iteration(
-            step.step, (*path, steps.PATH_SAFE), pipe, bind, loop_path, out
-        )
-    ),
-    steps.LoopStep: lambda step, path, pipe, bind, loop_path, out: (
-        _check_loop_next_iteration(
-            step.body, (*path, steps.PATH_LOOP_WILDCARD), pipe, bind, loop_path, out
-        )
-    ),
-    steps.AliasStep: lambda step, path, pipe, bind, loop_path, out: (
-        _check_loop_next_iteration(
-            step.step,
-            (*path, steps.alias_segment(step.alias)),
-            pipe,
-            bind,
-            loop_path,
-            out,
-        )
-    ),
-    steps.CustomStep: _check_loop_next_iteration_custom,
-}
-assert_all_step_types_covered(
-    _LOOP_NEXT_ITERATION_HANDLERS,
-    steps.STEP_TYPES,
-    "compiler._LOOP_NEXT_ITERATION_HANDLERS",
-)

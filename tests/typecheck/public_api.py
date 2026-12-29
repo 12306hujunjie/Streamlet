@@ -29,9 +29,10 @@ from streamlet import (
     route,
     safe,
 )
-from streamlet.compiler import CompiledFlow
+from streamlet.compiler import CompiledFlow, PipeMode, ResolvedRef
 from streamlet.flow import custom_step
 from streamlet.plugins import (
+    EMPTY_MAPPING,
     NO_PIPE,
     ChildEvaluator,
     ExtensionContext,
@@ -50,7 +51,6 @@ from streamlet.runner import (
     TimeoutMiddleware,
     default_middlewares,
 )
-from streamlet.steps import EMPTY_MAPPING
 from streamlet.validation import PydanticValidationMiddleware
 
 
@@ -128,6 +128,10 @@ async def check_flow_inference() -> None:
 
     compiled = f_seq.compile()
     assert_type(compiled, CompiledFlow)
+    mode: PipeMode = PipeMode.UNPACK_PARALLEL
+    assert_type(mode, PipeMode)
+    ref = ResolvedRef(target_static_path=("s0",), scope_depth=0, relative_path=("s0",))
+    assert_type(ref.relative_path, tuple[str, ...])
     assert_type(rt.run(compiled, 1), Any)
     assert_type(await rt.arun(compiled, 1), Any)
     assert_type(rt.run_with(compiled, args=(1,)), Any)

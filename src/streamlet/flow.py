@@ -1,4 +1,4 @@
-"""Layer 9: User-facing Flow/Node wrappers, @node decorator, and flow combinators."""
+"""Layer 9: User-facing Flow/Node wrappers, flow builders, and @node decorator."""
 
 from __future__ import annotations
 
@@ -17,31 +17,13 @@ from typing import (
     overload,
 )
 
-from streamlet import steps
-from streamlet._helpers import (
-    EMPTY_MAPPING,
-    inspect_signature,
-    normalize_tags,
-    validate_positive_int,
-)
+from streamlet import _helpers, steps
+from streamlet._helpers import EMPTY_MAPPING
 from streamlet.compiler import CompiledFlow, compile_flow
 from streamlet.exceptions import FlowDefinitionError
 from streamlet.plugins import Result
 from streamlet.runtime import current_runtime
 from streamlet.steps import FlowStep, NodeSpec, OutputRef, RetryPolicy
-
-__all__ = [
-    "Flow",
-    "Node",
-    "alias",
-    "custom_step",
-    "each",
-    "loop",
-    "node",
-    "parallel",
-    "route",
-    "safe",
-]
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -80,7 +62,7 @@ class Flow(Generic[OutT_co]):
 
     @property
     def output(self) -> OutputRef:
-        """Return a lexical :class:`OutputRef` referencing this step's output."""
+        """Return an :class:`OutputRef` referencing this step's output."""
         return OutputRef(self._step)
 
     def compile(self) -> CompiledFlow:
@@ -130,7 +112,7 @@ class Flow(Generic[OutT_co]):
         return self.__mul__(count)
 
     def __call__(self, /, *args: Any, **kwargs: Any) -> Flow[OutT_co]:
-        """Declaratively bind arguments onto this workflow's entry layer."""
+        """Declaratively pre-fill arguments onto this workflow's entry step."""
         return Flow(steps.BoundStep(self._step, args=args, kwargs=kwargs))
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -211,7 +193,192 @@ class Node(Flow[R_co], Generic[P, R_co]):
         return f"Node({self._spec.id!r})"
 
 
-# --- @node Decorator ---
+# --- Flow Builders ---
+
+
+@overload
+def parallel(branch1: Flow[_T1], /) -> Flow[tuple[_T1]]: ...
+
+
+@overload
+def parallel(branch1: Flow[_T1], branch2: Flow[_T2], /) -> Flow[tuple[_T1, _T2]]: ...
+
+
+@overload
+def parallel(
+    branch1: Flow[_T1], branch2: Flow[_T2], branch3: Flow[_T3], /
+) -> Flow[tuple[_T1, _T2, _T3]]: ...
+
+
+@overload
+def parallel(
+    branch1: Flow[_T1], branch2: Flow[_T2], branch3: Flow[_T3], branch4: Flow[_T4], /
+) -> Flow[tuple[_T1, _T2, _T3, _T4]]: ...
+
+
+@overload
+def parallel(
+    branch1: Flow[Any] | list[Any], /, *branches: Flow[Any] | list[Any]
+) -> Flow[tuple[Any, ...]]: ...
+
+
+def parallel(*branches: Flow[Any] | list[Any]) -> Flow[tuple[Any, ...]]:
+    """Run multiple branches concurrently and collect their outputs as a tuple."""
+    if not branches:
+        raise FlowDefinitionError("parallel() requires at least one branch")
+    return Flow(
+        steps.ParallelStep(branches=tuple(_to_step(branch) for branch in branches))
+    )
+
+
+@overload
+def each(body: Flow[OutT], *, concurrency: int | None = None) -> Flow[list[OutT]]: ...
+
+
+@overload
+def each(body: list[Any], *, concurrency: int | None = None) -> Flow[list[Any]]: ...
+
+
+def each(
+    body: Flow[Any] | list[Any], *, concurrency: int | None = None
+) -> Flow[list[Any]]:
+    """Apply ``body`` concurrently to each element of an upstream iterable."""
+    return Flow(steps.EachStep(body=_to_step(body), concurrency=concurrency))
+
+
+@overload
+def route(
+    branches: Mapping[Any, Flow[OutT]],
+    *,
+    default: None = None,
+) -> Flow[OutT]: ...
+
+
+@overload
+def route(
+    branches: Mapping[Any, Flow[OutT]],
+    *,
+    default: Flow[_AltT] | None,
+) -> Flow[OutT | _AltT]: ...
+
+
+@overload
+def route(
+    branches: Mapping[Any, Flow[Any] | list[Any]],
+    *,
+    default: Flow[Any] | list[Any] | None = None,
+) -> Flow[Any]: ...
+
+
+def route(
+    branches: Mapping[Any, Flow[Any] | list[Any]],
+    *,
+    default: Flow[Any] | list[Any] | None = None,
+) -> Flow[Any]:
+    """Construct a conditional routing :class:`Flow` keyed by upstream output."""
+    return Flow(_mapping_to_route(branches, default=default))
+
+
+@overload
+def loop(
+    body: Flow[OutT],
+    *,
+    until: Callable[[OutT], Any] | None = None,
+    max_steps: int = 100,
+) -> Flow[OutT]: ...
+
+
+@overload
+def loop(
+    body: list[Any], *, until: Callable[[Any], Any] | None = None, max_steps: int = 100
+) -> Flow[Any]: ...
+
+
+def loop(
+    body: Flow[Any] | list[Any],
+    *,
+    until: Callable[[Any], Any] | None = None,
+    max_steps: int = 100,
+) -> Flow[Any]:
+    """Repeat ``body`` up to ``max_steps`` times, stopping when ``until`` holds."""
+    return Flow(steps.LoopStep(body=_to_step(body), max_steps=max_steps, until=until))
+
+
+@overload
+def safe(target: Flow[OutT]) -> Flow[Result[OutT]]: ...
+
+
+@overload
+def safe(target: list[Any]) -> Flow[Result[Any]]: ...
+
+
+def safe(target: Flow[Any] | list[Any]) -> Flow[Result[Any]]:
+    """Wrap ``target`` so normal returns or exceptions resolve to :class:`Result`."""
+    return Flow(steps.SafeStep(step=_to_step(target)))
+
+
+@overload
+def alias(name: str, target: Flow[OutT]) -> Flow[OutT]: ...
+
+
+@overload
+def alias(name: str, target: list[Any]) -> Flow[Any]: ...
+
+
+def alias(name: str, target: Flow[Any] | list[Any]) -> Flow[Any]:
+    """Attach a ``name`` to ``target`` for unambiguous ``.output`` references."""
+    return Flow(steps.AliasStep(alias=name, step=_to_step(target)))
+
+
+def custom_step(
+    kind: str,
+    name: str,
+    *,
+    config: Mapping[str, Any] | None = None,
+    children: Sequence[Flow[Any] | list[Any]] = (),
+    pipe_out: Literal["single", "empty"] = "single",
+    child_pipe: Literal["inherit", "single", "empty"] = "inherit",
+) -> Flow[Any]:
+    """Construct a custom extension :class:`Flow` backed by :class:`CustomStep`."""
+    resolved_config = EMPTY_MAPPING if config is None else config
+    child_steps = tuple(_to_step(child) for child in children)
+    return Flow(
+        steps.CustomStep(
+            kind=kind,
+            name=name,
+            config=resolved_config,
+            children=child_steps,
+            pipe_out=pipe_out,
+            child_pipe=child_pipe,
+        )
+    )
+
+
+# --- @node Decorator & Typed Overloads ---
+
+
+class _NodeDecorator(Protocol):
+    @overload
+    def __call__(
+        self, fn: Callable[P, Coroutine[Any, Any, Flow[R]]], /
+    ) -> Node[P, R]: ...
+
+    @overload
+    def __call__(self, fn: Callable[P, Coroutine[Any, Any, R]], /) -> Node[P, R]: ...
+
+    @overload
+    def __call__(self, fn: Callable[P, Flow[R]], /) -> Node[P, R]: ...
+
+    @overload
+    def __call__(self, fn: Callable[P, R], /) -> Node[P, R]: ...
+
+
+class _DiscardOutputNodeDecorator(Protocol):
+    def __call__(self, fn: Callable[P, Any], /) -> Node[P, None]: ...
+
+
+class _AnyNodeDecorator(Protocol):
+    def __call__(self, fn: Callable[P, Any], /) -> Node[P, Any]: ...
 
 
 @overload
@@ -365,7 +532,7 @@ def node(
         qualname = getattr(target, "__qualname__", None) or type(target).__qualname__
         target_name = getattr(target, "__name__", None) or type(target).__name__
         resolved_name = target_name if name is None else name
-        inspect_signature(target, node_name=resolved_name)
+        _helpers.inspect_signature(target, node_name=resolved_name)
         is_async = inspect.iscoroutinefunction(target) or inspect.iscoroutinefunction(
             type(target).__call__
         )
@@ -373,14 +540,14 @@ def node(
             retry_policy = retry
         else:
             retry_policy = RetryPolicy(
-                max_attempts=validate_positive_int("retry", retry)
+                max_attempts=_helpers.validate_positive_int("retry", retry)
             )
         spec = NodeSpec(
             id=f"{module}.{qualname}" if id is None else id,
             name=resolved_name,
             fn=target,
             is_async=is_async,
-            tags=normalize_tags(tags),
+            tags=_helpers.normalize_tags(tags),
             retry=retry_policy,
             timeout_seconds=timeout,
             discard_output=discard_output,
@@ -391,192 +558,7 @@ def node(
     return _wrap(fn) if fn is not None else _wrap
 
 
-# --- Flow Combinators ---
-
-
-@overload
-def parallel(b1: Flow[_T1], /) -> Flow[tuple[_T1]]: ...
-
-
-@overload
-def parallel(b1: Flow[_T1], b2: Flow[_T2], /) -> Flow[tuple[_T1, _T2]]: ...
-
-
-@overload
-def parallel(
-    b1: Flow[_T1], b2: Flow[_T2], b3: Flow[_T3], /
-) -> Flow[tuple[_T1, _T2, _T3]]: ...
-
-
-@overload
-def parallel(
-    b1: Flow[_T1], b2: Flow[_T2], b3: Flow[_T3], b4: Flow[_T4], /
-) -> Flow[tuple[_T1, _T2, _T3, _T4]]: ...
-
-
-@overload
-def parallel(
-    b1: Flow[Any] | list[Any], /, *branches: Flow[Any] | list[Any]
-) -> Flow[tuple[Any, ...]]: ...
-
-
-def parallel(*branches: Flow[Any] | list[Any]) -> Flow[tuple[Any, ...]]:
-    """Run multiple branches concurrently and collect their outputs as a tuple."""
-    if not branches:
-        raise FlowDefinitionError("parallel() requires at least one branch")
-    return Flow(
-        steps.ParallelStep(branches=tuple(_to_step(branch) for branch in branches))
-    )
-
-
-@overload
-def each(body: Flow[OutT], *, concurrency: int | None = None) -> Flow[list[OutT]]: ...
-
-
-@overload
-def each(body: list[Any], *, concurrency: int | None = None) -> Flow[list[Any]]: ...
-
-
-def each(
-    body: Flow[Any] | list[Any], *, concurrency: int | None = None
-) -> Flow[list[Any]]:
-    """Apply ``body`` concurrently to each element of an upstream iterable."""
-    return Flow(steps.EachStep(body=_to_step(body), concurrency=concurrency))
-
-
-@overload
-def route(
-    branches: Mapping[Any, Flow[OutT]],
-    *,
-    default: None = None,
-) -> Flow[OutT]: ...
-
-
-@overload
-def route(
-    branches: Mapping[Any, Flow[OutT]],
-    *,
-    default: Flow[_AltT] | None,
-) -> Flow[OutT | _AltT]: ...
-
-
-@overload
-def route(
-    branches: Mapping[Any, Flow[Any] | list[Any]],
-    *,
-    default: Flow[Any] | list[Any] | None = None,
-) -> Flow[Any]: ...
-
-
-def route(
-    branches: Mapping[Any, Flow[Any] | list[Any]],
-    *,
-    default: Flow[Any] | list[Any] | None = None,
-) -> Flow[Any]:
-    """Construct a conditional routing :class:`Flow` keyed by upstream output."""
-    return Flow(_mapping_to_route(branches, default=default))
-
-
-@overload
-def loop(
-    body: Flow[OutT],
-    *,
-    until: Callable[[OutT], Any] | None = None,
-    max_steps: int = 100,
-) -> Flow[OutT]: ...
-
-
-@overload
-def loop(
-    body: list[Any], *, until: Callable[[Any], Any] | None = None, max_steps: int = 100
-) -> Flow[Any]: ...
-
-
-def loop(
-    body: Flow[Any] | list[Any],
-    *,
-    until: Callable[[Any], Any] | None = None,
-    max_steps: int = 100,
-) -> Flow[Any]:
-    """Repeat ``body`` up to ``max_steps`` times, stopping when ``until`` holds."""
-    return Flow(steps.LoopStep(body=_to_step(body), max_steps=max_steps, until=until))
-
-
-@overload
-def safe(target: Flow[OutT]) -> Flow[Result[OutT]]: ...
-
-
-@overload
-def safe(target: list[Any]) -> Flow[Result[Any]]: ...
-
-
-def safe(target: Flow[Any] | list[Any]) -> Flow[Result[Any]]:
-    """Wrap ``target`` so normal returns or exceptions resolve to :class:`Result`."""
-    return Flow(steps.SafeStep(step=_to_step(target)))
-
-
-@overload
-def alias(name: str, target: Flow[OutT]) -> Flow[OutT]: ...
-
-
-@overload
-def alias(name: str, target: list[Any]) -> Flow[Any]: ...
-
-
-def alias(name: str, target: Flow[Any] | list[Any]) -> Flow[Any]:
-    """Attach a lexical ``name`` to ``target`` for unambiguous ``.output`` refs."""
-    return Flow(steps.AliasStep(alias=name, step=_to_step(target)))
-
-
-def custom_step(
-    kind: str,
-    name: str,
-    *,
-    config: Mapping[str, Any] | None = None,
-    children: Sequence[Flow[Any] | list[Any]] = (),
-    pipe_out: Literal["single", "empty"] = "single",
-    child_pipe: Literal["inherit", "single", "empty"] = "inherit",
-) -> Flow[Any]:
-    """Construct a custom extension :class:`Flow` backed by :class:`CustomStep`."""
-    resolved_config = EMPTY_MAPPING if config is None else config
-    child_steps = tuple(_to_step(child) for child in children)
-    return Flow(
-        steps.CustomStep(
-            kind=kind,
-            name=name,
-            config=resolved_config,
-            children=child_steps,
-            pipe_out=pipe_out,
-            child_pipe=child_pipe,
-        )
-    )
-
-
-# --- Internal Decorator Protocols & Coercion Helpers ---
-
-
-class _NodeDecorator(Protocol):
-    @overload
-    def __call__(
-        self, fn: Callable[P, Coroutine[Any, Any, Flow[R]]], /
-    ) -> Node[P, R]: ...
-
-    @overload
-    def __call__(self, fn: Callable[P, Coroutine[Any, Any, R]], /) -> Node[P, R]: ...
-
-    @overload
-    def __call__(self, fn: Callable[P, Flow[R]], /) -> Node[P, R]: ...
-
-    @overload
-    def __call__(self, fn: Callable[P, R], /) -> Node[P, R]: ...
-
-
-class _DiscardOutputNodeDecorator(Protocol):
-    def __call__(self, fn: Callable[P, Any], /) -> Node[P, None]: ...
-
-
-class _AnyNodeDecorator(Protocol):
-    def __call__(self, fn: Callable[P, Any], /) -> Node[P, Any]: ...
+# --- Internal Coercion & Callable Validation Helpers ---
 
 
 def _list_to_step(items: list[Any]) -> FlowStep:
@@ -647,7 +629,7 @@ def _to_catch(primary: FlowStep, other: Any) -> steps.CatchStep:
 
 def _validate_repeat_count(count: Any) -> int:
     try:
-        return validate_positive_int("repeat count", count)
+        return _helpers.validate_positive_int("repeat count", count)
     except (TypeError, ValueError) as exc:
         raise FlowDefinitionError(str(exc)) from exc
 
@@ -678,3 +660,17 @@ def _validate_callable(fn: Any) -> None:
         )
     if _is_generator_callable(fn):
         raise FlowDefinitionError(f"@node does not support generator function {fn!r}")
+
+
+__all__ = [
+    "Flow",
+    "Node",
+    "alias",
+    "custom_step",
+    "each",
+    "loop",
+    "node",
+    "parallel",
+    "route",
+    "safe",
+]

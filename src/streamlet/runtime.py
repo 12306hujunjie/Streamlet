@@ -12,20 +12,12 @@ from typing import Any, Protocol, TypeAlias, TypeVar, overload
 
 import anyio
 
-from streamlet import plugins, steps
-from streamlet._helpers import (
-    EMPTY_MAPPING,
-    freeze_mapping,
-    validate_bool,
-    validate_positive_finite,
-)
-from streamlet._middlewares import _toggle_validation_middleware, default_middlewares
+from streamlet import _helpers, _middlewares, plugins, steps
+from streamlet._helpers import EMPTY_MAPPING
 from streamlet.compiler import CompiledFlow, compile_flow
 from streamlet.exceptions import FlowDefinitionError
 from streamlet.runner import LocalExecutor, LocalRunner
 from streamlet.steps import FlowStep
-
-__all__ = ["Runtime", "current_runtime"]
 
 OutT_co = TypeVar("OutT_co", covariant=True)
 
@@ -69,18 +61,24 @@ class Runtime:
         strict_tags: bool = False,
         extensions: Mapping[str, plugins.ExtensionHandler] | None = None,
     ) -> None:
-        validated_strict = validate_bool("strict_tags", strict_tags)
+        validated_strict = _helpers.validate_bool("strict_tags", strict_tags)
         if runner is not None:
-            if _has_local_init_options(
-                default_executor=default_executor,
-                executors=executors,
-                middlewares=middlewares,
-                resources=resources,
-                extensions=extensions,
-                concurrency=concurrency,
-                strict_tags=validated_strict,
-                validate=validate,
-            ):
+            has_local_options = (
+                any(
+                    option is not None
+                    for option in (
+                        default_executor,
+                        middlewares,
+                        resources,
+                        extensions,
+                        concurrency,
+                        validate,
+                    )
+                )
+                or bool(executors)
+                or validated_strict
+            )
+            if has_local_options:
                 raise FlowDefinitionError(
                     "Cannot combine custom FlowRunner with LocalRunner options; "
                     "wrap LocalRunner directly in your FlowRunner instead"
@@ -93,10 +91,10 @@ class Runtime:
                 "Cannot specify both middlewares and validate in Runtime()"
             )
         effective_validate = (
-            True if validate is None else validate_bool("validate", validate)
+            True if validate is None else _helpers.validate_bool("validate", validate)
         )
         effective_middlewares = (
-            default_middlewares(validate=effective_validate)
+            _middlewares.default_middlewares(validate=effective_validate)
             if middlewares is None
             else tuple(middlewares)
         )
@@ -226,12 +224,14 @@ class Runtime:
     ) -> Any:
         """Compile and execute ``flow`` asynchronously with explicit run options."""
         if flow_timeout is not None:
-            flow_timeout = validate_positive_finite("flow_timeout", flow_timeout)
+            flow_timeout = _helpers.validate_positive_finite(
+                "flow_timeout", flow_timeout
+            )
         compiled = _ensure_compiled(flow)
         effective_run_id = run_id or uuid.uuid4().hex
         effective_flow_name = flow_name or steps.default_flow_name(compiled.step)
-        call_kwargs = freeze_mapping(kwargs, recursive=False)
-        call_metadata = freeze_mapping(metadata)
+        call_kwargs = _helpers.freeze_mapping(kwargs, recursive=False)
+        call_metadata = _helpers.freeze_mapping(metadata)
         return await self._runner.arun(
             compiled,
             tuple(args),
@@ -273,19 +273,21 @@ class Runtime:
         extensions: Mapping[str, plugins.ExtensionHandler] | None | EllipsisType = ...,
     ) -> Runtime:
         """Derive a new immutable :class:`Runtime` overriding selected options."""
-        current_mw = (
+        current_middlewares = (
             self._runner.middlewares if isinstance(self._runner, LocalRunner) else ()
         )
-        updates = _collect_local_updates(
-            current_mw,
-            default_executor=default_executor,
-            executors=executors,
-            middlewares=middlewares,
-            resources=resources,
-            extensions=extensions,
-            concurrency=concurrency,
-            strict_tags=strict_tags,
-            validate=validate,
+        updates = _build_local_updates(
+            current_middlewares,
+            middlewares,
+            validate,
+            {
+                "default_executor": default_executor,
+                "concurrency": concurrency,
+                "strict_tags": strict_tags,
+                "executors": executors,
+                "resources": resources,
+                "extensions": extensions,
+            },
         )
         if not isinstance(runner, EllipsisType):
             if updates:
@@ -448,29 +450,6 @@ def _validate_runner(runner: Any) -> plugins.FlowRunner:
     return runner
 
 
-def _has_local_init_options(
-    *,
-    default_executor: plugins.NodeExecutor | None,
-    executors: Sequence[plugins.NodeExecutor],
-    middlewares: Sequence[plugins.Middleware] | None,
-    resources: Mapping[str, Any] | None,
-    extensions: Mapping[str, plugins.ExtensionHandler] | None,
-    concurrency: int | None,
-    strict_tags: bool,
-    validate: bool | None,
-) -> bool:
-    return bool(
-        default_executor is not None
-        or executors
-        or middlewares is not None
-        or resources is not None
-        or extensions is not None
-        or concurrency is not None
-        or strict_tags
-        or validate is not None
-    )
-
-
 def _resolve_middleware_override(
     current: tuple[plugins.Middleware, ...],
     middlewares: Sequence[plugins.Middleware] | EllipsisType,
@@ -483,23 +462,17 @@ def _resolve_middleware_override(
             )
         return tuple(middlewares)
     if not isinstance(validate, EllipsisType):
-        return _toggle_validation_middleware(
-            current, validate_bool("validate", validate)
+        return _middlewares._toggle_validation_middleware(
+            current, _helpers.validate_bool("validate", validate)
         )
     return None
 
 
-def _collect_local_updates(
+def _build_local_updates(
     current_middlewares: tuple[plugins.Middleware, ...],
-    *,
-    default_executor: plugins.NodeExecutor | None | EllipsisType,
-    executors: Sequence[plugins.NodeExecutor] | EllipsisType,
     middlewares: Sequence[plugins.Middleware] | EllipsisType,
-    resources: Mapping[str, Any] | None | EllipsisType,
-    extensions: Mapping[str, plugins.ExtensionHandler] | None | EllipsisType,
-    concurrency: int | None | EllipsisType,
-    strict_tags: bool | EllipsisType,
     validate: bool | EllipsisType,
+    raw_fields: Mapping[str, Any],
 ) -> dict[str, Any]:
     updates: dict[str, Any] = {}
     resolved_middlewares = _resolve_middleware_override(
@@ -507,18 +480,18 @@ def _collect_local_updates(
     )
     if resolved_middlewares is not None:
         updates["middlewares"] = resolved_middlewares
-    if not isinstance(default_executor, EllipsisType):
-        updates["default_executor"] = (
-            LocalExecutor() if default_executor is None else default_executor
-        )
-    if not isinstance(concurrency, EllipsisType):
-        updates["concurrency"] = concurrency
-    if not isinstance(strict_tags, EllipsisType):
-        updates["strict_tags"] = validate_bool("strict_tags", strict_tags)
-    if not isinstance(executors, EllipsisType):
-        updates["executors"] = tuple(executors)
-    if not isinstance(resources, EllipsisType):
-        updates["resources"] = EMPTY_MAPPING if resources is None else resources
-    if not isinstance(extensions, EllipsisType):
-        updates["extensions"] = EMPTY_MAPPING if extensions is None else extensions
+    normalizers: dict[str, Callable[[Any], Any]] = {
+        "default_executor": lambda val: LocalExecutor() if val is None else val,
+        "concurrency": lambda val: val,
+        "strict_tags": lambda val: _helpers.validate_bool("strict_tags", val),
+        "executors": tuple,
+        "resources": lambda val: EMPTY_MAPPING if val is None else val,
+        "extensions": lambda val: EMPTY_MAPPING if val is None else val,
+    }
+    for key, value in raw_fields.items():
+        if not isinstance(value, EllipsisType):
+            updates[key] = normalizers[key](value)
     return updates
+
+
+__all__ = ["Runtime", "current_runtime"]

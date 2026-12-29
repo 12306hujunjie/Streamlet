@@ -59,11 +59,20 @@ def safe_str(obj: Any) -> str:
 # --- Immutability & Snapshot Freezing ---
 
 
+def require_mapping(mapping: Any) -> Mapping[Any, Any] | None:
+    """Validate that ``mapping`` is either ``None`` or a ``Mapping``."""
+    if mapping is None:
+        return None
+    if not isinstance(mapping, Mapping):
+        raise TypeError(f"Expected a Mapping, got {type(mapping).__name__}")
+    return mapping
+
+
 def freeze_mapping(
     mapping: Mapping[Any, Any] | None, *, recursive: bool = True
 ) -> FrozenMap[Any, Any]:
     """Return an immutable ``immutables.Map`` snapshot of ``mapping``."""
-    checked = _require_mapping(mapping)
+    checked = require_mapping(mapping)
     if not checked:
         return EMPTY_MAPPING
     if not recursive:
@@ -71,21 +80,7 @@ def freeze_mapping(
     return cast(FrozenMap[Any, Any], _freeze_nested_mappings(checked))
 
 
-def freeze_step_mapping(mapping: Mapping[Any, Any] | None) -> FrozenMap[Any, Any]:
-    """Deeply freeze mappings and nested lists/sets/bytearrays for step metadata."""
-    checked = _require_mapping(mapping)
-    if not checked:
-        return EMPTY_MAPPING
-    return FrozenMap({key: _freeze_step_value(value) for key, value in checked.items()})
-
-
 # --- Scalar & Tag Validation ---
-
-
-def require_non_empty_str(label: str, value: Any) -> None:
-    """Ensure ``value`` is a non-empty, non-whitespace string."""
-    if not isinstance(value, str) or not value.strip():
-        raise FlowDefinitionError(f"{label} must be a non-empty string")
 
 
 def validate_bool(name: str, value: Any) -> bool:
@@ -126,19 +121,6 @@ def normalize_tags(tags: Iterable[str] | str | None) -> frozenset[str]:
             f"tags must be str/Iterable[str]/None, got {type(raw).__name__}"
         )
     return frozenset(_parse_tag(tag) for tag in raw)
-
-
-def validate_exception_types(
-    exc_types: Any, *, field_name: str, error_cls: type[Exception]
-) -> None:
-    """Validate that ``exc_types`` is a non-empty tuple of ``Exception`` subclasses."""
-    if not isinstance(exc_types, tuple) or not exc_types:
-        raise error_cls(f"{field_name} must be a non-empty tuple of Exception classes")
-    for exc_type in exc_types:
-        if not (isinstance(exc_type, type) and issubclass(exc_type, Exception)):
-            raise error_cls(
-                f"{field_name} must contain Exception classes: {exc_type!r}"
-            )
 
 
 # --- Signature Inspection & Binding ---
@@ -239,20 +221,16 @@ def flatten_exception_group(exc: BaseException) -> list[BaseException]:
     return flattened
 
 
-def is_exception_retryable(exc: BaseException) -> bool:
-    """Return ``True`` when ``exc`` is retryable under default policy rules."""
-    return not _contains_non_retryable_exception(exc, (Exception,))
+def is_exception_retryable(
+    exc: BaseException,
+    *,
+    retry_on: tuple[type[Exception], ...] = (Exception,),
+) -> bool:
+    """Return ``True`` when ``exc`` is retryable under ``retry_on`` rules."""
+    return not _contains_non_retryable_exception(exc, retry_on)
 
 
 # --- Private Helpers ---
-
-
-def _require_mapping(mapping: Any) -> Mapping[Any, Any] | None:
-    if mapping is None:
-        return None
-    if not isinstance(mapping, Mapping):
-        raise TypeError(f"Expected a Mapping, got {type(mapping).__name__}")
-    return mapping
 
 
 def _freeze_nested_mappings(value: Any) -> Any:
@@ -272,20 +250,6 @@ def _freeze_nested_mappings(value: Any) -> Any:
                 for key, item_value in value.items()
             }
         )
-    return value
-
-
-def _freeze_step_value(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return FrozenMap(
-            {key: _freeze_step_value(item_value) for key, item_value in value.items()}
-        )
-    if isinstance(value, (list, tuple)):
-        return tuple(_freeze_step_value(item) for item in value)
-    if isinstance(value, (set, frozenset)):
-        return frozenset(_freeze_step_value(item) for item in value)
-    if isinstance(value, bytearray):
-        return bytes(value)
     return value
 
 

@@ -1,46 +1,62 @@
-"""Streamlet -- Lightweight declarative algebraic workflow IR & microkernel.
+"""Lightweight Python workflow library for concurrent, resilient pipelines.
 
-Top-level ``streamlet`` intentionally exports only the 19 everyday authoring
-and execution symbols. Core IR internals live in ``streamlet.ir`` and
-``streamlet.compiler``; extension SPIs and execution context live in
-``streamlet.spi``; built-in validation lives in ``streamlet.validation``;
-the default ``anyio`` local runtime suite lives in ``streamlet.local``;
-and the Mermaid compiler lives in ``streamlet.mermaid``.
+Compose plain sync and async functions into concurrent, resilient pipelines.
+Layer 10 (top-level package facade): exports the 20 everyday symbols for
+defining, composing, and running workflows. Advanced building blocks live in
+``streamlet.steps``, ``streamlet.compiler``, ``streamlet.plugins``,
+``streamlet.validation``, ``streamlet.runner``, ``streamlet.runtime``,
+``streamlet.flow``, and ``streamlet.exceptions``.
 """
 
 from __future__ import annotations
 
-from streamlet.dsl import Flow, Node, each, loop, named, node, par, route, safe
 from streamlet.exceptions import (
+    FlowDefinitionError,
+    InputValidationError,
     OutputValidationError,
     RoutingError,
     StreamletError,
-    WiringError,
 )
-from streamlet.ir import Error, RetryPolicy
+from streamlet.flow import (
+    Flow,
+    Node,
+    alias,
+    each,
+    loop,
+    node,
+    parallel,
+    route,
+    safe,
+)
+from streamlet.plugins import ErrorRecord, Result, current_context
 from streamlet.runtime import Runtime
-from streamlet.spi import ErrorRecord, Result, current_flow
+from streamlet.steps import CAUGHT_ERROR, RetryPolicy
 
 __version__ = "3.0.0a1"
 
 __all__ = [
-    "Error",
-    "ErrorRecord",
-    "Flow",
-    "Node",
-    "OutputValidationError",
-    "Result",
-    "RetryPolicy",
-    "RoutingError",
-    "Runtime",
-    "StreamletError",
-    "WiringError",
-    "current_flow",
-    "each",
-    "loop",
-    "named",
+    # Core authoring & execution (7)
     "node",
-    "par",
+    "Node",
+    "Flow",
+    "Runtime",
+    "RetryPolicy",
+    "Result",
+    "ErrorRecord",
+    # Flow combinators (7)
+    "parallel",
+    "each",
     "route",
+    "loop",
     "safe",
+    "alias",
+    "CAUGHT_ERROR",
+    # Execution context (1)
+    "current_context",
+    # Core exceptions (5)
+    "StreamletError",
+    "FlowDefinitionError",
+    "InputValidationError",
+    "OutputValidationError",
+    "RoutingError",
 ]

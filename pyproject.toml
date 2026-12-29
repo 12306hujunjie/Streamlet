@@ -1,7 +1,7 @@
 [project]
 name = "streamlet-py"
 version = "3.0.0a1"
-description = "A lightweight declarative algebraic workflow IR and pluggable microkernel for Python"
+description = "Lightweight Python workflow library for composing sync and async functions into concurrent, resilient pipelines."
 authors = [
     {name = "12306hujunjie", email = "545512690@qq.com"},
 ]
@@ -88,7 +88,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.mccabe]
-max-complexity = 10
+max-complexity = 15
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"

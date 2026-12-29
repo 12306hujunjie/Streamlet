@@ -1,4 +1,4 @@
-"""Exception and control-flow signal hierarchy for Streamlet v3."""
+"""Layer 0: Framework exception hierarchy and non-error control-flow signal."""
 
 from __future__ import annotations
 
@@ -6,28 +6,17 @@ from collections.abc import Mapping
 from typing import Any
 
 __all__ = [
-    "FlowControlSignal",
-    "FlowTimeoutError",
-    "InputValidationError",
-    "NodeTimeoutError",
-    "OutputValidationError",
-    "RetryExhaustedError",
-    "RoutingError",
     "StreamletError",
-    "SyncAwaitableError",
-    "WiringError",
+    "FlowDefinitionError",
+    "InputValidationError",
+    "OutputValidationError",
+    "RoutingError",
+    "NodeTimeoutError",
+    "FlowTimeoutError",
+    "RetryExhaustedError",
+    "UnexpectedAwaitableError",
+    "FlowControlSignal",
 ]
-
-
-class FlowControlSignal(BaseException):
-    """Non-error control-flow signal (e.g. HITL suspend) bypassing Catch/Safe/Retry."""
-
-    def __init__(
-        self, message: str = "", *, step_path: str | None = None, payload: Any = None
-    ) -> None:
-        self.step_path = step_path
-        self.payload = payload
-        super().__init__(message)
 
 
 class StreamletError(Exception):
@@ -50,8 +39,16 @@ class StreamletError(Exception):
         super().__init__(message)
 
 
-class WiringError(StreamletError):
-    """Static compilation, binding, scoping, configuration, or wiring error."""
+class FlowDefinitionError(StreamletError):
+    """Static compilation, binding, scoping, configuration, or flow definition error."""
+
+
+class InputValidationError(StreamletError):
+    """Node input validation failure (never retried automatically)."""
+
+
+class OutputValidationError(StreamletError):
+    """Node output validation failure (retried only when listed in ``retry_on``)."""
 
 
 class RoutingError(StreamletError):
@@ -70,14 +67,6 @@ class RoutingError(StreamletError):
         super().__init__(
             message, node_name=node_name, retryable=retryable, context=context
         )
-
-
-class InputValidationError(StreamletError):
-    """Node input validation failure (hard non-retryable)."""
-
-
-class OutputValidationError(StreamletError):
-    """Node output validation failure (retryable only when listed in retry_on)."""
 
 
 class _TimeoutError(StreamletError, TimeoutError):
@@ -107,7 +96,7 @@ class FlowTimeoutError(_TimeoutError):
 
 
 class RetryExhaustedError(StreamletError):
-    """Node failed after exhausting all retry attempts or duration budget."""
+    """Node failed after exhausting all retry attempts or total retry budget."""
 
     def __init__(
         self,
@@ -133,5 +122,16 @@ class RetryExhaustedError(StreamletError):
             self.__cause__ = self.last_exception
 
 
-class SyncAwaitableError(StreamletError, TypeError):
+class UnexpectedAwaitableError(StreamletError, TypeError):
     """Raised when a synchronous node returns an awaitable or coroutine."""
+
+
+class FlowControlSignal(BaseException):
+    """Non-error control-flow signal (e.g. HITL suspend) bypassing catch/safe/retry."""
+
+    def __init__(
+        self, message: str = "", *, step_path: str | None = None, payload: Any = None
+    ) -> None:
+        self.step_path = step_path
+        self.payload = payload
+        super().__init__(message)

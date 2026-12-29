@@ -6,6 +6,7 @@ import functools
 import hashlib
 import inspect
 import time
+import weakref
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Final, TypeAlias
@@ -27,6 +28,8 @@ from streamlet.steps import FlowStep, StepPath
 
 _MAX_SUBFLOW_DEPTH: Final[int] = 64
 _SavedOutputs: TypeAlias = dict[StepPath, Any]
+_ErrorOriginRef: TypeAlias = "weakref.ref[BaseException] | BaseException"
+_ErrorOriginEntry: TypeAlias = "tuple[_ErrorOriginRef, tuple[str, str]]"
 
 
 # --- Evaluation Context & Run Session ---
@@ -89,7 +92,7 @@ class _RunSession:
     flow_timeout_seconds: float | None
     middleware_chain: plugins.NextCall
     subflow_depth: int = 0
-    error_origins: dict[int, tuple[str, str]] = field(default_factory=dict)
+    error_origins: dict[int, _ErrorOriginEntry] = field(default_factory=dict)
 
     async def eval_root(self, step: FlowStep, root_ctx: _EvalContext) -> Any:
         """Evaluate the root step, owning the outer ``flow_timeout`` scope."""
@@ -133,16 +136,58 @@ class _RunSession:
             )
         return _no_input_to_none(raw)
 
+    def _store_error_origin(self, exc: BaseException, origin: tuple[str, str]) -> None:
+        key = id(exc)
+        existing = self.error_origins.get(key)
+        if existing is not None and _error_origin_matches(existing, exc):
+            return
+        origins = self.error_origins
+
+        def _cleanup(ref: weakref.ref[BaseException]) -> None:
+            current = origins.get(key)
+            if current is not None and current[0] is ref:
+                origins.pop(key, None)
+
+        holder: _ErrorOriginRef
+        try:
+            holder = weakref.ref(exc, _cleanup)
+        except TypeError:
+            holder = exc
+        origins[key] = (holder, origin)
+
     def _record_error_origin(
         self, exc: BaseException, node_name: str, step_path: str
     ) -> None:
         origin = (node_name, step_path)
-        self.error_origins.setdefault(id(exc), origin)
+        self._store_error_origin(exc, origin)
         if isinstance(exc, RetryExhaustedError) and exc.last_exception is not None:
             self._record_error_origin(exc.last_exception, node_name, step_path)
         if _helpers.exception_group_children(exc) is not None:
             for leaf in _helpers.flatten_exception_group(exc):
-                self.error_origins.setdefault(id(leaf), origin)
+                self._store_error_origin(leaf, origin)
+
+    def _lookup_error_origin(self, exc: BaseException) -> tuple[str, str] | None:
+        entry = self.error_origins.get(id(exc))
+        if entry is not None and _error_origin_matches(entry, exc):
+            return entry[1]
+        return None
+
+    def _clear_error_origin(
+        self, exc: BaseException, seen: set[int] | None = None
+    ) -> None:
+        visited = set() if seen is None else seen
+        key = id(exc)
+        if key in visited:
+            return
+        visited.add(key)
+        entry = self.error_origins.get(key)
+        if entry is not None and _error_origin_matches(entry, exc):
+            self.error_origins.pop(key, None)
+        if isinstance(exc, RetryExhaustedError) and exc.last_exception is not None:
+            self._clear_error_origin(exc.last_exception, visited)
+        if _helpers.exception_group_children(exc) is not None:
+            for leaf in _helpers.flatten_exception_group(exc):
+                self._clear_error_origin(leaf, visited)
 
     def _error_record(self, exc: BaseException) -> plugins.ErrorRecord:
         return plugins._error_record_from_exception(
@@ -150,7 +195,7 @@ class _RunSession:
             exc,
             retryable=None,
             seen=frozenset(),
-            origins=self.error_origins,
+            origin_lookup=self._lookup_error_origin,
         )
 
     async def _eval_step(
@@ -384,6 +429,7 @@ class _RunSession:
             matched = _match_catch(step, error_record)
             if matched is None:
                 raise
+            self._clear_error_origin(exc)
             segment, fallback_step = matched
             fallback_ctx = replace(
                 ctx,
@@ -409,7 +455,9 @@ class _RunSession:
         except Exception as exc:
             if _contains_uncatchable_error(exc):
                 raise
-            return plugins.Result.failure(self._error_record(exc))
+            error_record = self._error_record(exc)
+            self._clear_error_origin(exc)
+            return plugins.Result.failure(error_record)
         return plugins.Result.success(_no_input_to_none(value))
 
     async def _eval_loop(
@@ -796,6 +844,11 @@ def _derive_subflow_hash(parent_hash: str, subflow_hash: str) -> str:
 
 def _clone_outputs(saved_outputs: _SavedOutputs) -> _SavedOutputs:
     return dict(saved_outputs) if saved_outputs else {}
+
+
+def _error_origin_matches(entry: _ErrorOriginEntry, exc: BaseException) -> bool:
+    holder = entry[0]
+    return holder() is exc if isinstance(holder, weakref.ref) else holder is exc
 
 
 def _no_input_to_none(value: Any) -> Any:

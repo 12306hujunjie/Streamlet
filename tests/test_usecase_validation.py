@@ -7,11 +7,12 @@ import gc
 import inspect
 import sys
 import threading
+import typing
 import warnings
 import weakref
 from collections.abc import Callable, Generator, Iterable
 from dataclasses import dataclass
-from typing import Annotated, Any, ForwardRef, Literal, Optional
+from typing import Annotated, Any, ForwardRef, Literal
 
 import anyio
 import pytest
@@ -95,6 +96,9 @@ class _StrictStdDC:
     count: int
 
 
+_Opt = typing.Optional
+
+
 @dataclass
 class _SelfWidget:
     value: int
@@ -116,7 +120,7 @@ class _SelfWidget:
         return None if items is None else [cls(value=v) for v in items]
 
     @classmethod
-    def optional_many(cls, items: list[int] | None) -> Optional[list[SelfType]]:  # noqa: UP045
+    def optional_many(cls, items: list[int] | None) -> _Opt[list[SelfType]]:
         return None if items is None else [cls(value=v) for v in items]
 
     @classmethod

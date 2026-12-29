@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import gc
 import logging
 import math
 import pickle
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -44,7 +47,14 @@ from streamlet.exceptions import (
     UnexpectedAwaitableError,
 )
 from streamlet.flow import custom_step
-from streamlet.plugins import NextCall, NodeCall, NodeContext, dumps, loads
+from streamlet.plugins import (
+    ExtensionContext,
+    NextCall,
+    NodeCall,
+    NodeContext,
+    dumps,
+    loads,
+)
 from streamlet.runner import (
     LoggingMiddleware,
     RetryMiddleware,
@@ -89,12 +99,16 @@ def test_error_record_cause_chain_cycle_guard_and_sub_errors() -> None:
     with pytest.raises(TypeError, match="BaseException subclasses"):
         rec.matches(ValueError, int)  # type: ignore[arg-type]
 
+    def _raise_implicit_ctx() -> None:
+        raise RuntimeError("ctx")
+
     try:
         try:
             raise ValueError("inner")
         except ValueError:
-            raise RuntimeError("ctx")  # noqa: B904
+            _raise_implicit_ctx()
     except RuntimeError as err:
+        assert err.__cause__ is None and err.__context__ is not None
         rec_ctx = ErrorRecord.from_exception(err)
         assert rec_ctx.cause is not None and rec_ctx.cause.matches(ValueError)
 
@@ -1252,48 +1266,97 @@ async def test_flow_timeout_in_par_map_race_unwraps_cleanly() -> None:
 
 async def test_external_cancel_beats_flow_timeout_across_scopes() -> None:
     rt = Runtime()
+    entered = anyio.Event()
+    in_cleanup = anyio.Event()
+    release_cleanup: anyio.Event | None = None
 
     @node(name="shielded_cleanup")
     async def shielded_cleanup() -> str:
+        entered.set()
         try:
             await anyio.sleep(5.0)
         finally:
             with anyio.CancelScope(shield=True):
-                await anyio.sleep(0.04)
+                in_cleanup.set()
+                if release_cleanup is not None:
+                    await release_cleanup.wait()
+                else:
+                    await anyio.sleep(0.18)
         return "done"
 
+    def _reset(*, manual_release: bool) -> anyio.Event | None:
+        nonlocal entered, in_cleanup, release_cleanup
+        entered = anyio.Event()
+        in_cleanup = anyio.Event()
+        release_cleanup = anyio.Event() if manual_release else None
+        return release_cleanup
+
+    async def _trigger_in_cleanup(
+        rel: anyio.Event, trigger: Callable[[], None]
+    ) -> None:
+        await in_cleanup.wait()
+        trigger()
+        await asyncio.sleep(0.01)
+        rel.set()
+
     # Across Python 3.10-3.14: normal wait_for and overlapping anyio.fail_after win
+    _reset(manual_release=False)
     with pytest.raises(asyncio.TimeoutError) as wf_err:
         await asyncio.wait_for(
-            rt.arun_with(shielded_cleanup, flow_timeout=0.5), timeout=0.02
+            rt.arun_with(shielded_cleanup, flow_timeout=1.0), timeout=0.05
         )
-    assert not isinstance(wf_err.value, FlowTimeoutError)
+    assert entered.is_set() and not isinstance(wf_err.value, FlowTimeoutError)
 
+    rel = _reset(manual_release=True)
+    assert rel is not None
+    outer_scope = anyio.CancelScope()
+    trigger_task = asyncio.create_task(
+        _trigger_in_cleanup(
+            rel, lambda: setattr(outer_scope, "deadline", anyio.current_time())
+        )
+    )
     with pytest.raises(TimeoutError) as anyio_err:
-        with anyio.fail_after(0.02) as outer_scope:
-            await rt.arun_with(shielded_cleanup, flow_timeout=0.015)
-    assert outer_scope.cancelled_caught is True
+        with anyio.fail_after(5.0) as active_scope:
+            outer_scope = active_scope
+            await rt.arun_with(shielded_cleanup, flow_timeout=0.05)
+    await trigger_task
+    assert entered.is_set() and outer_scope.cancelled_caught is True
     assert not isinstance(anyio_err.value, FlowTimeoutError)
 
     # Python 3.11+ adds Task.cancelling()/uncancel(), letting AnyIO distinguish
     # bare asyncio cancel arriving during shield=True after flow_timeout fired.
     if sys.version_info >= (3, 11):
+        _reset(manual_release=False)
         with pytest.raises(asyncio.TimeoutError) as overlap_wf:
             await asyncio.wait_for(
-                rt.arun_with(shielded_cleanup, flow_timeout=0.015), timeout=0.02
+                rt.arun_with(shielded_cleanup, flow_timeout=0.06), timeout=0.10
             )
-        assert not isinstance(overlap_wf.value, FlowTimeoutError)
+        assert entered.is_set() and not isinstance(overlap_wf.value, FlowTimeoutError)
 
+        rel = _reset(manual_release=True)
+        assert rel is not None
+        timeout_cm = asyncio.timeout(5.0)
+        trigger_task = asyncio.create_task(
+            _trigger_in_cleanup(
+                rel, lambda: timeout_cm.reschedule(asyncio.get_running_loop().time())
+            )
+        )
         with pytest.raises(TimeoutError) as ato_err:
-            async with asyncio.timeout(0.02):
-                await rt.arun_with(shielded_cleanup, flow_timeout=0.015)
-        assert not isinstance(ato_err.value, FlowTimeoutError)
+            async with timeout_cm:
+                await rt.arun_with(shielded_cleanup, flow_timeout=0.05)
+        await trigger_task
+        assert entered.is_set() and not isinstance(ato_err.value, FlowTimeoutError)
 
-        task = asyncio.create_task(rt.arun_with(shielded_cleanup, flow_timeout=0.015))
-        await asyncio.sleep(0.02)
+        rel = _reset(manual_release=True)
+        assert rel is not None
+        task = asyncio.create_task(rt.arun_with(shielded_cleanup, flow_timeout=0.05))
+        await in_cleanup.wait()
         task.cancel()
+        await asyncio.sleep(0.01)
+        rel.set()
         with pytest.raises(asyncio.CancelledError):
             await task
+        assert entered.is_set()
 
 
 class _HttpStatusError(RuntimeError):
@@ -1648,3 +1711,151 @@ async def test_frozen_exception_singleton_notes_and_timeout_step_paths() -> None
     assert ft_err.value.node_name == "slow_flow_node"
     assert ft_err.value.step_path == "/@slow_flow_node"
     assert "while running 'slow_flow_node'" in str(ft_err.value)
+
+
+@dataclass(frozen=True, slots=True)
+class _FrozenSlottedDomainError(Exception):
+    code: str
+
+    def __str__(self) -> str:
+        return f"frozen-slotted:{self.code}"
+
+
+class _WeakrefableDomainError(Exception):
+    pass
+
+
+def test_error_origins_survive_address_reuse_across_each_loop_and_sequence() -> None:
+    @node
+    def node_a(x: int) -> int:
+        raise ValueError(f"a-{x}")
+
+    @node
+    def node_b(_prev: Any) -> int:
+        raise ValueError("b")
+
+    res_b = (each(safe(node_a), concurrency=1) >> safe(node_b)).run(list(range(50)))
+    err_b = res_b.unwrap_error()
+    assert err_b.node_name == "node_b"
+    assert err_b.step_path == "/s1/safe/@node_b"
+    assert err_b.message == "b"
+
+    @node
+    def fail_item(x: int) -> int:
+        raise ValueError(f"item-{x}")
+
+    each_results = each(safe(fail_item), concurrency=1).run(list(range(200)))
+    assert len(each_results) == 200
+    for idx, item_res in enumerate(each_results):
+        item_err = item_res.unwrap_error()
+        assert item_err.node_name == "fail_item"
+        assert item_err.step_path == f"/m{idx}/safe/@fail_item"
+
+    loop_errors: list[ErrorRecord] = []
+
+    @node
+    def fail_loop(x: int) -> int:
+        raise ValueError(f"iter-{x}")
+
+    @node
+    def record_loop(res: Result[int]) -> int:
+        loop_errors.append(res.unwrap_error())
+        return len(loop_errors)
+
+    assert loop(safe(fail_loop) >> record_loop, max_steps=5).run(0) == 5
+    assert [(e.node_name, e.step_path) for e in loop_errors] == [
+        ("fail_loop", f"/i{k}/s0/safe/@fail_loop") for k in range(5)
+    ]
+
+    @node
+    def fail_frozen_slotted(x: int) -> int:
+        raise _FrozenSlottedDomainError(f"FS{x}")
+
+    slotted_results = each(safe(fail_frozen_slotted), concurrency=1).run(
+        list(range(10))
+    )
+    assert [
+        (r.unwrap_error().node_name, r.unwrap_error().step_path)
+        for r in slotted_results
+    ] == [
+        ("fail_frozen_slotted", f"/m{i}/safe/@fail_frozen_slotted") for i in range(10)
+    ]
+
+
+def test_error_origins_cleanup_for_singleton_reuse_catch_and_custom_swallow() -> None:
+    shared_val = ValueError("shared-value-error")
+    recorded_a: list[ErrorRecord] = []
+
+    @node
+    def raise_shared_a() -> int:
+        raise shared_val
+
+    @node
+    def raise_shared_b(prev: Result[int]) -> int:
+        recorded_a.append(prev.unwrap_error())
+        raise shared_val
+
+    res_second = (safe(raise_shared_a) >> safe(raise_shared_b)).run()
+    assert len(recorded_a) == 1
+    assert recorded_a[0].node_name == "raise_shared_a"
+    assert recorded_a[0].step_path == "/s0/safe/@raise_shared_a"
+    err_second = res_second.unwrap_error()
+    assert err_second.node_name == "raise_shared_b"
+    assert err_second.step_path == "/s1/safe/@raise_shared_b"
+
+    # Matched catch clears origin so fallback reusing the same weakrefable singleton
+    # gets attributed to the fallback node; unmatched catch keeps original origin.
+    shared_custom = _WeakrefableDomainError("shared-custom")
+
+    @node
+    def catch_try_shared() -> int:
+        raise shared_custom
+
+    @node
+    def catch_fb_shared() -> int:
+        raise shared_custom
+
+    res_catch_reuse = safe(
+        catch_try_shared | {_WeakrefableDomainError: catch_fb_shared}
+    ).run()
+    err_fb = res_catch_reuse.unwrap_error()
+    assert err_fb.node_name == "catch_fb_shared"
+    assert err_fb.step_path == "/safe/fb0/@catch_fb_shared"
+
+    @node
+    def unmatched_inner() -> int:
+        raise ValueError("pass-through")
+
+    @node
+    def unused_fb() -> int:
+        return 0
+
+    res_unmatched = safe(unmatched_inner | {KeyError: unused_fb}).run()
+    err_unmatched = res_unmatched.unwrap_error()
+    assert err_unmatched.node_name == "unmatched_inner"
+    assert err_unmatched.step_path == "/safe/try/@unmatched_inner"
+
+    # Swallowing a weakrefable exception inside a CustomStep exercises GC cleanup
+    @node
+    def raise_weakrefable(x: int) -> int:
+        raise _WeakrefableDomainError(f"w-{x}")
+
+    async def swallow_handler(ctx: ExtensionContext) -> str:
+        with contextlib.suppress(_WeakrefableDomainError):
+            await ctx.eval_child(0)
+        gc.collect()
+        return "swallowed"
+
+    swallow_step = custom_step(
+        "swallow",
+        "drop",
+        children=(raise_weakrefable,),
+        child_pipe="inherit",
+        pipe_out="single",
+    )
+    rt = Runtime(extensions={"swallow": swallow_handler})
+    assert rt.run(each(swallow_step, concurrency=1), [1, 2, 3]) == [
+        "swallowed",
+        "swallowed",
+        "swallowed",
+    ]

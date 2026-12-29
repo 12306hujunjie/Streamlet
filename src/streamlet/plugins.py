@@ -511,7 +511,7 @@ def _error_record_from_exception(
     *,
     retryable: bool | None,
     seen: frozenset[int],
-    origins: Mapping[int, tuple[str, str]] | None = None,
+    origin_lookup: Callable[[BaseException], tuple[str, str] | None] | None = None,
     default_origin: tuple[str, str] | None = None,
 ) -> ErrorRecord:
     exc_type = type(exc)
@@ -531,13 +531,13 @@ def _error_record_from_exception(
             raw_cause,
             retryable=None,
             seen=next_seen,
-            origins=origins,
+            origin_lookup=origin_lookup,
             default_origin=default_origin,
         )
         if raw_cause is not None and id(raw_cause) not in next_seen
         else None
     )
-    origin = origins.get(id(exc)) if origins is not None else None
+    origin = origin_lookup(exc) if origin_lookup is not None else None
     fallback = origin if origin is not None else default_origin
     raw_node_name = getattr(exc, "node_name", None)
     node_name = (
@@ -558,7 +558,7 @@ def _error_record_from_exception(
                 leaf,
                 retryable=None,
                 seen=next_seen,
-                origins=origins,
+                origin_lookup=origin_lookup,
                 default_origin=default_origin,
             )
             for leaf in _helpers.flatten_exception_group(exc)

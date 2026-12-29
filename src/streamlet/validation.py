@@ -59,6 +59,7 @@ class PydanticValidationMiddleware:
         if call.spec.metadata.get("validate") is False:
             return await call_next(call)
         node_name = call.spec.name
+        step_path = call.step_path
         plan = _get_validation_plan(call.spec.fn, node_name=node_name)
         if (
             not call.kwargs
@@ -66,7 +67,10 @@ class PydanticValidationMiddleware:
             and plan.min_pos <= len(call.args) <= plan.max_pos
         ):
             validated_args = _validate_positional_fast(
-                plan.pos_validators, call.args, node_name=node_name
+                plan.pos_validators,
+                call.args,
+                node_name=node_name,
+                step_path=step_path,
             )
             next_call = (
                 call
@@ -75,7 +79,11 @@ class PydanticValidationMiddleware:
             )
         else:
             validated_args, validated_kwargs, changed = _validate_inputs(
-                plan, call.args, call.kwargs, node_name=node_name
+                plan,
+                call.args,
+                call.kwargs,
+                node_name=node_name,
+                step_path=step_path,
             )
             next_call = (
                 replace(call, args=validated_args, kwargs=validated_kwargs)
@@ -95,6 +103,7 @@ class PydanticValidationMiddleware:
             error_cls=OutputValidationError,
             context=f"{node_name} -> return",
             node_name=node_name,
+            step_path=step_path,
         )
 
 
@@ -105,6 +114,7 @@ def validate_value(
     is_output: bool = False,
     context: str = "",
     node_name: str | None = None,
+    step_path: str | None = None,
 ) -> Any:
     """Validate and coerce ``value`` against ``annotation`` using Pydantic v2."""
     validator = _get_validator(annotation)
@@ -114,7 +124,12 @@ def validate_value(
         OutputValidationError if is_output else InputValidationError
     )
     return _run_validator(
-        validator, value, error_cls=error_cls, context=context, node_name=node_name
+        validator,
+        value,
+        error_cls=error_cls,
+        context=context,
+        node_name=node_name,
+        step_path=step_path,
     )
 
 
@@ -159,12 +174,13 @@ def _run_validator(
     error_cls: type[InputValidationError | OutputValidationError],
     context: str,
     node_name: str | None,
+    step_path: str | None = None,
 ) -> Any:
     try:
         validated = validator.validate_python(value)
     except ValidationError as exc:
         message = f"{context}: {exc}" if context else str(exc)
-        raise error_cls(message, node_name=node_name) from exc
+        raise error_cls(message, node_name=node_name, step_path=step_path) from exc
     validated_type = type(validated)
     if validated_type.__name__ == "ValidatorIterator" and (
         validated_type.__module__.startswith("pydantic_core")
@@ -174,6 +190,7 @@ def _run_validator(
             error_cls=error_cls,
             context=context,
             node_name=node_name,
+            step_path=step_path,
         )
     return validated
 
@@ -183,6 +200,7 @@ def _validate_positional_fast(
     args: tuple[Any, ...],
     *,
     node_name: str,
+    step_path: str | None = None,
 ) -> tuple[Any, ...]:
     new_args: list[Any] | None = None
     for index, raw in enumerate(args):
@@ -197,6 +215,7 @@ def _validate_positional_fast(
             error_cls=InputValidationError,
             context=f"{node_name}({param_name})",
             node_name=node_name,
+            step_path=step_path,
         )
         if validated is not raw:
             if new_args is None:
@@ -213,13 +232,16 @@ def _validate_inputs(
     kwargs: Mapping[str, Any],
     *,
     node_name: str,
+    step_path: str | None = None,
 ) -> tuple[tuple[Any, ...], Mapping[str, Any], bool]:
     signature = plan.signature
     try:
         bound = _helpers.bind_signature(signature, args, kwargs)
     except TypeError as exc:
         raise InputValidationError(
-            f"Invalid arguments for node {node_name!r}: {exc}", node_name=node_name
+            f"Invalid arguments for node {node_name!r}: {exc}",
+            node_name=node_name,
+            step_path=step_path,
         ) from exc
     changed = False
     for name, raw_value in list(bound.arguments.items()):
@@ -228,7 +250,7 @@ def _validate_inputs(
             continue
         param = signature.parameters[name]
         validated, item_changed = _validate_bound_param(
-            validator, param, raw_value, node_name=node_name
+            validator, param, raw_value, node_name=node_name, step_path=step_path
         )
         if item_changed:
             bound.arguments[name] = validated
@@ -244,6 +266,7 @@ def _validate_bound_param(
     raw_value: Any,
     *,
     node_name: str,
+    step_path: str | None = None,
 ) -> tuple[Any, bool]:
     if param.kind is inspect.Parameter.VAR_POSITIONAL:
         validated_items = tuple(
@@ -253,6 +276,7 @@ def _validate_bound_param(
                 error_cls=InputValidationError,
                 context=f"{node_name}(*{param.name}[{index}])",
                 node_name=node_name,
+                step_path=step_path,
             )
             for index, item in enumerate(raw_value)
         )
@@ -271,6 +295,7 @@ def _validate_bound_param(
                 error_cls=InputValidationError,
                 context=f"{node_name}(**{param.name}[{key!r}])",
                 node_name=node_name,
+                step_path=step_path,
             )
             if coerced is not val:
                 changed = True
@@ -282,6 +307,7 @@ def _validate_bound_param(
         error_cls=InputValidationError,
         context=f"{node_name}({param.name})",
         node_name=node_name,
+        step_path=step_path,
     )
     return coerced, coerced is not raw_value
 
@@ -771,7 +797,7 @@ def _unwrap_tuple_validation_error(exc: ValidationError, title: str) -> Validati
 class _ValidatingIterator(Iterator[Any]):
     """Lazy proxy translating Pydantic ValidatorIterator errors during consumption."""
 
-    __slots__ = ("_inner", "_error_cls", "_context", "_node_name")
+    __slots__ = ("_inner", "_error_cls", "_context", "_node_name", "_step_path")
 
     def __init__(
         self,
@@ -780,11 +806,13 @@ class _ValidatingIterator(Iterator[Any]):
         error_cls: type[InputValidationError | OutputValidationError],
         context: str,
         node_name: str | None,
+        step_path: str | None = None,
     ) -> None:
         self._inner = inner
         self._error_cls = error_cls
         self._context = context
         self._node_name = node_name
+        self._step_path = step_path
 
     def __iter__(self) -> _ValidatingIterator:
         return self
@@ -794,7 +822,9 @@ class _ValidatingIterator(Iterator[Any]):
             return next(self._inner)
         except ValidationError as exc:
             message = f"{self._context}: {exc}" if self._context else str(exc)
-            raise self._error_cls(message, node_name=self._node_name) from exc
+            raise self._error_cls(
+                message, node_name=self._node_name, step_path=self._step_path
+            ) from exc
 
     def __repr__(self) -> str:
         return repr(self._inner)

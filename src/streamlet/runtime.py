@@ -428,13 +428,19 @@ class _CompilableFlow(Protocol):
     def compile(self) -> CompiledFlow: ...
 
 
-def _ensure_compiled(flow: FlowLike) -> CompiledFlow:
+def _ensure_compiled(flow: Any) -> CompiledFlow:
     if isinstance(flow, CompiledFlow):
         return flow
     if getattr(type(flow), "_is_streamlet_flow", False) is True:
         return cast(_CompilableFlow, flow).compile()
     step = steps.extract_subflow_step(flow)
     if step is None:
+        if callable(flow):
+            name = getattr(flow, "__name__", None) or type(flow).__name__
+            raise FlowDefinitionError(
+                f"Expected Flow/CompiledFlow/FlowStep; got plain callable {name!r} "
+                "(hint: wrap it with @node first)"
+            )
         raise FlowDefinitionError(
             f"Expected Flow/CompiledFlow/FlowStep; got {type(flow).__name__}"
         )

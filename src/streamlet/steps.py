@@ -22,7 +22,12 @@ from streamlet.exceptions import FlowDefinitionError
 
 @dataclass(frozen=True, slots=True)
 class RetryPolicy:
-    """Declarative retry and capped exponential backoff policy."""
+    """Declarative retry and capped exponential backoff policy.
+
+    ``retry_if`` further narrows eligibility after ``retry_on`` matching and
+    non-retryable exclusion; errors like ``OutputValidationError`` and
+    ``RoutingError`` still must be explicitly listed in ``retry_on``.
+    """
 
     max_attempts: int = 3
     delay_seconds: float = 0.1
@@ -31,6 +36,7 @@ class RetryPolicy:
     max_total_seconds: float | None = None
     retry_on: tuple[type[Exception], ...] = (Exception,)
     jitter: float = 0.0
+    retry_if: Callable[[BaseException], bool] | None = field(default=None, hash=False)
 
     def __post_init__(self) -> None:
         max_attempts = _helpers.validate_positive_int("max_attempts", self.max_attempts)
@@ -58,6 +64,8 @@ class RetryPolicy:
         _step_ops.validate_exception_types(
             self.retry_on, field_name="retry_on", error_cls=ValueError
         )
+        if self.retry_if is not None and not callable(self.retry_if):
+            raise FlowDefinitionError("RetryPolicy retry_if must be callable")
         object.__setattr__(self, "max_attempts", max_attempts)
         object.__setattr__(self, "delay_seconds", delay_seconds)
         object.__setattr__(self, "backoff_factor", backoff_factor)
@@ -69,10 +77,19 @@ class RetryPolicy:
         """Return ``True`` when ``exc`` is eligible for another attempt."""
         if not _helpers.is_exception_retryable(exc, retry_on=self.retry_on):
             return False
-        if isinstance(exc, self.retry_on):
-            return True
-        leaves = _helpers.flatten_exception_group(exc)
-        return bool(leaves) and all(isinstance(leaf, self.retry_on) for leaf in leaves)
+        if _helpers.exception_group_children(exc) is not None:
+            leaves = _helpers.flatten_exception_group(exc)
+            matches_type = isinstance(exc, self.retry_on) or (
+                bool(leaves) and all(isinstance(leaf, self.retry_on) for leaf in leaves)
+            )
+            if not matches_type:
+                return False
+            if self.retry_if is None:
+                return True
+            return bool(leaves) and all(bool(self.retry_if(leaf)) for leaf in leaves)
+        if not isinstance(exc, self.retry_on):
+            return False
+        return self.retry_if is None or bool(self.retry_if(exc))
 
     def compute_delay(self, attempt: int) -> float:
         """Compute bounded exponential backoff delay in seconds for ``attempt``."""

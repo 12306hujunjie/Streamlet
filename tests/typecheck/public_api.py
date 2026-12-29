@@ -115,6 +115,8 @@ async def check_flow_inference() -> None:
     assert_type(f_seq, Flow[str])
     assert_type(f_seq.run(1), str)
     assert_type(await f_seq.arun(1), str)
+    assert_type(f_seq.run_with(args=(1,), flow_timeout=5.0), str)
+    assert_type(await f_seq.arun_with(args=(1,), flow_timeout=5.0), str)
 
     rt = Runtime(validate=None)
     assert_type(rt.run(inc, 1), int)
@@ -144,7 +146,11 @@ async def check_combinator_inference() -> None:
 
     f_safe = safe(to_str)
     assert_type(f_safe, Flow[Result[str]])
-    assert_type(f_safe.run(1), Result[str])
+    res_str = f_safe.run(1)
+    assert_type(res_str, Result[str])
+    assert_type(res_str.unwrap_or("fallback"), str)
+    assert_type(res_str.unwrap_or(0), str | int)
+    assert_type(res_str.unwrap_error(), ErrorRecord)
 
     f_loop = loop(inc, until=lambda v: v.bit_length() > 3, max_steps=3)
     assert_type(f_loop, Flow[int])
@@ -158,7 +164,11 @@ async def check_combinator_inference() -> None:
     f_par4 = parallel(inc, to_str, log_discard, make_sub)
     assert_type(f_par4, Flow[tuple[int, str, None, str]])
     f_par5 = parallel(inc, to_str, log_discard, make_sub, inc)
-    assert_type(f_par5, Flow[tuple[Any, ...]])
+    assert_type(f_par5, Flow[tuple[int, str, None, str, int]])
+    f_par6 = parallel(inc, to_str, log_discard, make_sub, inc, to_str)
+    assert_type(f_par6, Flow[tuple[int, str, None, str, int, str]])
+    f_par7 = parallel(inc, to_str, log_discard, make_sub, inc, to_str, inc)
+    assert_type(f_par7, Flow[tuple[Any, ...]])
     assert_type(f_par2.run(1), tuple[int, str])
 
     f_each = each(inc, concurrency=2)
@@ -194,16 +204,22 @@ async def check_combinator_inference() -> None:
 
     f_fb = inc | to_str
     assert_type(f_fb, Flow[int | str])
+    f_fb_map = inc | {ValueError: to_str}
+    assert_type(f_fb_map, Flow[int | str])
+    f_route_map = to_str >> {"a": inc, "b": inc}
+    assert_type(f_route_map, Flow[int])
 
     _ = custom_step("hitl", "wait", pipe_out="single", child_pipe="inherit")
     _ = CAUGHT_ERROR
     assert_type(ErrorRecord.from_exception(ValueError("x")), ErrorRecord)
     assert_type(current_context().node.remaining_timeout(), float | None)
     assert_type(current_context().node.is_cancelled(), bool)
+    assert_type(current_context().node.last_error, ErrorRecord | None)
     _ = RetryPolicy(
         delay_seconds=0.1,
         max_delay_seconds=5.0,
         max_total_seconds=10.0,
+        retry_if=lambda exc: isinstance(exc, ValueError),
     )
     _ = InputValidationError("i")
     _ = OutputValidationError("o")

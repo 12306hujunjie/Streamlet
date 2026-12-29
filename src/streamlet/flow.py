@@ -17,7 +17,7 @@ from typing import (
     overload,
 )
 
-from streamlet import _helpers, steps
+from streamlet import _helpers, _route_key, steps
 from streamlet._helpers import EMPTY_MAPPING
 from streamlet.compiler import CompiledFlow, compile_flow
 from streamlet.exceptions import FlowDefinitionError
@@ -36,6 +36,8 @@ _T1 = TypeVar("_T1")
 _T2 = TypeVar("_T2")
 _T3 = TypeVar("_T3")
 _T4 = TypeVar("_T4")
+_T5 = TypeVar("_T5")
+_T6 = TypeVar("_T6")
 
 
 # --- Public Flow & Node Wrappers ---
@@ -83,8 +85,53 @@ class Flow(Generic[OutT_co]):
         """Execute asynchronously via the active :class:`Runtime`."""
         return await current_runtime().arun(self, *args, **kwargs)
 
+    def run_with(
+        self,
+        args: Sequence[Any] = (),
+        kwargs: Mapping[str, Any] | None = None,
+        *,
+        run_id: str | None = None,
+        flow_name: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        flow_timeout: float | None = None,
+    ) -> OutT_co:
+        """Execute synchronously via the active :class:`Runtime` with run options."""
+        return current_runtime().run_with(
+            self,
+            args=args,
+            kwargs=kwargs,
+            run_id=run_id,
+            flow_name=flow_name,
+            metadata=metadata,
+            flow_timeout=flow_timeout,
+        )
+
+    async def arun_with(
+        self,
+        args: Sequence[Any] = (),
+        kwargs: Mapping[str, Any] | None = None,
+        *,
+        run_id: str | None = None,
+        flow_name: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        flow_timeout: float | None = None,
+    ) -> OutT_co:
+        """Execute asynchronously via the active :class:`Runtime` with run options."""
+        return await current_runtime().arun_with(
+            self,
+            args=args,
+            kwargs=kwargs,
+            run_id=run_id,
+            flow_name=flow_name,
+            metadata=metadata,
+            flow_timeout=flow_timeout,
+        )
+
     @overload
     def __rshift__(self, other: Flow[_NextT]) -> Flow[_NextT]: ...
+
+    @overload
+    def __rshift__(self, other: Mapping[Any, Flow[_NextT]]) -> Flow[_NextT]: ...
 
     @overload
     def __rshift__(self, other: list[Any] | Mapping[Any, Any]) -> Flow[Any]: ...
@@ -99,6 +146,9 @@ class Flow(Generic[OutT_co]):
 
     @overload
     def __or__(self, other: Flow[_AltT]) -> Flow[OutT_co | _AltT]: ...
+
+    @overload
+    def __or__(self, other: Mapping[Any, Flow[_AltT]]) -> Flow[OutT_co | _AltT]: ...
 
     @overload
     def __or__(self, other: list[Any] | Mapping[Any, Any]) -> Flow[Any]: ...
@@ -141,7 +191,7 @@ class Flow(Generic[OutT_co]):
         return (Flow, (self._step,))
 
     def __repr__(self) -> str:
-        return f"Flow({self._step!r})"
+        return f"Flow({_format_step(self._step)})"
 
 
 class Node(Flow[R_co], Generic[P, R_co]):
@@ -220,6 +270,29 @@ def parallel(
 def parallel(
     branch1: Flow[_T1], branch2: Flow[_T2], branch3: Flow[_T3], branch4: Flow[_T4], /
 ) -> Flow[tuple[_T1, _T2, _T3, _T4]]: ...
+
+
+@overload
+def parallel(
+    branch1: Flow[_T1],
+    branch2: Flow[_T2],
+    branch3: Flow[_T3],
+    branch4: Flow[_T4],
+    branch5: Flow[_T5],
+    /,
+) -> Flow[tuple[_T1, _T2, _T3, _T4, _T5]]: ...
+
+
+@overload
+def parallel(
+    branch1: Flow[_T1],
+    branch2: Flow[_T2],
+    branch3: Flow[_T3],
+    branch4: Flow[_T4],
+    branch5: Flow[_T5],
+    branch6: Flow[_T6],
+    /,
+) -> Flow[tuple[_T1, _T2, _T3, _T4, _T5, _T6]]: ...
 
 
 @overload
@@ -613,6 +686,12 @@ def _to_step(obj: Any, *, allow_route: bool = False) -> FlowStep:
     if allow_route and isinstance(obj, Mapping):
         return _mapping_to_route(obj)
     expected = "Flow, list, or route dict" if allow_route else "Flow or list"
+    if callable(obj):
+        name = getattr(obj, "__name__", None) or type(obj).__name__
+        raise FlowDefinitionError(
+            f"Expected {expected}, got plain callable {name!r} "
+            "(hint: wrap it with @node first)"
+        )
     raise FlowDefinitionError(f"Expected {expected}, got {type(obj).__name__!r}")
 
 
@@ -666,6 +745,71 @@ def _validate_callable(fn: Any) -> None:
         )
     if _is_generator_callable(fn):
         raise FlowDefinitionError(f"@node does not support generator function {fn!r}")
+
+
+def _format_step_grouped(step: FlowStep) -> str:
+    rendered = _format_step(step)
+    if isinstance(step, (steps.SequenceStep, steps.CatchStep)):
+        return f"({rendered})"
+    return rendered
+
+
+def _format_route_step(step: steps.RouteStep) -> str:
+    parts = [
+        f"{_route_key.format_route_key(key)}: {_format_step(branch)}"
+        for key, branch in step.branches
+    ]
+    if step.default is not None:
+        parts.append(f"...: {_format_step(step.default)}")
+    return f"route({{{', '.join(parts)}}})"
+
+
+def _format_catch_step(step: steps.CatchStep) -> str:
+    lhs = _format_step_grouped(step.primary)
+    if not step.handlers and step.default is not None:
+        return f"{lhs} | {_format_step_grouped(step.default)}"
+    parts = [
+        f"{_format_exc_types(exc_types)}: {_format_step(handler)}"
+        for exc_types, handler in step.handlers
+    ]
+    if step.default is not None:
+        parts.append(f"...: {_format_step(step.default)}")
+    return f"{lhs} | {{{', '.join(parts)}}}"
+
+
+def _format_exc_types(exc_types: tuple[type[Exception], ...]) -> str:
+    if len(exc_types) == 1:
+        return exc_types[0].__name__
+    return f"({', '.join(exc_type.__name__ for exc_type in exc_types)})"
+
+
+def _format_step(step: FlowStep) -> str:
+    match step:
+        case steps.NodeStep(spec=spec):
+            return spec.name
+        case steps.BoundStep(step=inner):
+            return f"{_format_step(inner)}(...)"
+        case steps.SequenceStep(steps=children):
+            return " >> ".join(_format_step_grouped(child) for child in children)
+        case steps.ParallelStep(branches=branches):
+            return f"parallel({', '.join(_format_step(branch) for branch in branches)})"
+        case steps.EachStep(body=body, concurrency=concurrency):
+            rendered_body = _format_step(body)
+            suffix = f", concurrency={concurrency}" if concurrency is not None else ""
+            return f"each({rendered_body}{suffix})"
+        case steps.RouteStep():
+            return _format_route_step(step)
+        case steps.CatchStep():
+            return _format_catch_step(step)
+        case steps.SafeStep(step=inner):
+            return f"safe({_format_step(inner)})"
+        case steps.LoopStep(body=body, max_steps=max_steps, until=until):
+            until_part = ", until=..." if until is not None else ""
+            return f"loop({_format_step(body)}{until_part}, max_steps={max_steps})"
+        case steps.AliasStep(alias=name, step=inner):
+            return f"alias({name!r}, {_format_step(inner)})"
+        case steps.CustomStep(kind=kind, name=name):
+            return f"custom({kind!r}, {name!r})"
 
 
 __all__ = [

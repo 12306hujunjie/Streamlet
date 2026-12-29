@@ -5,9 +5,8 @@ from __future__ import annotations
 import math
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterator, Sequence
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import Awaitable, Callable, Sequence
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from typing import Any, Final, TypeVar
 
@@ -163,10 +162,12 @@ class _ScopedCancelEvent(threading.Event):
 class _FlowTimeoutTracker:
     scope: anyio.CancelScope | None = None
     timed_out_node: str | None = None
+    timed_out_path: str | None = None
 
-    def record_node(self, node_name: str) -> None:
+    def record_node(self, node_name: str, step_path: str | None = None) -> None:
         if self.timed_out_node is None:
             self.timed_out_node = node_name
+            self.timed_out_path = step_path
 
 
 def cap_timeout_to_flow_deadline(
@@ -177,6 +178,7 @@ def cap_timeout_to_flow_deadline(
     run_id: str,
     node_name: str,
     detail: str,
+    step_path: str | None = None,
 ) -> float | None:
     """Cap a node attempt timeout to the remaining flow deadline."""
     if flow_deadline_mono is None:
@@ -188,6 +190,7 @@ def cap_timeout_to_flow_deadline(
             flow_timeout_seconds,
             detail=detail,
             node_name=node_name,
+            step_path=step_path,
         )
     if node_timeout_seconds is None:
         return remaining_seconds
@@ -211,42 +214,41 @@ _FLOW_TIMEOUT_TRACKER: ContextVar[_FlowTimeoutTracker | None] = ContextVar(
 )
 
 
-@contextmanager
-def _with_cancel_scope(scope: anyio.CancelScope) -> Iterator[None]:
-    token = _ACTIVE_CANCEL_SCOPES.set((*_ACTIVE_CANCEL_SCOPES.get(), scope))
-    try:
-        yield
-    finally:
-        _ACTIVE_CANCEL_SCOPES.reset(token)
+class _ContextVarScope:
+    __slots__ = ("_updates", "_tokens")
+
+    def __init__(self, *updates: tuple[ContextVar[Any], Any]) -> None:
+        self._updates = updates
+        self._tokens: list[tuple[ContextVar[Any], Token[Any]]] = []
+
+    def __enter__(self) -> None:
+        self._tokens = [(var, var.set(val)) for var, val in self._updates]
+
+    def __exit__(self, *_: object) -> None:
+        for var, token in reversed(self._tokens):
+            var.reset(token)
+        self._tokens.clear()
 
 
-@contextmanager
-def _with_flow_timeout_tracker(tracker: _FlowTimeoutTracker) -> Iterator[None]:
-    token = _FLOW_TIMEOUT_TRACKER.set(tracker)
-    try:
-        yield
-    finally:
-        _FLOW_TIMEOUT_TRACKER.reset(token)
+def _with_cancel_scope(scope: anyio.CancelScope) -> _ContextVarScope:
+    return _ContextVarScope(
+        (_ACTIVE_CANCEL_SCOPES, (*_ACTIVE_CANCEL_SCOPES.get(), scope))
+    )
 
 
-@contextmanager
-def _reset_cancel_scopes() -> Iterator[None]:
-    scopes_token = _ACTIVE_CANCEL_SCOPES.set(())
-    flow_token = _FLOW_TIMEOUT_TRACKER.set(None)
-    try:
-        yield
-    finally:
-        _FLOW_TIMEOUT_TRACKER.reset(flow_token)
-        _ACTIVE_CANCEL_SCOPES.reset(scopes_token)
+def _with_flow_timeout_tracker(tracker: _FlowTimeoutTracker) -> _ContextVarScope:
+    return _ContextVarScope((_FLOW_TIMEOUT_TRACKER, tracker))
 
 
-@contextmanager
+def _reset_cancel_scopes() -> _ContextVarScope:
+    return _ContextVarScope((_ACTIVE_CANCEL_SCOPES, ()), (_FLOW_TIMEOUT_TRACKER, None))
+
+
 def _prevent_concurrency_reentry(
     runner_id: int, concurrency: int | None
-) -> Iterator[None]:
+) -> _ContextVarScope:
     if concurrency is None:
-        yield
-        return
+        return _ContextVarScope()
     active = _ACTIVE_CONCURRENCY_LIMITED_RUNNERS.get()
     if runner_id in active:
         raise FlowDefinitionError(
@@ -254,11 +256,7 @@ def _prevent_concurrency_reentry(
             "this can deadlock the concurrency limiter; use a separate Runtime or "
             "return a dynamic Flow"
         )
-    token = _ACTIVE_CONCURRENCY_LIMITED_RUNNERS.set(active | {runner_id})
-    try:
-        yield
-    finally:
-        _ACTIVE_CONCURRENCY_LIMITED_RUNNERS.reset(token)
+    return _ContextVarScope((_ACTIVE_CONCURRENCY_LIMITED_RUNNERS, active | {runner_id}))
 
 
 def _is_current_task_cancelled() -> bool:
@@ -284,12 +282,14 @@ async def _check_not_cancelled(
             call._flow_timeout_seconds,
             detail=f"before {call.step_path!r}",
             node_name=call.spec.name,
+            step_path=call.step_path,
         )
     effective_event = call.cancel_event if cancel_event is None else cancel_event
     if effective_event is not None and effective_event.is_set():
         raise StreamletError(
             f"Task {call.step_path!r} cancelled",
             node_name=call.spec.name,
+            step_path=call.step_path,
             retryable=False,
         )
 
@@ -300,11 +300,14 @@ def _build_flow_timeout_error(
     *,
     detail: str,
     node_name: str | None,
+    step_path: str | None = None,
 ) -> FlowTimeoutError:
+    suffix = f" while running {node_name!r}" if node_name else ""
     return FlowTimeoutError(
-        f"Flow {run_id!r} exceeded flow_timeout {detail}",
+        f"Flow {run_id!r} exceeded flow_timeout {detail}{suffix}",
         timeout_seconds=timeout_seconds,
         node_name=node_name,
+        step_path=step_path,
     )
 
 

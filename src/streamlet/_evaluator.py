@@ -7,7 +7,7 @@ import hashlib
 import inspect
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Final, TypeAlias
 
 import anyio
@@ -89,9 +89,16 @@ class _RunSession:
     flow_timeout_seconds: float | None
     middleware_chain: plugins.NextCall
     subflow_depth: int = 0
+    error_origins: dict[int, tuple[str, str]] = field(default_factory=dict)
 
     async def eval_root(self, step: FlowStep, root_ctx: _EvalContext) -> Any:
         """Evaluate the root step, owning the outer ``flow_timeout`` scope."""
+        try:
+            return await self._eval_root_inner(step, root_ctx)
+        finally:
+            self.error_origins.clear()
+
+    async def _eval_root_inner(self, step: FlowStep, root_ctx: _EvalContext) -> Any:
         flow_timeout = self.flow_timeout_seconds
         if flow_timeout is None:
             return _no_input_to_none(await self._eval_step(step, root_ctx, {}))
@@ -122,8 +129,29 @@ class _RunSession:
                 flow_timeout,
                 detail=f"({flow_timeout}s)",
                 node_name=tracker.timed_out_node,
+                step_path=tracker.timed_out_path,
             )
         return _no_input_to_none(raw)
+
+    def _record_error_origin(
+        self, exc: BaseException, node_name: str, step_path: str
+    ) -> None:
+        origin = (node_name, step_path)
+        self.error_origins.setdefault(id(exc), origin)
+        if isinstance(exc, RetryExhaustedError) and exc.last_exception is not None:
+            self._record_error_origin(exc.last_exception, node_name, step_path)
+        if _helpers.exception_group_children(exc) is not None:
+            for leaf in _helpers.flatten_exception_group(exc):
+                self.error_origins.setdefault(id(leaf), origin)
+
+    def _error_record(self, exc: BaseException) -> plugins.ErrorRecord:
+        return plugins._error_record_from_exception(
+            plugins.ErrorRecord,
+            exc,
+            retryable=None,
+            seen=frozenset(),
+            origins=self.error_origins,
+        )
 
     async def _eval_step(
         self, step: FlowStep, ctx: _EvalContext, saved_outputs: _SavedOutputs
@@ -145,6 +173,7 @@ class _RunSession:
             run_id=self.run_id,
             node_name=spec.name,
             detail=f"before {rendered_path!r}",
+            step_path=rendered_path,
         )
         node_cancel_event = _concurrency._ScopedCancelEvent(
             scopes=_concurrency._ACTIVE_CANCEL_SCOPES.get(),
@@ -171,8 +200,23 @@ class _RunSession:
         except anyio.get_cancelled_exc_class():
             node_cancel_event.set()
             raise
+        except Exception as exc:
+            self._record_error_origin(exc, spec.name, rendered_path)
+            attempt = (
+                exc.attempts
+                if isinstance(exc, RetryExhaustedError) and exc.attempts is not None
+                else call.attempt
+            )
+            _helpers.attach_streamlet_note(
+                exc,
+                node_name=spec.name,
+                step_path=rendered_path,
+                attempt=attempt,
+                run_id=self.run_id,
+            )
+            raise
         finally:
-            _record_flow_timeout_node(spec.name)
+            _record_flow_timeout_node(spec.name, rendered_path)
             node_cancel_event.mark_finished()
         subflow_step = steps.extract_subflow_step(raw)
         result = (
@@ -336,7 +380,7 @@ class _RunSession:
         except Exception as exc:
             if _contains_uncatchable_error(exc):
                 raise
-            error_record = plugins.ErrorRecord.from_exception(exc)
+            error_record = self._error_record(exc)
             matched = _match_catch(step, error_record)
             if matched is None:
                 raise
@@ -365,7 +409,7 @@ class _RunSession:
         except Exception as exc:
             if _contains_uncatchable_error(exc):
                 raise
-            return plugins.Result.failure(plugins.ErrorRecord.from_exception(exc))
+            return plugins.Result.failure(self._error_record(exc))
         return plugins.Result.success(_no_input_to_none(value))
 
     async def _eval_loop(
@@ -496,11 +540,16 @@ def _resolve_root_timeout_error(
         resolved_node = (
             node_name if isinstance(node_name, str) else tracker.timed_out_node
         )
+        raw_path = getattr(exc, "step_path", None)
+        resolved_path = (
+            raw_path if isinstance(raw_path, str) else tracker.timed_out_path
+        )
         return _concurrency._build_flow_timeout_error(
             run_id,
             flow_timeout,
             detail=f"({flow_timeout}s)",
             node_name=resolved_node,
+            step_path=resolved_path,
         )
     return None
 
@@ -519,14 +568,14 @@ def _extract_flow_timeout(exc: BaseException) -> FlowTimeoutError | None:
     return None
 
 
-def _record_flow_timeout_node(node_name: str) -> None:
+def _record_flow_timeout_node(node_name: str, step_path: str | None = None) -> None:
     tracker = _concurrency._FLOW_TIMEOUT_TRACKER.get()
     if (
         tracker is not None
         and tracker.scope is not None
         and tracker.scope.cancel_called
     ):
-        tracker.record_node(node_name)
+        tracker.record_node(node_name, step_path)
 
 
 def _build_call_args(

@@ -662,6 +662,18 @@ def _merge_visible_outputs(
         target[key] = _DUPLICATE_TARGET if key in target else entry
 
 
+def _describe_output_target(target: FlowStep) -> str:
+    if isinstance(target, steps.NodeStep):
+        return f"node {target.spec.name!r}"
+    if isinstance(target, steps.AliasStep):
+        return f"alias {target.alias!r}"
+    if isinstance(target, steps.CustomStep):
+        return f"custom step {target.kind}:{target.name!r}"
+    if isinstance(target, steps.BoundStep):
+        return f"bound {_describe_output_target(target.step)}"
+    return type(target).__name__
+
+
 def _check_bound_value(
     value: Any, site: StepPath, ctx: _CompileContext, state: _CompileState
 ) -> None:
@@ -675,19 +687,23 @@ def _check_bound_value(
     if not isinstance(value, steps.OutputRef):
         return
     target_id = id(value.target)
+    target_label = _describe_output_target(value.target)
+    site_path = _step_ops.format_step_path(site)
     if target_id not in state.step_ids:
         raise FlowDefinitionError(
-            "Cannot reference .output of a step outside this workflow"
+            f"Cannot reference .output of {target_label} at {site_path!r}: "
+            "step is outside this workflow"
         )
     target_entry = ctx.visible_outputs.get(target_id)
     if target_entry is None:
         raise FlowDefinitionError(
-            "Cannot reference .output: step has not run yet or belongs to a "
-            "different branch"
+            f"Cannot reference .output of {target_label} at {site_path!r}: "
+            "step has not run yet or belongs to a different branch"
         )
     if isinstance(target_entry, _DuplicateOutputTarget):
         raise FlowDefinitionError(
-            "Ambiguous .output: this step appears multiple times in the flow; "
+            f"Ambiguous .output for {target_label} at {site_path!r}: "
+            "this step appears multiple times in the flow; "
             "wrap each with alias('name', step)"
         )
     state.resolved_refs[site] = target_entry

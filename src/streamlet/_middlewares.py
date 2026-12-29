@@ -7,7 +7,7 @@ import threading
 import time
 from collections.abc import Sequence
 from dataclasses import replace
-from typing import Any, NoReturn
+from typing import Any, Final, NoReturn
 
 import anyio
 import anyio.lowlevel
@@ -145,6 +145,8 @@ class RetryMiddleware:
             return await _invoke_attempt(call, call_next)
         started_at = time.monotonic()
         attempt = 1
+        last_error: plugins.ErrorRecord | None = None
+        summaries: list[str] = []
         while True:
             await _check_not_cancelled(call)
             try:
@@ -155,16 +157,37 @@ class RetryMiddleware:
                     run_id=call.run_id,
                     node_name=call.spec.name,
                     detail="before retry",
+                    step_path=call.step_path,
                 )
                 attempt_call = replace(
-                    call, attempt=attempt, timeout_seconds=effective_timeout
+                    call,
+                    attempt=attempt,
+                    timeout_seconds=effective_timeout,
+                    last_error=last_error,
                 )
                 return await _invoke_attempt(attempt_call, call_next)
             except Exception as exc:
                 if not policy.should_retry(exc):
+                    _helpers.attach_streamlet_note(
+                        exc,
+                        node_name=call.spec.name,
+                        step_path=call.step_path,
+                        attempt=attempt,
+                        run_id=call.run_id,
+                    )
                     raise
+                summaries.append(
+                    f"#{attempt} {type(exc).__name__}: {_helpers.safe_str(exc)}"
+                )
                 delay_seconds = _check_retry_budgets(
-                    call, policy, attempt, started_at, exc
+                    call, policy, attempt, started_at, exc, summaries
+                )
+                last_error = plugins._error_record_from_exception(
+                    plugins.ErrorRecord,
+                    exc,
+                    retryable=None,
+                    seen=frozenset(),
+                    default_origin=(call.spec.name, call.step_path),
                 )
                 if delay_seconds > 0.0:
                     await anyio.sleep(delay_seconds)
@@ -307,11 +330,13 @@ def _build_timeout_error(call: plugins.NodeCall, timeout_seconds: float) -> Exce
             flow_timeout,
             detail=f"at {call.step_path!r}",
             node_name=node_name,
+            step_path=call.step_path,
         )
     return NodeTimeoutError(
         f"Node {node_name!r} timed out ({timeout_seconds}s, attempt {call.attempt})",
         timeout_seconds=timeout_seconds,
         node_name=node_name,
+        step_path=call.step_path,
     )
 
 
@@ -338,36 +363,74 @@ async def _raise_timeout_error(
     raise err from cause
 
 
+_MAX_NOTE_HEAD: Final[int] = 5
+_MAX_NOTE_TAIL: Final[int] = 5
+
+
+def _attach_attempt_history_note(
+    err: RetryExhaustedError, summaries: Sequence[str]
+) -> None:
+    if len(summaries) <= 1:
+        return
+    add_note = getattr(err, "add_note", None)
+    if not callable(add_note):
+        return
+    limit = _MAX_NOTE_HEAD + _MAX_NOTE_TAIL
+    if len(summaries) <= limit:
+        lines = list(summaries)
+    else:
+        omitted = len(summaries) - limit
+        lines = [
+            *summaries[:_MAX_NOTE_HEAD],
+            f"... ({omitted} more attempt(s) omitted)",
+            *summaries[-_MAX_NOTE_TAIL:],
+        ]
+    try:
+        add_note("Attempt history:\n" + "\n".join(f"  {line}" for line in lines))
+    except Exception:
+        return
+
+
 def _check_retry_budgets(
     call: plugins.NodeCall,
     policy: RetryPolicy,
     attempt: int,
     started_at: float,
     exc: Exception,
+    summaries: Sequence[str],
 ) -> float:
     node_name = call.spec.name
     if attempt >= policy.max_attempts:
         if policy.max_attempts == 1:
             raise exc
-        raise RetryExhaustedError(
+        err = RetryExhaustedError(
             f"Node {node_name!r} exhausted {policy.max_attempts} attempts: "
             f"{_helpers.safe_str(exc)}",
             attempts=policy.max_attempts,
             last_exception=exc,
+            attempt_errors=tuple(summaries),
             node_name=node_name,
-        ) from exc
+            step_path=call.step_path,
+        )
+        _attach_attempt_history_note(err, summaries)
+        raise err from exc
     delay_seconds = policy.compute_delay(attempt)
     if (
         policy.max_total_seconds is not None
         and (time.monotonic() - started_at) + delay_seconds >= policy.max_total_seconds
     ):
-        raise RetryExhaustedError(
+        err = RetryExhaustedError(
             f"Node {node_name!r} exceeded max_total_seconds "
-            f"({policy.max_total_seconds}s)",
+            f"({policy.max_total_seconds}s) after {attempt} attempt(s): "
+            f"{type(exc).__name__}: {_helpers.safe_str(exc)}",
             attempts=attempt,
             last_exception=exc,
+            attempt_errors=tuple(summaries),
             node_name=node_name,
-        ) from exc
+            step_path=call.step_path,
+        )
+        _attach_attempt_history_note(err, summaries)
+        raise err from exc
     if (
         call._flow_deadline_mono is not None
         and time.monotonic() + delay_seconds >= call._flow_deadline_mono
@@ -377,6 +440,7 @@ def _check_retry_budgets(
             call._flow_timeout_seconds,
             detail="during retry backoff",
             node_name=node_name,
+            step_path=call.step_path,
         ) from exc
     return delay_seconds
 

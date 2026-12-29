@@ -16,10 +16,12 @@ class StreamletError(Exception):
         message: str,
         *,
         node_name: str | None = None,
+        step_path: str | None = None,
         retryable: bool | None = None,
         context: Mapping[str, Any] | None = None,
     ) -> None:
         self.node_name = node_name
+        self.step_path = step_path
         if retryable is not None:
             self.retryable = retryable
         self.context: dict[str, Any] = dict(context) if context else {}
@@ -41,20 +43,6 @@ class OutputValidationError(StreamletError):
 class RoutingError(StreamletError):
     """Runtime route key matched no branch and no default branch was defined."""
 
-    def __init__(
-        self,
-        message: str,
-        *,
-        step_path: str | None = None,
-        node_name: str | None = None,
-        retryable: bool | None = None,
-        context: Mapping[str, Any] | None = None,
-    ) -> None:
-        self.step_path = step_path
-        super().__init__(
-            message, node_name=node_name, retryable=retryable, context=context
-        )
-
 
 class _TimeoutError(StreamletError, TimeoutError):
     def __init__(
@@ -63,12 +51,17 @@ class _TimeoutError(StreamletError, TimeoutError):
         *,
         timeout_seconds: float | None = None,
         node_name: str | None = None,
+        step_path: str | None = None,
         retryable: bool | None = None,
         context: Mapping[str, Any] | None = None,
     ) -> None:
         self.timeout_seconds = timeout_seconds
         super().__init__(
-            message, node_name=node_name, retryable=retryable, context=context
+            message,
+            node_name=node_name,
+            step_path=step_path,
+            retryable=retryable,
+            context=context,
         )
 
 
@@ -91,20 +84,31 @@ class RetryExhaustedError(StreamletError):
         *,
         attempts: int | None = None,
         last_exception: Exception | None = None,
+        attempt_errors: tuple[str, ...] = (),
         node_name: str | None = None,
+        step_path: str | None = None,
         retryable: bool | None = None,
         context: Mapping[str, Any] | None = None,
     ) -> None:
         self.attempts = attempts
         self.last_exception = last_exception
+        self.attempt_errors = tuple(attempt_errors)
         super().__init__(
-            message, node_name=node_name, retryable=retryable, context=context
+            message,
+            node_name=node_name,
+            step_path=step_path,
+            retryable=retryable,
+            context=context,
         )
         if last_exception is not None and self.__cause__ is None:
             self.__cause__ = last_exception
 
     def __setstate__(self, state: Any) -> None:
         super().__setstate__(state)
+        if not hasattr(self, "attempt_errors"):
+            self.attempt_errors = ()
+        if not hasattr(self, "step_path"):
+            self.step_path = None
         if self.last_exception is not None and self.__cause__ is None:
             self.__cause__ = self.last_exception
 

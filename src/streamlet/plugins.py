@@ -5,10 +5,11 @@ from __future__ import annotations
 import inspect
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterator, Mapping
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import AbstractContextManager
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, field, fields
+from types import TracebackType
 from typing import (
     Any,
     Final,
@@ -30,6 +31,7 @@ from streamlet.steps import CustomStep, NodeSpec, RetryPolicy
 
 _T_co = TypeVar("_T_co", covariant=True)
 _U = TypeVar("_U")
+_DefaultT = TypeVar("_DefaultT")
 
 NextCall: TypeAlias = Callable[["NodeCall"], Awaitable[Any]]
 
@@ -114,14 +116,9 @@ def current_context() -> FlowContext:
     return ctx
 
 
-@contextmanager
-def use_flow_context(ctx: FlowContext) -> Iterator[FlowContext]:
+def use_flow_context(ctx: FlowContext) -> AbstractContextManager[FlowContext]:
     """Mount ``ctx`` as the active :func:`current_context` for the enclosed block."""
-    token = _CURRENT_CONTEXT.set(ctx)
-    try:
-        yield ctx
-    finally:
-        _CURRENT_CONTEXT.reset(token)
+    return _FlowContextScope(ctx)
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +127,7 @@ class NodeContext:
 
     path: str
     attempt: int = 1
+    last_error: ErrorRecord | None = None
     _remaining_timeout: Callable[[], float | None] | None = field(
         default=None, repr=False, compare=False
     )
@@ -150,7 +148,7 @@ class NodeContext:
         return self._is_cancelled()
 
     def __reduce__(self) -> tuple[Any, ...]:
-        return (NodeContext, (self.path, self.attempt))
+        return (NodeContext, (self.path, self.attempt, self.last_error))
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,6 +196,7 @@ class NodeCall:
     resources: Mapping[str, Any] = EMPTY_MAPPING
     structure_hash: str = ""
     cancel_event: threading.Event | None = None
+    last_error: ErrorRecord | None = None
     _deadline_mono: float | None = field(default=None, repr=False, compare=False)
     _flow_deadline_mono: float | None = field(default=None, repr=False, compare=False)
     _flow_timeout_seconds: float | None = field(default=None, repr=False, compare=False)
@@ -361,10 +360,23 @@ class Result(Generic[_T_co]):
             raise StreamletError(
                 detail,
                 node_name=self.error.node_name,
+                step_path=self.error.step_path,
                 retryable=self.error.retryable,
                 context={"error": self.error},
             )
         return cast(_T_co, self.value)
+
+    def unwrap_or(self, default: _DefaultT) -> _T_co | _DefaultT:
+        """Return ``value`` on success or ``default`` on failure."""
+        if not self.ok:
+            return default
+        return cast(_T_co, self.value)
+
+    def unwrap_error(self) -> ErrorRecord:
+        """Return ``error`` on failure or raise ``ValueError`` on success."""
+        if self.error is None:
+            raise ValueError("Cannot call unwrap_error() on a successful Result")
+        return self.error
 
     @classmethod
     def success(cls, value: _U) -> Result[_U]:
@@ -398,7 +410,9 @@ def run_node_callable_sync(call: NodeCall) -> Any:
             "use run_node_callable() instead"
         )
     with use_flow_context(_build_flow_context(call)):
-        return _check_sync_result(call.spec, call.spec.fn(*call.args, **call.kwargs))
+        return _check_sync_result(
+            call.spec, call.spec.fn(*call.args, **call.kwargs), step_path=call.step_path
+        )
 
 
 async def run_node_callable(call: NodeCall) -> Any:
@@ -406,7 +420,9 @@ async def run_node_callable(call: NodeCall) -> Any:
     with use_flow_context(_build_flow_context(call)):
         if call.spec.is_async:
             return await call.spec.fn(*call.args, **call.kwargs)
-        return _check_sync_result(call.spec, call.spec.fn(*call.args, **call.kwargs))
+        return _check_sync_result(
+            call.spec, call.spec.fn(*call.args, **call.kwargs), step_path=call.step_path
+        )
 
 
 # --- Private State, Formatting, and Serialization Helpers ---
@@ -415,6 +431,29 @@ async def run_node_callable(call: NodeCall) -> Any:
 _CURRENT_CONTEXT: ContextVar[FlowContext | None] = ContextVar(
     "streamlet_current_context", default=None
 )
+
+
+class _FlowContextScope(AbstractContextManager[FlowContext]):
+    __slots__ = ("_ctx", "_token")
+
+    def __init__(self, ctx: FlowContext) -> None:
+        self._ctx = ctx
+        self._token: Token[FlowContext | None] | None = None
+
+    def __enter__(self) -> FlowContext:
+        self._token = _CURRENT_CONTEXT.set(self._ctx)
+        return self._ctx
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        if self._token is not None:
+            _CURRENT_CONTEXT.reset(self._token)
+            self._token = None
+
 
 _LOCAL_ONLY_CALL_FIELDS: Final[frozenset[str]] = frozenset(
     {
@@ -472,6 +511,8 @@ def _error_record_from_exception(
     *,
     retryable: bool | None,
     seen: frozenset[int],
+    origins: Mapping[int, tuple[str, str]] | None = None,
+    default_origin: tuple[str, str] | None = None,
 ) -> ErrorRecord:
     exc_type = type(exc)
     mro = tuple(
@@ -485,17 +526,41 @@ def _error_record_from_exception(
     next_seen = seen | {id(exc)}
     raw_cause = _extract_cause(exc)
     cause_record = (
-        _error_record_from_exception(cls, raw_cause, retryable=None, seen=next_seen)
+        _error_record_from_exception(
+            cls,
+            raw_cause,
+            retryable=None,
+            seen=next_seen,
+            origins=origins,
+            default_origin=default_origin,
+        )
         if raw_cause is not None and id(raw_cause) not in next_seen
         else None
     )
+    origin = origins.get(id(exc)) if origins is not None else None
+    fallback = origin if origin is not None else default_origin
     raw_node_name = getattr(exc, "node_name", None)
-    node_name = raw_node_name if isinstance(raw_node_name, str) else None
+    node_name = (
+        raw_node_name
+        if isinstance(raw_node_name, str)
+        else (fallback[0] if fallback is not None else None)
+    )
     raw_step_path = getattr(exc, "step_path", None)
-    step_path = raw_step_path if isinstance(raw_step_path, str) else None
+    step_path = (
+        raw_step_path
+        if isinstance(raw_step_path, str)
+        else (fallback[1] if fallback is not None else None)
+    )
     if _helpers.exception_group_children(exc) is not None:
         sub_errors = tuple(
-            _error_record_from_exception(cls, leaf, retryable=None, seen=next_seen)
+            _error_record_from_exception(
+                cls,
+                leaf,
+                retryable=None,
+                seen=next_seen,
+                origins=origins,
+                default_origin=default_origin,
+            )
             for leaf in _helpers.flatten_exception_group(exc)
             if id(leaf) not in next_seen
         )
@@ -554,6 +619,7 @@ def _build_flow_context(call: NodeCall) -> FlowContext:
     node_context = NodeContext(
         path=call.step_path,
         attempt=call.attempt,
+        last_error=call.last_error,
         _remaining_timeout=_remaining_timeout,
         _is_cancelled=_is_cancelled,
     )
@@ -566,7 +632,9 @@ def _build_flow_context(call: NodeCall) -> FlowContext:
     )
 
 
-def _check_sync_result(spec: NodeSpec, raw: Any) -> Any:
+def _check_sync_result(
+    spec: NodeSpec, raw: Any, *, step_path: str | None = None
+) -> Any:
     if inspect.isawaitable(raw):
         if inspect.iscoroutine(raw):
             raw.close()
@@ -574,6 +642,7 @@ def _check_sync_result(spec: NodeSpec, raw: Any) -> Any:
             f"Sync node {spec.name!r} returned awaitable ({type(raw).__name__!r}); "
             "declare the node with 'async def'",
             node_name=spec.name,
+            step_path=step_path,
         )
     return raw
 

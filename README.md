@@ -24,11 +24,11 @@ uv add streamlet-py
 pip install streamlet-py
 ```
 
-写下你的第一条流水线——同步函数和异步函数可以直接混排，既能 `.run()` 同步运行，也能在异步环境里 `await .arun()` 运行：
+写下你的第一条流水线——同步函数和异步函数可以直接混排，内置 `@node(retry=..., timeout=...)` 重试超时和 `each(..., concurrency=...)` 并发限流，既能 `.run()` 同步运行，也能用标准库 `asyncio.run(...)` 异步运行：
 
 ```python
-import anyio
-from streamlet import node
+import asyncio
+from streamlet import each, node
 
 
 @node
@@ -36,20 +36,24 @@ def clean(text: str) -> str:
     return text.strip().lower()
 
 
-@node
+@node(retry=2, timeout=5.0)
 async def count_words(text: str) -> dict[str, int]:
-    await anyio.sleep(0)
+    await asyncio.sleep(0)
     words = text.split()
     return {"chars": len(text), "words": len(words)}
 
 
 pipeline = clean >> count_words
 
-# 同步运行
+# 同步运行单条数据
 assert pipeline.run("  Hello Streamlet  ") == {"chars": 15, "words": 2}
 
-# 异步运行
-assert anyio.run(pipeline.arun, "  Fast & Clean  ") == {"chars": 12, "words": 3}
+# 异步运行 + 批量并发限流（最多同时跑 4 个，自动接管重试与超时）
+batch = each(pipeline, concurrency=4)
+assert asyncio.run(batch.arun(["  Fast & Clean  ", "  Async Ready  "])) == [
+    {"chars": 12, "words": 3},
+    {"chars": 11, "words": 2},
+]
 ```
 
 ## 日常高频场景速览
@@ -147,7 +151,7 @@ assert route_flow.run("u-99") == "normal:u-99"
 
 ### 3. 故障隔离 `safe()`、异常兜底、重试与超时
 
-用 `@node(retry=..., timeout=...)` 给不稳定接口加重试和超时；用 `|` 指定异常兜底并用 `CAUGHT_ERROR` 拿到出错详情；在批量处理中用 `safe()` 把单条失败包成 `Result`，避免一条报错拖垮整批任务：
+用 `@node(retry=..., timeout=...)` 给不稳定接口加重试和超时；用 `|` 指定异常兜底并用 `CAUGHT_ERROR` 拿到出错详情；在批量处理中用 `safe()` 把单条失败包成 `Result`，避免一条报错拖垮整批任务（如需显式捕获超时或重试耗尽异常，可从 `streamlet.exceptions` 导入 `NodeTimeoutError`、`FlowTimeoutError`、`RetryExhaustedError`）：
 
 ```python
 from streamlet import CAUGHT_ERROR, ErrorRecord, Result, RetryPolicy, node, safe
@@ -418,7 +422,7 @@ assert rt.run(
 
 - **[API 参考手册](docs/API参考.md)**：全部 20 个顶层导出与日常接口速查——`@node`、流程编排、`Runtime` 与上下文、重试/超时/校验、完整异常表。
 - **[插件开发指南](docs/插件开发指南.md)**：手把手编写中间件（追踪/缓存）、自定义执行器（多进程/GPU 标签路由）、整图运行器与自定义流程步骤。
-- **[核心架构设计文档](docs/核心架构设计文档.md)**：13 模块分层结构、代码阅读顺序规范、统一领域语言与并发/超时内部设计（供维护者与深度定制者查阅）。
+- **[核心架构设计文档](docs/核心架构设计文档.md)**：15 模块分层结构、代码阅读顺序规范、统一领域语言与并发/超时内部设计（供维护者与深度定制者查阅）。
 
 ## 本地开发与测试
 

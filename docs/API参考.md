@@ -3,7 +3,7 @@
 本手册面向日常使用 Streamlet 编写业务的开发者，按**功能维度**完整列出全部顶层接口、常用参数、异常行为与可直接运行的示例。
 
 > 需要编写追踪/缓存中间件、多进程/GPU 执行器、整图运行器或自定义步骤？请移步 **[插件开发指南](插件开发指南.md)**。
-> 想了解内部 13 模块分层与实现机制？请查阅 **[核心架构设计文档](核心架构设计文档.md)**。
+> 想了解内部 15 模块分层与实现机制？请查阅 **[核心架构设计文档](核心架构设计文档.md)**。
 
 ---
 
@@ -22,18 +22,31 @@
 
 日常高频使用的 **20 个公开符号**全部可直接从顶层 `streamlet` 导入：
 
-```signature
+```python
 from streamlet import (
-    # 核心编排与运行（7）
-    node, Node, Flow, Runtime, RetryPolicy, Result, ErrorRecord,
-    # 流程组合函数与占位符（7）
-    parallel, each, route, loop, safe, alias, CAUGHT_ERROR,
-    # 运行期上下文（1）
+    CAUGHT_ERROR,
+    ErrorRecord,
+    Flow,
+    FlowDefinitionError,
+    InputValidationError,
+    Node,
+    OutputValidationError,
+    Result,
+    RetryPolicy,
+    RoutingError,
+    Runtime,
+    StreamletError,
+    alias,
     current_context,
-    # 常用异常（5）
-    StreamletError, FlowDefinitionError, InputValidationError,
-    OutputValidationError, RoutingError,
+    each,
+    loop,
+    node,
+    parallel,
+    route,
+    safe,
 )
+
+assert len({node, Node, Flow, Runtime, RetryPolicy, Result, ErrorRecord, parallel, each, route, loop, safe, alias, CAUGHT_ERROR, current_context, StreamletError, FlowDefinitionError, InputValidationError, OutputValidationError, RoutingError}) == 20
 ```
 
 ---
@@ -42,11 +55,10 @@ from streamlet import (
 
 用 `@node` 装饰普通同步函数、`async def` 异步函数、`lambda`、闭包或实现了 `__call__`（同步或异步）的可调用对象，即可得到可组合的 `Node`：
 
-```signature
-@node
-def fn(...) -> R: ...
-
-@node(
+```python compile-only
+def node(
+    fn: Callable[P, R] | None = None,
+    /,
     *,
     id: str | None = None,
     name: str | None = None,
@@ -55,8 +67,7 @@ def fn(...) -> R: ...
     timeout: float | None = None,
     discard_output: bool = False,
     metadata: Mapping[str, Any] | None = None,
-)
-def fn(...) -> R: ...
+) -> Node[P, R]: ...
 ```
 
 ### 参数说明
@@ -221,7 +232,7 @@ assert parallel(double, square).run(3) == (6, 9)
 
 ### 2.3 批量并发 `each()` 与 `[step, ...]`
 
-```signature
+```python compile-only
 def each(
     body: Flow[OutT] | list[Any],
     *,
@@ -269,7 +280,7 @@ assert bad.error.matches(InputValidationError)
 
 ### 2.4 条件路由 `route()` 与 `{key: branch, ...: default}`
 
-```signature
+```python compile-only
 def route(
     branches: Mapping[Any, Flow[OutT]],
     *,
@@ -420,7 +431,7 @@ assert err_res.error.matches(ZeroDivisionError, ArithmeticError)
 
 ### 2.7 有界循环 `loop()` 与固定次数 `flow * n`
 
-```signature
+```python compile-only
 def loop(
     body: Flow[OutT] | list[Any],
     *,
@@ -542,7 +553,7 @@ assert planner.run("single", "hi") == "A(hi)"
 
 `Runtime` 是**不可变**的运行时配置对象，可以安全地在多个协程或线程之间共享。
 
-```signature
+```python compile-only
 class Runtime:
     def __init__(
         self,
@@ -594,6 +605,17 @@ class Runtime:
 | `ctx.node.attempt` | `int` | 当前是第几次尝试（从 `1` 开始计数）。 |
 | `ctx.node.remaining_timeout()` | `float \| None` | 当前尝试还剩多少超时秒数；没有超时限制时为 `None`。 |
 | `ctx.node.is_cancelled()` | `bool` | 是否已经收到取消或超时信号（适合同步长任务定期检查并主动退出）。 |
+
+**`step_path` 路径段速查**（用于读懂 `ctx.node.path`、`call.step_path` 与日志中的步骤路径）：
+
+| 路径段 | 含义 | 示例 |
+|---|---|---|
+| `s{i}` / `p{i}` | 顺序第 `i` 步 / 并行第 `i` 分支 | `/s0/p1/@fetch` |
+| `m{i}` / `i{i}` | `each()` 第 `i` 项 / `loop()` 第 `i` 轮 | `/m0/@item`、`/i2/@step` |
+| `r{i}` / `r*` / `$route` | `route()` 第 `i` 分支 / 默认分支 / 路由决策点 | `/r0/@vip`、`/$route` |
+| `try` / `fb{i}` / `fb*` | `\|` 主分支 / 第 `i` 异常兜底 / 默认兜底 | `/fb0/@recover` |
+| `n[别名]` / `@{节点名}` | `alias()` 别名段 / 叶子节点名 | `/n[order]/@parse` |
+| `safe` / `$sub` / `x[k:n]` | `safe()` / 动态子流 / `custom_step()` | `/safe/@call`、`/@plan/$sub/@a` |
 
 ```python
 from streamlet import Runtime, current_context, node
@@ -651,7 +673,7 @@ assert r2 == {
 
 ### 4.1 `RetryPolicy` 参数说明
 
-```signature
+```python compile-only
 @dataclass(frozen=True, slots=True)
 class RetryPolicy:
     max_attempts: int = 3
@@ -662,6 +684,8 @@ class RetryPolicy:
     retry_on: tuple[type[Exception], ...] = (Exception,)
     jitter: float = 0.0
 ```
+
+> **提示**：重试耗尽和超时异常定义在 `streamlet.exceptions` 中——按需导入 `from streamlet.exceptions import FlowTimeoutError, NodeTimeoutError, RetryExhaustedError`。
 
 | 参数 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
@@ -816,7 +840,7 @@ else:
 | `streamlet.runtime` | `Runtime`、`current_runtime` | 读取或管理当前活跃运行时 |
 | `streamlet.runner` | `LocalRunner`、`LocalExecutor`、`default_middlewares`、`RetryMiddleware`、`TimeoutMiddleware`、`LoggingMiddleware` | 定制本地运行器、拼装中间件列表 |
 | `streamlet.validation` | `PydanticValidationMiddleware`、`validate_value`、`get_type_adapter`、`clear_validation_cache` | 定制校验行为、复用校验器或清理校验缓存 |
-| `streamlet.plugins` | 4 个核心扩展协议（`FlowRunner`、`NodeExecutor`、`Middleware`、`ExtensionHandler`）、`ChildEvaluator`、`NextCall`、`NodeCall`、`ExtensionContext`、`FlowContext`、`NodeContext`、`Result`、`ErrorRecord`、`NO_PIPE`、`current_context`、`use_flow_context`、`dumps`、`loads`、`run_node_callable`、`run_node_callable_sync` | 编写各类插件与跨进程序列化 |
-| `streamlet.compiler` | `CompiledFlow`、`PipeMode`、`ResolvedRef`、`compile_flow`、`to_static_path` | 编写整图运行器或静态分析工具 |
-| `streamlet.steps` | `EMPTY_MAPPING`、`STEP_TYPES`、`FlowStep`（11 种步骤数据类：`NodeStep`/`BoundStep`/`SequenceStep`/`ParallelStep`/`EachStep`/`RouteStep`/`CatchStep`/`SafeStep`/`LoopStep`/`AliasStep`/`CustomStep`）、`NodeSpec`、`RetryPolicy`、`OutputRef`、`CAUGHT_ERROR`、`ErrorSentinel`、`StepPath`、`structure_hash`、`format_step_path`、`parse_step_path`、`iter_children_with_segments`、`walk_steps`、`freeze_mapping`、`extract_subflow_step`、`default_flow_name` | 遍历流程步骤树、计算结构哈希与路径 |
+| `streamlet.plugins` | 4 个核心扩展协议（`FlowRunner`、`NodeExecutor`、`Middleware`、`ExtensionHandler`）、`ChildEvaluator`、`NextCall`、`NodeCall`、`ExtensionContext`、`FlowContext`、`NodeContext`、`Result`、`ErrorRecord`、`NO_PIPE`、`EMPTY_MAPPING`、`current_context`、`use_flow_context`、`dumps`、`loads`、`run_node_callable`、`run_node_callable_sync` | 编写各类插件与跨进程序列化 |
+| `streamlet.compiler` | `CompiledFlow`、`PipeMode`（`NONE`/`SINGLE`/`UNPACK_PARALLEL`/`DISCARD`）、`ResolvedRef`（含 `relative_path`）、`compile_flow`、`to_static_path` | 编写整图运行器或静态分析工具 |
+| `streamlet.steps` | `EMPTY_MAPPING`、`STEP_TYPES`、`FlowStep`（11 种步骤数据类：`NodeStep`/`BoundStep`/`SequenceStep`/`ParallelStep`/`EachStep`/`RouteStep`/`CatchStep`/`SafeStep`/`LoopStep`/`AliasStep`/`CustomStep`）、`NodeSpec`、`RetryPolicy`、`OutputRef`、`CAUGHT_ERROR`、`ErrorSentinel`、`StepPath`、`structure_hash`、`format_step_path`、`parse_step_path`、`iter_children_with_segments`、`walk_steps`、`extract_subflow_step`、`default_flow_name` | 遍历流程步骤树、计算结构哈希与路径 |
 | `streamlet.exceptions` | 全部 9 个框架异常 + `FlowControlSignal` | 精确捕获异常或编写暂停挂起类插件 |

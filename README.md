@@ -60,7 +60,7 @@ assert asyncio.run(batch.arun(["  Fast & Clean  ", "  Async Ready  "])) == [
 
 ### 1. 串联、并行与批量并发限流
 
-用 `parallel(a, b)`（或内联简写 `[a, b]`）同时跑多个分支：当下游必填参数个数刚好等于并行分支数时，Streamlet 会自动把结果拆开传给下游；用 `each(step, concurrency=...)`（或简写 `[step, ...]`）对列表里的每条数据并发处理并控制并发上限：
+用 `parallel(a, b)`（或内联简写 `[a, b]`）同时跑多个分支：当下游必填参数个数刚好等于并行分支数时，Streamlet 会自动把结果拆开传给下游（**提示**：待解包接收并行结果的参数勿设默认值；如需整体接收结果 `tuple`，用单参或给后续参数设默认值即可）；用 `each(step, concurrency=...)`（或简写 `[step, ...]`）对列表里的每条数据并发处理并控制并发上限：
 
 ```python
 from streamlet import Runtime, each, node, parallel
@@ -149,25 +149,35 @@ assert route_flow.run("v-01") == "priority:v-01"
 assert route_flow.run("u-99") == "normal:u-99"
 ```
 
-### 3. 故障隔离 `safe()`、异常兜底、重试与超时
+### 3. 故障隔离 `safe()`、异常兜底、条件重试与超时
 
-用 `@node(retry=..., timeout=...)` 给不稳定接口加重试和超时；用 `|` 指定异常兜底并用 `CAUGHT_ERROR` 拿到出错详情；在批量处理中用 `safe()` 把单条失败包成 `Result`，避免一条报错拖垮整批任务（如需显式捕获超时或重试耗尽异常，可从 `streamlet.exceptions` 导入 `NodeTimeoutError`、`FlowTimeoutError`、`RetryExhaustedError`）：
+用 `@node(retry=..., timeout=...)` 给不稳定接口加重试和超时，通过 `RetryPolicy(retry_if=...)` 按状态码等条件精准过滤可重试异常（例如只重试 429/503，400 立刻停止）；用 `|` 指定异常兜底并用 `CAUGHT_ERROR` 拿到出错详情；在批量处理中用 `safe()` 把单条失败包成 `Result`，搭配 `unwrap_or()` / `unwrap_error()` 简洁处理结果（如需显式捕获超时或重试耗尽异常，可从 `streamlet.exceptions` 导入 `NodeTimeoutError`、`FlowTimeoutError`、`RetryExhaustedError`）：
 
 ```python
 from streamlet import CAUGHT_ERROR, ErrorRecord, Result, RetryPolicy, node, safe
 
-attempts = 0
+
+class ApiError(RuntimeError):
+    def __init__(self, status: int) -> None:
+        self.status = status
+        super().__init__(f"HTTP {status}")
+
+
+statuses = [429, 200]
 
 
 @node(
-    retry=RetryPolicy(max_attempts=3, delay_seconds=0.0),
+    retry=RetryPolicy(
+        max_attempts=3,
+        delay_seconds=0.0,
+        retry_if=lambda e: isinstance(e, ApiError) and e.status in (429, 503),
+    ),
     timeout=1.0,
 )
 def flaky_api(x: int) -> int:
-    global attempts
-    attempts += 1
-    if attempts < 2:
-        raise ConnectionError("temporary network blip")
+    code = statuses.pop(0)
+    if code >= 400:
+        raise ApiError(code)
     return x * 2
 
 
@@ -189,32 +199,31 @@ assert (
     == "fallback(-3):True"
 )
 
-# safe() 把成功或失败都包装成 Result，不会中断整批执行
+# safe() 把成功或失败都包装成 Result，用 unwrap_or() / unwrap_error() 处理
 results: list[Result[int]] = [
     safe(parse_positive).run(-1),
     safe(parse_positive).run(4),
 ]
-assert not results[0].ok and results[1].unwrap() == 40
+assert results[0].unwrap_or(0) == 0
+assert results[0].unwrap_error().matches(ValueError)
+assert results[1].unwrap_or(0) == 40
 ```
 
 ### 4. Pydantic 校验与输出自愈重试
 
-直接给节点写上 Pydantic 模型和类型注解，Streamlet 会自动校验并转换输入输出；当模型或外部接口返回脏数据触发 `OutputValidationError` 时，在 `RetryPolicy` 中声明重试该异常即可自动重跑自愈：
+直接给节点写上 Pydantic 模型和类型注解，Streamlet 会自动校验并转换输入输出；当模型或外部接口返回格式不合法的数据触发 `OutputValidationError` 时，在 `RetryPolicy` 中声明重试该异常，并在重试时通过 `current_context().node.last_error` 读取上一次校验失败信息完成自愈修正：
 
 ```python
 from typing import Any
 
 from pydantic import BaseModel
 
-from streamlet import OutputValidationError, RetryPolicy, node
+from streamlet import OutputValidationError, RetryPolicy, current_context, node
 
 
 class Summary(BaseModel):
     title: str
     score: int
-
-
-calls = 0
 
 
 @node(
@@ -225,20 +234,20 @@ calls = 0
     )
 )
 def extract_summary(raw_text: str) -> Summary:
-    global calls
-    calls += 1
+    last_err = current_context().node.last_error
     payload: Any
-    if calls == 1:
-        # 模拟第一次返回了无法转成 int 的脏数据
+    if last_err is None:
+        # 首次尝试模拟外部模型返回无法转成 int 的脏数据
         payload = {"title": raw_text, "score": "not-a-number"}
     else:
+        # 重试时读取上一次 OutputValidationError 反馈并修正输出
+        assert "score" in last_err.message
         payload = {"title": raw_text, "score": "95"}
     return payload  # type: ignore[no-any-return]
 
 
 res = extract_summary.run("Quarterly Report")
 assert isinstance(res, Summary) and res.score == 95
-assert calls == 2
 ```
 
 ### 5. 循环迭代与动态子流
@@ -273,9 +282,9 @@ def dynamic_plan(urgent: bool) -> Flow[str]:
 assert dynamic_plan.run(True) == "sent:[SMS] done"
 ```
 
-### 6. 运行时配置、覆盖与自定义中间件
+### 6. 运行时配置、覆盖、测试与自定义中间件
 
-用 `Runtime` 统一注入共享资源、并发上限与中间件，用 `rt.override(...)` 派生不同环境配置，用 `rt.run_with(...)` 传入 `run_id`、`metadata` 或整条流程超时 `flow_timeout`：
+用 `Runtime` 统一注入共享资源、并发上限与中间件，用 `rt.override(...)` 派生不同环境配置，用 `with rt:` + `flow.run_with(...)`（或 `rt.run_with(...)`）传入 `run_id`、`metadata` 或整条流程超时 `flow_timeout`；编写单元测试时，优先通过 `Runtime(resources=...)` 注入假依赖，如需无侵入替换已有节点（含远端/GPU 标签节点），可使用 [插件开发指南中的 `MockExecutor` 测试配方](docs/插件开发指南.md#51-业务流单元测试配方依赖注入与-mockexecutor)：
 
 ```python
 from typing import Any
@@ -307,13 +316,13 @@ base_rt = Runtime(
 )
 prod_rt = base_rt.override(resources={"prefix": "PROD"})
 
-out = prod_rt.run_with(
-    format_order,
-    args=("ORD-7",),
-    run_id="req-1",
-    metadata={"env": "prod"},
-    flow_timeout=5.0,
-)
+with prod_rt:
+    out = format_order.run_with(
+        args=("ORD-7",),
+        run_id="req-1",
+        metadata={"env": "prod"},
+        flow_timeout=5.0,
+    )
 assert out == "prod:PROD:ORD-7"
 assert trace == ["req-1:format_order"]
 ```

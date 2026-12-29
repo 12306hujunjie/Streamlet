@@ -43,20 +43,20 @@ uv build                                          # 验证打包（提交前清�
 
 | 模块 | 层级 / 可见性 | 职责 |
 |---|---|---|
-| `exceptions.py` | L0 公开 | 9 个框架异常（`StreamletError` 体系）+ 1 个非故障控制流信号（`FlowControlSignal`），全员 pickle/cloudpickle 安全 |
+| `exceptions.py` | L0 公开 | 9 个框架异常（`StreamletError` 体系，含 `step_path` 与 `RetryExhaustedError.attempt_errors` 零回边纯字符串摘要）+ 1 个非故障控制流信号（`FlowControlSignal`），全员 pickle/cloudpickle 安全 |
 | `_route_key.py` | L0 私有 | 零内部依赖的路由键引擎：`contains_nan`、`route_key_equals`、`normalize_route_key`、`format_route_key` |
 | `_helpers.py` | L1 私有 | 全仓共享基础工具：`EMPTY_MAPPING`、冻结映射、数值/标签校验、签名检查与绑定、异常组展平、统一 `is_exception_retryable`、`assert_all_step_types_covered` |
 | `_step_ops.py` | L2a 私有 | 步骤路径编解码（`StepPath`/`format_step_path`/`parse_step_path`）、21 个规范路径段常量与构造器、步骤字段冻结与异常类型校验 |
 | `steps.py` | L2b 公开 | 27 个公开导出：`EMPTY_MAPPING`、`STEP_TYPES`、11 种冻结步骤类、`NodeSpec`、`RetryPolicy`、`OutputRef`、`CAUGHT_ERROR`、`StepPath` 编解码重导出、`structure_hash`、`walk_steps`、`iter_children_with_segments` |
 | `compiler.py` | L3 公开 | `CompiledFlow`（`immutables.Map` 按 `StepPath` 索引、`tags` `@property`）、`PipeMode`（含 `UNPACK_PARALLEL`）、`ResolvedRef`（含 `relative_path`）、`compile_flow()`、`to_static_path()`、单函数 `match step:` 循环复检 |
 | `plugins.py` | L4 公开 | 20 个公开导出：4 个核心协议（`FlowRunner`/`NodeExecutor`/`Middleware`/`ExtensionHandler`）+ `ChildEvaluator`、`FlowContext`/`NodeContext`/`current_context()`、`NodeCall`/`ExtensionContext`、`Result`、`ErrorRecord`、`NO_PIPE`、`EMPTY_MAPPING`、`dumps`/`loads`、`run_node_callable[_sync]`、`use_flow_context` |
-| `validation.py` | L5 公开 | 内置 Pydantic v2 中间件：`PydanticValidationMiddleware`（弱引用零泄漏反射缓存）、`validate_value`、`get_type_adapter`、`clear_validation_cache` |
-| `_concurrency.py` | L5 私有 | AnyIO 并发与取消基础设施：`_ScopedCancelEvent`、取消作用域栈、有界并发重入守卫、统一 `cap_timeout_to_flow_deadline`、`_FlowTimeoutTracker`、`_run_parallel` |
-| `_middlewares.py` | L6 私有 | 3 个内置中间件（`TimeoutMiddleware`、`RetryMiddleware`、`LoggingMiddleware`）、`default_middlewares()` 与 `_toggle_validation_middleware()` |
-| `_evaluator.py` | L7a 私有 | 编译后流程求值引擎：`_EvalContext`、`_RunSession`（11 种步骤求值器与 `eval_root`）、路由/异常捕获匹配与动态子流 |
+| `validation.py` | L5 公开 | 内置 Pydantic v2 中间件：`PydanticValidationMiddleware`（预绑定 `_ValidationPlan`、位置参数身份零拷贝快路径与弱引用零泄漏反射缓存）、`validate_value`、`get_type_adapter`、`clear_validation_cache` |
+| `_concurrency.py` | L5 私有 | AnyIO 并发与取消基础设施：`_run_parallel`、`_run_indexed_pool`（`each()` 有界固定 Worker Pool）、`_ScopedCancelEvent`、类式零突变 `ContextVar` 守卫、有界并发重入守卫、统一 `cap_timeout_to_flow_deadline`、`_FlowTimeoutTracker` |
+| `_middlewares.py` | L6 私有 | 3 个内置中间件（`TimeoutMiddleware`、`RetryMiddleware` 含 `retry_if`/`last_error`/`attempt_errors`、`LoggingMiddleware`）、`default_middlewares()` 与 `_toggle_validation_middleware()` |
+| `_evaluator.py` | L7a 私有 | 编译后流程求值引擎：`_EvalContext`、`_RunSession`（11 种步骤求值器、无污染 `error_origins` 归因表与 `eval_root`）、路由/异常捕获匹配与动态子流 |
 | `runner.py` | L7b 公开 | 6 项公开导出：`LocalRunner` 门面、`LocalExecutor` 及重导出 `LoggingMiddleware`、`RetryMiddleware`、`TimeoutMiddleware`、`default_middlewares` |
 | `runtime.py` | L8 公开 | 不可变 `Runtime` 门面（`run`/`arun`/`run_with`/`arun_with`/`override`、`with rt:`、`anyio.run` 同步桥、防拆字符守卫）与 `current_runtime()` |
-| `flow.py` | L9 公开 | 编排入口：`Flow[OutT]`、`Node[P, R]`、`parallel`、`each`、`route`、`loop`、`safe`、`alias`、`custom_step`，底部集中承载 `@node` 与类型重载 |
+| `flow.py` | L9 公开 | 编排入口：`Flow[OutT]`（含惰性 `_compiled` 缓存、`run_with`/`arun_with` 与紧凑 `__repr__`）、`Node[P, R]`、`parallel`（至 6 分支精确元组重载）、`each`、`route`、`loop`、`safe`、`alias`、`custom_step`，底部集中承载 `@node` 与类型重载 |
 | `__init__.py` | L10 公开 | 纯重导出层，精确维护 20 个顶层公开符号 |
 
 ## 测试文件清单
@@ -77,5 +77,5 @@ uv build                                          # 验证打包（提交前清�
 
 - **显式单一有序中间件栈**：`default_middlewares(before_retry=(), per_attempt=(), *, validate=True)` 顺序为 `(*before_retry, RetryMiddleware(), *per_attempt, [PydanticValidationMiddleware()], TimeoutMiddleware())`。用户传 `middlewares=[...]` 完全接管，传 `validate=False` 关闭默认校验。
 - **超时单一所有权**：`_evaluator._RunSession.eval_root`（由 `LocalRunner.arun` 调用）独占 `flow_timeout` 的外层 `anyio.fail_after`，`TimeoutMiddleware` 仅在单步超时更紧或无外层流超时时创建内层 `fail_after`，通过 `scope.cancelled_caught` 精确区分框架超时与业务 `TimeoutError`。
-- **故障与控制流边界**：`FlowDefinitionError`、`FlowTimeoutError` 与 `FlowControlSignal(BaseException)` 永远穿透 `|` 与 `safe()`；5 类绝对不会重试的异常（`FlowDefinitionError`/`InputValidationError`/`FlowTimeoutError`/`RetryExhaustedError`/`UnexpectedAwaitableError`）即使写入 `retry_on` 也不生效。
+- **故障与控制流边界**：`FlowDefinitionError`、`FlowTimeoutError` 与 `FlowControlSignal(BaseException)` 永远穿透 `|` 与 `safe()`；5 类绝对不会重试的异常（`FlowDefinitionError`/`InputValidationError`/`FlowTimeoutError`/`RetryExhaustedError`/`UnexpectedAwaitableError`）即使写入 `retry_on` 或 `retry_if` 返回 `True` 也不生效；`_RunSession.error_origins` 与类式 `ContextVar` 守卫保证异常归因零对象突变（兼容 `@dataclass(frozen=True)` 自定义异常）。
 - **文档代码示例校验**：`tests/test_docs_examples.py` 自动执行 `README.md`、`docs/API参考.md`、`docs/插件开发指南.md` 与 `docs/核心架构设计文档.md` 中所有 ```` ```python ```` 代码块（纯签名展示块统一使用 ```` ```python compile-only ````）。修改文档后务必运行 `uv run --frozen pytest tests/test_docs_examples.py`。

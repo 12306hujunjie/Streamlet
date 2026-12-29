@@ -396,6 +396,8 @@ assert resilient.run("ok") == "data:ok"
 | `.value` | `T \| None` | 成功时的返回值；失败时为 `None`。 |
 | `.error` | `ErrorRecord \| None` | 失败时的错误记录；成功时为 `None`。 |
 | `.unwrap()` | `() -> T` | 成功时返回 `.value`；失败时抛出 `StreamletError`。 |
+| `.unwrap_or(default)` | `(D) -> T \| D` | 成功时返回 `.value`（即使值为 `None` 也不回退）；失败时返回 `default`。 |
+| `.unwrap_error()` | `() -> ErrorRecord` | 失败时返回 `.error`；成功时抛出 `ValueError`。 |
 
 **`ErrorRecord` 成员**：
 
@@ -406,8 +408,8 @@ assert resilient.run("ok") == "data:ok"
 | `.message` | `str` | 异常说明文字。 |
 | `.retryable` | `bool` | 是否属于可重试异常。 |
 | `.cause` | `ErrorRecord \| None` | 根因异常记录（如果有）。 |
-| `.node_name` | `str \| None` | 报错的节点名（如果有）。 |
-| `.step_path` | `str \| None` | 报错步骤路径（如 `RoutingError` 附带的路径）。 |
+| `.node_name` | `str \| None` | 报错的节点名（所有节点内抛出的异常均自动无污染归因，含普通 `ValueError` 等）。 |
+| `.step_path` | `str \| None` | 报错步骤路径（所有节点异常与 `RoutingError` 均自动填充，含 `sub_errors` 叶子项）。 |
 | `.sub_errors` | `tuple[ErrorRecord, ...]` | 当原异常是 `ExceptionGroup` 时展开的所有子异常记录；普通异常为空元组 `()`。 |
 | `.matches(*exc_types)` | `(*type[BaseException]) -> bool` | 判断这个错误本身或其父类是否匹配指定异常类型；若 `.sub_errors` 非空，当全部子异常都匹配时也返回 `True`。 |
 
@@ -424,9 +426,12 @@ ok_res: Result[float] = safe(divide_100).run(4)
 err_res: Result[float] = safe(divide_100).run(0)
 
 assert ok_res.ok and ok_res.unwrap() == 25.0
+assert ok_res.unwrap_or(0.0) == 25.0
 assert not err_res.ok
-assert err_res.error is not None
-assert err_res.error.matches(ZeroDivisionError, ArithmeticError)
+assert err_res.unwrap_or(-1.0) == -1.0
+err = err_res.unwrap_error()
+assert err.matches(ZeroDivisionError, ArithmeticError)
+assert err.node_name == "divide_100" and err.step_path == "/safe/@divide_100"
 ```
 
 ### 2.7 有界循环 `loop()` 与固定次数 `flow * n`
@@ -545,7 +550,10 @@ assert planner.run("single", "hi") == "A(hi)"
 |---|---|
 | `flow.run(*args, **kwargs)` | 使用当前生效的 `Runtime` 同步运行（不能在运行中的异步事件循环里直接调用，异步环境请用 `await flow.arun(...)`）。 |
 | `await flow.arun(*args, **kwargs)` | 使用当前生效的 `Runtime` 异步运行。 |
-| `flow.compile()` | 提前检查流程接线并返回不可变的 `CompiledFlow`（可缓存复用，省去重复编译）。 |
+| `flow.run_with(args=(), kwargs=None, *, run_id=None, flow_name=None, metadata=None, flow_timeout=None)` | 使用当前生效的 `Runtime` 同步运行并指定运行期选项（等价于 `current_runtime().run_with(flow, ...)`）。 |
+| `await flow.arun_with(args=(), kwargs=None, *, run_id=None, flow_name=None, metadata=None, flow_timeout=None)` | 使用当前生效的 `Runtime` 异步运行并指定运行期选项。 |
+| `flow.compile()` | 提前检查流程接线并返回不可变的 `CompiledFlow`（`Flow` 内部会惰性缓存结果，重复调用零开销）。 |
+| `repr(flow)` | 输出紧凑可读的流程拓扑表达式（如 `Flow(fetch >> parallel(a, b) >> merge)`，不打印预填参数值以防泄露或报错）。 |
 | `flow.output` | 获取该步骤的结果引用（供下游跨步传参使用）。 |
 | `flow.step` | 返回底层的不可变步骤对象（`FlowStep`）。 |
 
@@ -603,6 +611,7 @@ class Runtime:
 | `ctx.resource(key)` | `Any` | 读取 `Runtime(resources=...)` 里的资源，找不到抛 `KeyError`。 |
 | `ctx.node.path` | `str` | 当前节点在流程中的唯一路径（如 `"/s0/@fetch"`）。 |
 | `ctx.node.attempt` | `int` | 当前是第几次尝试（从 `1` 开始计数）。 |
+| `ctx.node.last_error` | `ErrorRecord \| None` | 本次重试前的上一次失败记录（首次尝试为 `None`，重试后下游节点和动态子流均重置为 `None`），便于在重试时读取失败原因自愈；中间件侧可通过 `call.last_error` 读取。 |
 | `ctx.node.remaining_timeout()` | `float \| None` | 当前尝试还剩多少超时秒数；没有超时限制时为 `None`。 |
 | `ctx.node.is_cancelled()` | `bool` | 是否已经收到取消或超时信号（适合同步长任务定期检查并主动退出）。 |
 
@@ -683,6 +692,7 @@ class RetryPolicy:
     max_total_seconds: float | None = None
     retry_on: tuple[type[Exception], ...] = (Exception,)
     jitter: float = 0.0
+    retry_if: Callable[[BaseException], bool] | None = None
 ```
 
 > **提示**：重试耗尽和超时异常定义在 `streamlet.exceptions` 中——按需导入 `from streamlet.exceptions import FlowTimeoutError, NodeTimeoutError, RetryExhaustedError`。
@@ -693,9 +703,10 @@ class RetryPolicy:
 | `delay_seconds` | `float` | `0.1` | 第一次失败后等待的基础秒数（`>= 0`）。 |
 | `backoff_factor` | `float` | `2.0` | 每次失败后等待时间的翻倍倍率（`>= 1.0`），第 `k` 次等待 `min(delay_seconds * backoff_factor**(k-1), max_delay_seconds)`。 |
 | `max_delay_seconds` | `float` | `30.0` | 单次等待时间的封顶秒数（`>= 0`）。 |
-| `max_total_seconds` | `float \| None` | `None` | 整个重试过程总共最多花多少秒；超预算时立刻抛 `RetryExhaustedError`。 |
+| `max_total_seconds` | `float \| None` | `None` | 整个重试过程总共最多花多少秒；超预算时立刻抛 `RetryExhaustedError`（消息包含尝试次数与末次错误摘要）。 |
 | `retry_on` | `tuple[type[Exception], ...]` | `(Exception,)` | 允许重试的异常类型元组（仅接受 `Exception` 子类）。注意 `OutputValidationError`、`RoutingError` 默认不重试，必须显式写进 `retry_on` 才会重试；而 `FlowDefinitionError`、`InputValidationError`、`FlowTimeoutError`、`RetryExhaustedError`、`UnexpectedAwaitableError` 绝对不会重试（写进 `retry_on` 也不生效）。 |
 | `jitter` | `float` | `0.0` | 随机抖动比例（`[0.0, 1.0]`），在基准等待时间上下随机浮动 `±jitter`，防止大量请求同时重试打爆下游。 |
+| `retry_if` | `Callable[[BaseException], bool] \| None` | `None` | 条件过滤谓词，作为 **`retry_on` 匹配与不可重试过滤之后的 AND 收窄条件**（如仅重试特定 HTTP 状态码）。即使返回 `True` 也不会放行绝对不可重试异常，且 `OutputValidationError` / `RoutingError` 仍须显式列入 `retry_on`；面对 `ExceptionGroup` 时要求所有叶子异常均满足。非可调用对象立即抛 `FlowDefinitionError`。 |
 
 ### 4.2 开箱 Pydantic 校验与输出自愈
 
@@ -728,7 +739,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from streamlet import OutputValidationError, RetryPolicy, Runtime, node
+from streamlet import OutputValidationError, RetryPolicy, Runtime, current_context, node
 from streamlet.runner import LoggingMiddleware, default_middlewares
 
 
@@ -736,21 +747,18 @@ class Answer(BaseModel):
     code: int
 
 
-tries = 0
-
-
 @node(
     retry=RetryPolicy(
         max_attempts=3,
         delay_seconds=0.0,
         retry_on=(OutputValidationError,),
+        retry_if=lambda e: "code" in str(e),
     ),
     timeout=2.0,
 )
 def structured_call(raw: str) -> Answer:
-    global tries
-    tries += 1
-    payload: Any = {"code": "invalid"} if tries == 1 else {"code": raw}
+    last_err = current_context().node.last_error
+    payload: Any = {"code": "invalid"} if last_err is None else {"code": raw}
     return payload  # type: ignore[no-any-return]
 
 
@@ -765,11 +773,11 @@ rt = Runtime(
     )
 )
 ans = rt.run(structured_call, "200")
-assert isinstance(ans, Answer) and ans.code == 200 and tries == 2
+assert isinstance(ans, Answer) and ans.code == 200
 
 # 单节点豁免校验或全局关闭校验
 assert rt.run(raw_passthrough, "not-checked") == "not-checked"  # type: ignore[comparison-overlap]
-assert Runtime(validate=False).run(structured_call, "300") == {"code": "300"}  # type: ignore[comparison-overlap]
+assert Runtime(validate=False).run(structured_call, "300") == {"code": "invalid"}  # type: ignore[comparison-overlap]
 ```
 
 ---
@@ -780,14 +788,14 @@ assert Runtime(validate=False).run(structured_call, "300") == {"code": "300"}  #
 
 | 异常 / 信号 | 父类 | 什么时候触发 | `\|` / `safe()` 能捕获？ | `RetryPolicy` 会重试？ |
 |---|---|---|---|---|
-| `StreamletError` | `Exception` | 所有 Streamlet 框架异常的公共基类 | 是 | 默认否（`retryable=False`） |
+| `StreamletError` | `Exception` | 所有 Streamlet 框架异常的公共基类（统一提供 `.node_name`、`.step_path`、`.retryable`、`.context`） | 是 | 默认否（`retryable=False`） |
 | `FlowDefinitionError` | `StreamletError` | 流程定义或编译出错（参数接不上、`.output` 歧义或越界、缺少 `ExtensionHandler`、在事件循环里误调 `.run()`、有界 `Runtime` 重入等） | **否（直接穿透）** | **绝对不重试**（写进 `retry_on` 也不生效） |
 | `InputValidationError` | `StreamletError` | 入参绑定或 Pydantic 入参校验失败，或 `each()` 收到字符串/字典/非可迭代输入 | 是 | **绝对不重试**（写进 `retry_on` 也不生效） |
 | `OutputValidationError` | `StreamletError` | 节点返回值没通过 Pydantic 校验 | 是 | 仅当显式写进 `retry_on` 时 |
 | `RoutingError` | `StreamletError` | `route()` 运行时找不到匹配分支且没设默认分支（附带 `step_path`） | 是 | 仅当显式写进 `retry_on` 时 |
-| `NodeTimeoutError` | `StreamletError, TimeoutError` | 单次节点尝试超过了 `@node(timeout=...)` | 是 | **是（默认 `retryable=True`）** |
-| `FlowTimeoutError` | `StreamletError, TimeoutError` | 整条流程超过了 `run_with(..., flow_timeout=...)` | **否（直接穿透）** | **绝对不重试**（写进 `retry_on` 也不生效） |
-| `RetryExhaustedError` | `StreamletError` | 重试次数或 `max_total_seconds` 用完仍失败（`.last_exception` 保留最后一次异常） | 是（且自动匹配根因异常类型） | **绝对不重试**（写进 `retry_on` 也不生效） |
+| `NodeTimeoutError` | `StreamletError, TimeoutError` | 单次节点尝试超过了 `@node(timeout=...)`（附带 `node_name`、`step_path`、`timeout_seconds`） | 是 | **是（默认 `retryable=True`）** |
+| `FlowTimeoutError` | `StreamletError, TimeoutError` | 整条流程超过了 `run_with(..., flow_timeout=...)`（消息与属性均包含超时节点名与 `step_path`） | **否（直接穿透）** | **绝对不重试**（写进 `retry_on` 也不生效） |
+| `RetryExhaustedError` | `StreamletError` | 重试次数或 `max_total_seconds` 用完仍失败（`.last_exception` 保留末次异常，`.attempt_errors` 记录每次尝试摘要元组，Python 3.11+ 自动附带 `Attempt history:` note） | 是（且自动匹配根因异常类型） | **绝对不重试**（写进 `retry_on` 也不生效） |
 | `UnexpectedAwaitableError` | `StreamletError, TypeError` | 同步 `@node` 错误地返回了协程或 awaitable 对象 | 是 | **绝对不重试**（写进 `retry_on` 也不生效） |
 | `FlowControlSignal` | `BaseException` | 自定义扩展发出的非报错暂停信号（如等待人工审批） | **否（直接穿透）** | **否（直接绕过重试）** |
 

@@ -1,4 +1,4 @@
-"""Strict mypy type-inference verification for Streamlet v3 public API & SPI."""
+"""Strict mypy type-inference verification for Streamlet public API & plugins."""
 
 from __future__ import annotations
 
@@ -8,9 +8,11 @@ from typing import Any
 from typing_extensions import assert_type
 
 from streamlet import (
-    Error,
+    CAUGHT_ERROR,
     ErrorRecord,
     Flow,
+    FlowDefinitionError,
+    InputValidationError,
     Node,
     OutputValidationError,
     Result,
@@ -18,20 +20,29 @@ from streamlet import (
     RoutingError,
     Runtime,
     StreamletError,
-    WiringError,
-    current_flow,
+    alias,
+    current_context,
     each,
     loop,
-    named,
     node,
-    par,
+    parallel,
     route,
     safe,
 )
 from streamlet.compiler import CompiledFlow
-from streamlet.dsl import ext
-from streamlet.ir import EMPTY_MAP
-from streamlet.local import (
+from streamlet.flow import custom_step
+from streamlet.plugins import (
+    NO_PIPE,
+    ChildEvaluator,
+    ExtensionContext,
+    ExtensionHandler,
+    FlowRunner,
+    Middleware,
+    NextCall,
+    NodeCall,
+    NodeExecutor,
+)
+from streamlet.runner import (
     LocalExecutor,
     LocalRunner,
     LoggingMiddleware,
@@ -39,19 +50,7 @@ from streamlet.local import (
     TimeoutMiddleware,
     default_middlewares,
 )
-from streamlet.mermaid import MermaidCompiler, MermaidDirection, render_mermaid
-from streamlet.spi import (
-    NO_PIPE,
-    ChildEvaluator,
-    Executor,
-    ExtensionContext,
-    ExtensionHandler,
-    FlowCompiler,
-    FlowRunner,
-    Middleware,
-    NextCall,
-    NodeCall,
-)
+from streamlet.steps import EMPTY_MAPPING
 from streamlet.validation import PydanticValidationMiddleware
 
 
@@ -65,8 +64,8 @@ async def to_str(x: int) -> str:
     return str(x)
 
 
-@node(void=True)
-def log_void(x: int) -> str:
+@node(discard_output=True)
+def log_discard(x: int) -> str:
     return str(x)
 
 
@@ -75,20 +74,20 @@ def make_sub(x: int) -> Flow[str]:
     return to_str(x)
 
 
-async def check_dsl_inference() -> None:
+async def check_flow_inference() -> None:
     assert_type(inc.run(1), int)
     assert_type(await inc.arun(1), int)
     assert_type(to_str.run(1), str)
     assert_type(await to_str.arun(1), str)
-    assert_type(log_void.run(1), None)
+    assert_type(log_discard.run(1), None)
     assert_type(make_sub.run(1), str)
     n_int: Node[[int], int] = inc
     n_str: Node[[int], str] = to_str
-    n_void: Node[[int], None] = log_void
+    n_discard: Node[[int], None] = log_discard
     n_sub: Node[[int], str] = make_sub
-    del n_int, n_str, n_void, n_sub
+    del n_int, n_str, n_discard, n_sub
 
-    # Single-call node(fn, *, ...) and dynamic void: bool fallback overloads
+    # Single-call node(fn, *, ...) and dynamic discard_output: bool fallback overloads
     def raw_sync(x: int) -> int:
         return x + 1
 
@@ -102,13 +101,13 @@ async def check_dsl_inference() -> None:
     n_call_sync: Node[[int], int] = node(raw_sync, name="s", id="custom.s")
     n_call_async: Node[[int], str] = node(raw_async, name="a")
     n_call_sub: Node[[int], str] = node(raw_sub, name="sub")
-    n_call_void: Node[[int], None] = node(raw_sync, void=True)
-    n_call_dyn: Node[[int], Any] = node(raw_sync, void=dynamic_flag)
-    n_dec_dyn: Node[[int], Any] = node(void=dynamic_flag)(raw_sync)
+    n_call_discard: Node[[int], None] = node(raw_sync, discard_output=True)
+    n_call_dyn: Node[[int], Any] = node(raw_sync, discard_output=dynamic_flag)
+    n_dec_dyn: Node[[int], Any] = node(discard_output=dynamic_flag)(raw_sync)
     assert_type(n_call_sync.run(1), int)
     assert_type(n_call_async.run(1), str)
     assert_type(n_call_sub.run(1), str)
-    assert_type(n_call_void.run(1), None)
+    assert_type(n_call_discard.run(1), None)
     assert_type(n_call_dyn.run(1), Any)
     assert_type(n_dec_dyn.run(1), Any)
 
@@ -122,23 +121,22 @@ async def check_dsl_inference() -> None:
     assert_type(await rt.arun(inc, 1), int)
     assert_type(rt.run(f_seq, 1), str)
     assert_type(await rt.arun(f_seq, 1), str)
-    assert_type(rt.execute(f_seq, args=(1,)), str)
-    assert_type(await rt.aexecute(inc, args=(1,)), int)
-    assert_type(rt.run(log_void, 1), None)
-    assert_type(rt.with_(default_executor=None), Runtime)
+    assert_type(rt.run_with(f_seq, args=(1,)), str)
+    assert_type(await rt.arun_with(inc, args=(1,)), int)
+    assert_type(rt.run(log_discard, 1), None)
+    assert_type(rt.override(default_executor=None), Runtime)
 
     compiled = f_seq.compile()
     assert_type(compiled, CompiledFlow)
     assert_type(rt.run(compiled, 1), Any)
     assert_type(await rt.arun(compiled, 1), Any)
-    assert_type(rt.execute(compiled, args=(1,)), Any)
-    assert_type(await rt.aexecute(compiled, args=(1,)), Any)
+    assert_type(rt.run_with(compiled, args=(1,)), Any)
+    assert_type(await rt.arun_with(compiled, args=(1,)), Any)
 
 
 async def check_combinator_inference() -> None:
-    f_seq = inc >> to_str
-    f_named = named("s", inc)
-    assert_type(f_named, Flow[int])
+    f_alias = alias("s", inc)
+    assert_type(f_alias, Flow[int])
 
     f_safe = safe(to_str)
     assert_type(f_safe, Flow[Result[str]])
@@ -147,21 +145,15 @@ async def check_combinator_inference() -> None:
     f_loop = loop(inc, until=lambda v: v.bit_length() > 3, max_steps=3)
     assert_type(f_loop, Flow[int])
 
-    # MermaidDirection literal SSOT across Flow.to_mermaid / render_mermaid / Compiler
-    direction: MermaidDirection = "TD"
-    assert_type(f_seq.to_mermaid(direction=direction), str)
-    assert_type(render_mermaid(f_seq, direction="RL"), str)
-    assert_type(MermaidCompiler(direction="BT"), MermaidCompiler)
-
-    f_par1 = par(inc)
+    f_par1 = parallel(inc)
     assert_type(f_par1, Flow[tuple[int]])
-    f_par2 = par(inc, to_str)
+    f_par2 = parallel(inc, to_str)
     assert_type(f_par2, Flow[tuple[int, str]])
-    f_par3 = par(inc, to_str, log_void)
+    f_par3 = parallel(inc, to_str, log_discard)
     assert_type(f_par3, Flow[tuple[int, str, None]])
-    f_par4 = par(inc, to_str, log_void, make_sub)
+    f_par4 = parallel(inc, to_str, log_discard, make_sub)
     assert_type(f_par4, Flow[tuple[int, str, None, str]])
-    f_par5 = par(inc, to_str, log_void, make_sub, inc)
+    f_par5 = parallel(inc, to_str, log_discard, make_sub, inc)
     assert_type(f_par5, Flow[tuple[Any, ...]])
     assert_type(f_par2.run(1), tuple[int, str])
 
@@ -199,16 +191,21 @@ async def check_combinator_inference() -> None:
     f_fb = inc | to_str
     assert_type(f_fb, Flow[int | str])
 
-    _ = ext("hitl", "wait", pipe_out="single", child_pipe="inherit")
-    _ = Error
+    _ = custom_step("hitl", "wait", pipe_out="single", child_pipe="inherit")
+    _ = CAUGHT_ERROR
     assert_type(ErrorRecord.from_exception(ValueError("x")), ErrorRecord)
-    assert_type(current_flow().node.remaining_timeout(), float | None)
-    assert_type(current_flow().node.is_cancelled(), bool)
-    _ = RetryPolicy(max_duration_s=5.0)
+    assert_type(current_context().node.remaining_timeout(), float | None)
+    assert_type(current_context().node.is_cancelled(), bool)
+    _ = RetryPolicy(
+        delay_seconds=0.1,
+        max_delay_seconds=5.0,
+        max_total_seconds=10.0,
+    )
+    _ = InputValidationError("i")
     _ = OutputValidationError("o")
     _ = RoutingError("r")
     _ = StreamletError("x")
-    _ = WiringError("w")
+    _ = FlowDefinitionError("w")
 
 
 class _MyMiddleware:
@@ -236,11 +233,11 @@ class _WrappedRunner:
         self,
         compiled: CompiledFlow,
         args: tuple[Any, ...] = (),
-        kwargs: Mapping[str, Any] = EMPTY_MAP,
+        kwargs: Mapping[str, Any] = EMPTY_MAPPING,
         *,
         run_id: str | None = None,
         flow_name: str | None = None,
-        metadata: Mapping[str, Any] = EMPTY_MAP,
+        metadata: Mapping[str, Any] = EMPTY_MAPPING,
         flow_timeout: float | None = None,
     ) -> Any:
         return await self._inner.arun(
@@ -254,20 +251,19 @@ class _WrappedRunner:
         )
 
 
-def check_spi_conformance() -> None:
-    exec_: Executor = LocalExecutor(tags="cpu")
+def check_plugin_conformance() -> None:
+    exec_: NodeExecutor = LocalExecutor(tags="cpu")
     mw: Middleware = _MyMiddleware()
     log_mw: Middleware = LoggingMiddleware()
     retry_mw: Middleware = RetryMiddleware()
     val_mw: Middleware = PydanticValidationMiddleware()
     to_mw: Middleware = TimeoutMiddleware()
     ext_h: ExtensionHandler = _MyExtHandler()
-    compiler: FlowCompiler[str] = MermaidCompiler()
 
     local = LocalRunner(
         default_executor=LocalExecutor(),
         executors=(exec_,),
-        middlewares=default_middlewares(outer=[log_mw, mw]),
+        middlewares=default_middlewares(before_retry=[log_mw, mw]),
         extensions={"custom": ext_h},
     )
     runner: FlowRunner = local
@@ -279,23 +275,20 @@ def check_spi_conformance() -> None:
         extensions={"custom": ext_h},
     )
     assert_type(rt.runner, FlowRunner)
-    assert_type(rt.with_(validate=False), Runtime)
+    assert_type(rt.override(validate=False), Runtime)
     rt_custom = Runtime(runner=wrapped)
     assert_type(rt_custom.runner, FlowRunner)
     rt_pos = Runtime(wrapped)
     assert_type(rt_pos.runner, FlowRunner)
-    assert_type(rt.with_(runner=wrapped), Runtime)
-    del runner, compiler
+    assert_type(rt.override(runner=wrapped), Runtime)
+    del runner
 
 
 def check_negative_type_guards() -> None:
     rt = Runtime()
-    rt.with_(runner=None)  # type: ignore[call-overload]
-    rt.with_(runner=LocalRunner(), concurrency=2)  # type: ignore[call-overload]
-    par()  # type: ignore[call-overload]
-    inc.to_mermaid(direction="INVALID")  # type: ignore[arg-type]
-    render_mermaid(inc, direction="BAD")  # type: ignore[arg-type]
-    MermaidCompiler(direction="NOPE")  # type: ignore[arg-type]
+    rt.override(runner=None)  # type: ignore[call-overload]
+    rt.override(runner=LocalRunner(), concurrency=2)  # type: ignore[call-overload]
+    parallel()  # type: ignore[call-overload]
     loop(inc, until=lambda v: v.upper())  # type: ignore[attr-defined]
     RetryPolicy(max_duration=1.0)  # type: ignore[call-arg]
     ErrorRecord.from_exception(ValueError("x"), _seen=frozenset())  # type: ignore[call-arg]

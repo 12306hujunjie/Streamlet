@@ -10,8 +10,8 @@ from typing import Any
 import pytest
 from pydantic import BaseModel
 
-from streamlet.spi import NodeCall
-from streamlet.validation import clear_adapter_cache
+from streamlet.plugins import NodeCall
+from streamlet.validation import clear_validation_cache
 
 
 def _load_exc_group(name: str) -> type[Any]:
@@ -35,7 +35,7 @@ class ScoreModel(BaseModel):
 
 
 class TaggedFuncExecutor:
-    """Minimal tag-routed Executor for testing routing and call inspection."""
+    """Minimal tag-routed NodeExecutor for testing routing and call inspection."""
 
     def __init__(
         self,
@@ -62,4 +62,4 @@ class TaggedFuncExecutor:
 
 @pytest.fixture(autouse=True)
 def _reset_pydantic_cache() -> None:
-    clear_adapter_cache()
+    clear_validation_cache()

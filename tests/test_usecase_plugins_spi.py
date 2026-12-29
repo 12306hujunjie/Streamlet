@@ -23,19 +23,18 @@ import streamlet
 from streamlet import (
     ErrorRecord,
     Flow,
+    FlowDefinitionError,
     RetryPolicy,
     Runtime,
-    WiringError,
-    current_flow,
+    alias,
+    current_context,
     loop,
-    named,
     node,
-    par,
+    parallel,
+    plugins,
     safe,
-    spi,
 )
 from streamlet.compiler import CompiledFlow, to_static_path
-from streamlet.dsl import ext
 from streamlet.exceptions import (
     FlowControlSignal,
     FlowTimeoutError,
@@ -43,15 +42,8 @@ from streamlet.exceptions import (
     NodeTimeoutError,
     OutputValidationError,
 )
-from streamlet.ir import EMPTY_MAP, format_step_path, parse_step_path
-from streamlet.local import (
-    LocalRunner,
-    LoggingMiddleware,
-    RetryMiddleware,
-    TimeoutMiddleware,
-    default_middlewares,
-)
-from streamlet.spi import (
+from streamlet.flow import custom_step
+from streamlet.plugins import (
     ExtensionContext,
     NextCall,
     NodeCall,
@@ -60,6 +52,14 @@ from streamlet.spi import (
     run_node_callable,
     run_node_callable_sync,
 )
+from streamlet.runner import (
+    LocalRunner,
+    LoggingMiddleware,
+    RetryMiddleware,
+    TimeoutMiddleware,
+    default_middlewares,
+)
+from streamlet.steps import EMPTY_MAPPING, format_step_path, parse_step_path
 from streamlet.validation import PydanticValidationMiddleware
 from tests import _worker_fixtures as wf
 from tests.conftest import ItemModel, TaggedFuncExecutor
@@ -75,7 +75,7 @@ async def _race_handler(ctx: ExtensionContext) -> Any:
             tg.cancel_scope.cancel()
 
     async with anyio.create_task_group() as tg:
-        for idx in range(len(ctx.expr.children)):
+        for idx in range(len(ctx.step.children)):
             tg.start_soon(_run_child, idx, tg)
     return winner[0]
 
@@ -99,9 +99,9 @@ def test_custom_executor_tag_routing_strict_tags_and_spawn_pool() -> None:
     rt = Runtime(executors=[wide, exact], strict_tags=True)
     assert rt.run(plain_step >> gpu_step, 1) == 5
     assert len(exact.calls) == 1 and len(wide.calls) == 0
-    with pytest.raises(WiringError, match="No executor matches"):
+    with pytest.raises(FlowDefinitionError, match="No executor matches"):
         rt.run(tpu_step, 1)
-    assert rt.with_(strict_tags=False).run(tpu_step, 1) == 3
+    assert rt.override(strict_tags=False).run(tpu_step, 1) == 3
 
     # Real spawn-pool custom Executor with middleware and non-serializable resources
     dispatched: list[str] = []
@@ -151,7 +151,7 @@ def test_custom_executor_tag_routing_strict_tags_and_spawn_pool() -> None:
         heavy_exec = ProcessPoolTagExecutor({"worker", "heavy"}, "heavy", pool)
         rt_pool = Runtime(
             executors=[basic_exec, heavy_exec],
-            middlewares=default_middlewares(outer=[AuditMiddleware()]),
+            middlewares=default_middlewares(before_retry=[AuditMiddleware()]),
             resources={"local_lock": threading.Lock()},
             strict_tags=True,
         )
@@ -187,7 +187,7 @@ async def test_middleware_onion_order_and_empty_stack_takeover(
 
     calls = 0
 
-    @node(retry=RetryPolicy(max_attempts=2, backoff_s=0.0))
+    @node(retry=RetryPolicy(max_attempts=2, delay_seconds=0.0))
     def flaky() -> str:
         nonlocal calls
         calls += 1
@@ -197,7 +197,7 @@ async def test_middleware_onion_order_and_empty_stack_takeover(
 
     rt = Runtime(
         middlewares=default_middlewares(
-            outer=[TraceMW("outer")], attempt=[TraceMW("attempt")]
+            before_retry=[TraceMW("outer")], per_attempt=[TraceMW("attempt")]
         )
     )
     assert await rt.arun(flaky) == "ok"
@@ -230,7 +230,7 @@ async def test_middleware_onion_order_and_empty_stack_takeover(
 
     @node(
         retry=RetryPolicy(
-            max_attempts=3, backoff_s=0.0, retry_on=(OutputValidationError,)
+            max_attempts=3, delay_seconds=0.0, retry_on=(OutputValidationError,)
         )
     )
     def heal_output(x: int) -> int:
@@ -240,11 +240,11 @@ async def test_middleware_onion_order_and_empty_stack_takeover(
             return "bad-int"  # type: ignore[return-value]
         return x * 2
 
-    log_mw = LoggingMiddleware(logger_name="streamlet.spi_test", level=logging.INFO)
+    log_mw = LoggingMiddleware(logger_name="streamlet.plugins_test", level=logging.INFO)
     obs_rt = Runtime(
-        middlewares=default_middlewares(attempt=[log_mw, AttemptObserverMW()])
+        middlewares=default_middlewares(per_attempt=[log_mw, AttemptObserverMW()])
     )
-    with caplog.at_level(logging.INFO, logger="streamlet.spi_test"):
+    with caplog.at_level(logging.INFO, logger="streamlet.plugins_test"):
         assert await obs_rt.arun(heal_output, "5") == 10
     assert attempt_events == ["err:1:OutputValidationError", "ok:2"]
     assert "OutputValidationError" in caplog.text and "Node finished:" in caplog.text
@@ -252,7 +252,7 @@ async def test_middleware_onion_order_and_empty_stack_takeover(
     caplog.clear()
     attempt_events.clear()
     with (
-        caplog.at_level(logging.INFO, logger="streamlet.spi_test"),
+        caplog.at_level(logging.INFO, logger="streamlet.plugins_test"),
         pytest.raises(InputValidationError),
     ):
         await obs_rt.arun(heal_output, "not-an-int")
@@ -265,7 +265,7 @@ async def test_logging_middleware_lifecycle_contextvars_and_callable_helpers(
     span_var: contextvars.ContextVar[str] = contextvars.ContextVar("span", default="")
     seen_spans: list[str] = []
     seen_flow_timeouts: list[Any] = []
-    log_mw = LoggingMiddleware(logger_name="streamlet.spi_life", level=logging.INFO)
+    log_mw = LoggingMiddleware(logger_name="streamlet.plugins_life", level=logging.INFO)
 
     class SpanAndTimeoutMW:
         async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
@@ -303,16 +303,16 @@ async def test_logging_middleware_lifecycle_contextvars_and_callable_helpers(
         raise ValueError("sibling-boom")
 
     rt_log = Runtime(
-        middlewares=default_middlewares(outer=[log_mw, SpanAndTimeoutMW()])
+        middlewares=default_middlewares(before_retry=[log_mw, SpanAndTimeoutMW()])
     )
-    with caplog.at_level(logging.INFO, logger="streamlet.spi_life"):
-        assert await rt_log.aexecute(ok_step, args=(5,), flow_timeout=5) == 6
+    with caplog.at_level(logging.INFO, logger="streamlet.plugins_life"):
+        assert await rt_log.arun_with(ok_step, args=(5,), flow_timeout=5) == 6
         with pytest.raises(RuntimeError, match="node-err"):
             await rt_log.arun(fail_step, 1)
         with pytest.raises(FlowControlSignal, match="pause"):
             await rt_log.arun(suspend_step, 1)
         with pytest.raises(ValueError, match="sibling-boom"):
-            await rt_log.arun(par(slow_sibling, fast_fail))
+            await rt_log.arun(parallel(slow_sibling, fast_fail))
 
     assert seen_spans == ["span:/@ok_step"]
     assert isinstance(seen_flow_timeouts[0], float)
@@ -329,16 +329,18 @@ async def test_logging_middleware_lifecycle_contextvars_and_callable_helpers(
     # run_node_callable & run_node_callable_sync contracts
     @node
     async def async_step(x: int) -> int:
-        rem = current_flow().node.remaining_timeout()
+        rem = current_context().node.remaining_timeout()
         assert rem is not None and rem > 0.0
         return x + 1
 
     @node
     def sync_ctx_node(x: int) -> tuple[int, float | None, bool]:
-        ctx = current_flow()
+        ctx = current_context()
         return x + 1, ctx.node.remaining_timeout(), ctx.node.is_cancelled()
 
-    call_async = NodeCall("r", "f", "/@a", async_step.spec, args=(2,), timeout_s=5.0)
+    call_async = NodeCall(
+        "r", "f", "/@a", async_step.spec, args=(2,), timeout_seconds=5.0
+    )
     assert await run_node_callable(call_async) == 3
     with pytest.raises(TypeError, match="cannot run via sync helper"):
         run_node_callable_sync(call_async)
@@ -384,7 +386,7 @@ async def test_custom_executor_cancel_event_wait_and_parent_chaining() -> None:
 
     rt_custom = Runtime(
         executors=[BlockingCustomExecutor()],
-        middlewares=default_middlewares(outer=[InjectExtCancelMW()]),
+        middlewares=default_middlewares(before_retry=[InjectExtCancelMW()]),
     )
     with pytest.raises(NodeTimeoutError):
         await rt_custom.arun(custom_blocking)
@@ -412,7 +414,7 @@ async def test_custom_executor_cancel_event_wait_and_parent_chaining() -> None:
     try:
         rt_parent = Runtime(
             executors=[BlockingCustomExecutor(unbounded_wait=True)],
-            middlewares=default_middlewares(outer=[InjectParentMW()]),
+            middlewares=default_middlewares(before_retry=[InjectParentMW()]),
         )
         assert await rt_parent.arun(parent_wait_node) == "cancelled-in-thread"
         assert thread_woke.is_set()
@@ -449,7 +451,7 @@ async def test_swallowing_custom_executor_respects_timeouts_and_outer_cancel() -
     with pytest.raises(NodeTimeoutError):
         await rt_swallow.arun(swallow_timed)
     with pytest.raises(FlowTimeoutError):
-        await rt_swallow.aexecute(swallow_plain, flow_timeout=0.01)
+        await rt_swallow.arun_with(swallow_plain, flow_timeout=0.01)
 
     rt_swallow_hold = Runtime(executors=[SwallowingExecutor(hold_s=0.04)])
     with anyio.move_on_after(0.02) as outer_swallow:
@@ -457,34 +459,34 @@ async def test_swallowing_custom_executor_respects_timeouts_and_outer_cancel() -
     assert outer_swallow.cancelled_caught is True
 
     with anyio.move_on_after(0.02) as outer_swallow_flow:
-        await rt_swallow_hold.aexecute(swallow_plain, flow_timeout=0.01)
+        await rt_swallow_hold.arun_with(swallow_plain, flow_timeout=0.01)
     assert outer_swallow_flow.cancelled_caught is True
 
 
 async def test_extension_hitl_control_signal_digests_and_no_pipe_singleton() -> None:
-    assert "NO_PIPE" in spi.__all__
+    assert "NO_PIPE" in plugins.__all__
     assert "NO_PIPE" not in streamlet.__all__
-    assert repr(spi.NO_PIPE) == "NO_PIPE"
+    assert repr(plugins.NO_PIPE) == "NO_PIPE"
     for clone in (
         copy.copy,
         copy.deepcopy,
         lambda o: pickle.loads(pickle.dumps(o)),
         lambda o: loads(dumps(o)),
     ):
-        assert clone(spi.NO_PIPE) is spi.NO_PIPE
+        assert clone(plugins.NO_PIPE) is plugins.NO_PIPE
 
     seen_ext: dict[str, Any] = {}
     seen_call_digests: list[str] = []
 
     async def wait_handler(ctx: ExtensionContext) -> Any:
-        seen_ext["digest"] = ctx.topology_digest
+        seen_ext["digest"] = ctx.structure_hash
         seen_ext["remaining"] = ctx.remaining_timeout()
         assert not hasattr(ctx, "flow_deadline_mono")
-        raise FlowControlSignal(f"wait:{ctx.expr.name}", step_path=ctx.step_path)
+        raise FlowControlSignal(f"wait:{ctx.step.name}", step_path=ctx.step_path)
 
     class CaptureDigestMW:
         async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
-            seen_call_digests.append(call.topology_digest)
+            seen_call_digests.append(call.structure_hash)
             return await call_next(call)
 
     @node
@@ -495,29 +497,29 @@ async def test_extension_hitl_control_signal_digests_and_no_pipe_singleton() -> 
     def fb(x: int) -> int:
         return -1
 
-    wait_a = ext("hitl", "a")
+    wait_a = custom_step("hitl", "a")
     rt = Runtime(
         extensions={"hitl": wait_handler},
-        middlewares=default_middlewares(outer=[CaptureDigestMW()]),
+        middlewares=default_middlewares(before_retry=[CaptureDigestMW()]),
     )
     compiled = (prep >> safe(wait_a)).compile()
     with pytest.raises(FlowControlSignal, match="wait:a"):
-        await rt.aexecute(compiled, args=(1,), flow_timeout=5.0)
-    assert seen_ext["digest"] == compiled.topology_digest
+        await rt.arun_with(compiled, args=(1,), flow_timeout=5.0)
+    assert seen_ext["digest"] == compiled.structure_hash
     assert seen_ext["remaining"] is not None and 0.0 < seen_ext["remaining"] <= 5.0
-    assert seen_call_digests[-1] == compiled.topology_digest
+    assert seen_call_digests[-1] == compiled.structure_hash
 
     with pytest.raises(FlowControlSignal, match="wait:a"):
         await rt.arun((prep >> wait_a) | fb, 1)
-    with pytest.raises(WiringError, match="ExtensionHandler"):
-        await Runtime().arun(ext("missing_kind", "x"))
+    with pytest.raises(FlowDefinitionError, match="ExtensionHandler"):
+        await Runtime().arun(custom_step("missing_kind", "x"))
 
 
 async def test_extension_child_pipe_modes_entry_kwargs_and_out_refs() -> None:
     async def inject_handler(ctx: ExtensionContext) -> Any:
-        if "override" in ctx.expr.config:
-            return await ctx.eval_child(0, ctx.expr.config["override"])
-        return await ctx.eval_child(0, spi.NO_PIPE)
+        if "override" in ctx.step.config:
+            return await ctx.eval_child(0, ctx.step.config["override"])
+        return await ctx.eval_child(0, plugins.NO_PIPE)
 
     @node
     def triple(x: int) -> int:
@@ -539,7 +541,7 @@ async def test_extension_child_pipe_modes_entry_kwargs_and_out_refs() -> None:
     def double(x: int) -> int:
         return x * 2
 
-    @node(void=True)
+    @node(discard_output=True)
     def void_step() -> None:
         return None
 
@@ -549,22 +551,26 @@ async def test_extension_child_pipe_modes_entry_kwargs_and_out_refs() -> None:
 
     rt = Runtime(extensions={"inj": inject_handler})
     assert (
-        await rt.arun(ext("inj", "i1", config={"override": 14}, children=[triple]))
+        await rt.arun(
+            custom_step("inj", "i1", config={"override": 14}, children=[triple])
+        )
         == 42
     )
-    assert await rt.arun(ext("inj", "i2", children=[triple]), 7) == 21
+    assert await rt.arun(custom_step("inj", "i2", children=[triple]), 7) == 21
     assert (
         await rt.arun(
-            ext("inj", "e_kw", config={"override": 7}, children=[scaled]),
+            custom_step("inj", "e_kw", config={"override": 7}, children=[scaled]),
             999,
             factor=6,
         )
         == 42
     )
-    assert await rt.arun(ext("inj", "e_no", children=[scaled]), 5, factor=3) == 15
+    assert (
+        await rt.arun(custom_step("inj", "e_no", children=[scaled]), 5, factor=3) == 15
+    )
     assert (
         await rt.arun(
-            ext(
+            custom_step(
                 "inj",
                 "i3",
                 config={"override": 10},
@@ -578,7 +584,9 @@ async def test_extension_child_pipe_modes_entry_kwargs_and_out_refs() -> None:
         await rt.arun(
             seed
             >> loop(
-                ext("inj", "loop_single", children=[double], child_pipe="single"),
+                custom_step(
+                    "inj", "loop_single", children=[double], child_pipe="single"
+                ),
                 max_steps=3,
             ),
             2,
@@ -587,22 +595,22 @@ async def test_extension_child_pipe_modes_entry_kwargs_and_out_refs() -> None:
     )
     assert (
         await rt.arun(
-            ext("inj", "ok_empty", children=[optional_arg], child_pipe="empty")
+            custom_step("inj", "ok_empty", children=[optional_arg], child_pipe="empty")
         )
         == 5
     )
 
-    e_ref = ext("inj", "ref_ext", children=[double])
+    e_ref = custom_step("inj", "ref_ext", children=[double])
     assert await rt.arun(
-        seed >> e_ref >> double >> pair_with_ref(ref=e_ref.out), 3
+        seed >> e_ref >> double >> pair_with_ref(ref=e_ref.output), 3
     ) == (12, 6)
 
 
 async def test_extension_child_pipe_mode_rejections() -> None:
     async def inject_handler(ctx: ExtensionContext) -> Any:
-        if "override" in ctx.expr.config:
-            return await ctx.eval_child(0, ctx.expr.config["override"])
-        return await ctx.eval_child(0, spi.NO_PIPE)
+        if "override" in ctx.step.config:
+            return await ctx.eval_child(0, ctx.step.config["override"])
+        return await ctx.eval_child(0, plugins.NO_PIPE)
 
     @node
     def optional_arg(x: int = 5) -> int:
@@ -612,14 +620,14 @@ async def test_extension_child_pipe_mode_rejections() -> None:
     def double(x: int) -> int:
         return x * 2
 
-    @node(void=True)
+    @node(discard_output=True)
     def void_step() -> None:
         return None
 
     rt = Runtime(extensions={"inj": inject_handler})
-    with pytest.raises(WiringError, match="child_pipe='empty'"):
+    with pytest.raises(FlowDefinitionError, match="child_pipe='empty'"):
         await rt.arun(
-            ext(
+            custom_step(
                 "inj",
                 "bad_empty",
                 config={"override": 10},
@@ -627,19 +635,20 @@ async def test_extension_child_pipe_mode_rejections() -> None:
                 child_pipe="empty",
             )
         )
-    with pytest.raises(WiringError, match="child_pipe='single'"):
+    with pytest.raises(FlowDefinitionError, match="child_pipe='single'"):
         await rt.arun(
-            ext("inj", "entry_single", children=[double], child_pipe="single"), 2
+            custom_step("inj", "entry_single", children=[double], child_pipe="single"),
+            2,
         )
-    with pytest.raises(WiringError, match="child_pipe='single'"):
+    with pytest.raises(FlowDefinitionError, match="child_pipe='single'"):
         await rt.arun(
             void_step
-            >> ext("inj", "after_void", children=[double], child_pipe="single")
+            >> custom_step("inj", "after_void", children=[double], child_pipe="single")
         )
 
 
 async def test_extension_void_child_isolation_and_inherit_paths() -> None:
-    @node(void=True)
+    @node(discard_output=True)
     def void_child(x: int) -> str:
         return f"ignored:{x}"
 
@@ -680,21 +689,24 @@ async def test_extension_void_child_isolation_and_inherit_paths() -> None:
     )
 
     assert (
-        await rt.arun(seed >> ext("chain2", "c", children=[void_child, accept_any]), 99)
+        await rt.arun(
+            seed >> custom_step("chain2", "c", children=[void_child, accept_any]), 99
+        )
         is None
     )
     assert (
         await rt.arun(
             loop(
-                ext("loop_ovr", "l", children=[inc], child_pipe="inherit"), max_steps=3
+                custom_step("loop_ovr", "l", children=[inc], child_pipe="inherit"),
+                max_steps=3,
             )
         )
         == 28
     )
     assert (
         await rt.arun(
-            par(seed, inc)
-            >> ext("pass", "p_ok", children=[add_two], child_pipe="inherit"),
+            parallel(seed, inc)
+            >> custom_step("pass", "p_ok", children=[add_two], child_pipe="inherit"),
             3,
         )
         == 7
@@ -718,21 +730,21 @@ async def test_extension_inherit_override_and_child_index_guards() -> None:
     def inc(x: int) -> int:
         return x + 1
 
-    @node(void=True)
+    @node(discard_output=True)
     def void_producer() -> None:
         return None
 
     async def override_handler(ctx: ExtensionContext) -> Any:
-        return await ctx.eval_child(0, ctx.expr.config["override"])
+        return await ctx.eval_child(0, ctx.step.config["override"])
 
     async def bad_index(ctx: ExtensionContext) -> Any:
-        return await ctx.eval_child(ctx.expr.config["idx"])
+        return await ctx.eval_child(ctx.step.config["idx"])
 
     rt = Runtime(extensions={"ovr": override_handler, "bad_idx": bad_index})
-    with pytest.raises(WiringError, match="child_pipe='single'"):
+    with pytest.raises(FlowDefinitionError, match="child_pipe='single'"):
         await rt.arun(
             void_producer
-            >> ext(
+            >> custom_step(
                 "ovr",
                 "v_ovr",
                 config={"override": 123},
@@ -740,10 +752,10 @@ async def test_extension_inherit_override_and_child_index_guards() -> None:
                 child_pipe="inherit",
             )
         )
-    with pytest.raises(WiringError, match="child_pipe='single'"):
+    with pytest.raises(FlowDefinitionError, match="child_pipe='single'"):
         await rt.arun(
-            par(seed, inc)
-            >> ext(
+            parallel(seed, inc)
+            >> custom_step(
                 "ovr",
                 "p_bad",
                 config={"override": 123},
@@ -756,7 +768,10 @@ async def test_extension_inherit_override_and_child_index_guards() -> None:
     for bad_idx in (-1, 1, True, False, "0"):
         with pytest.raises(IndexError):
             await rt.arun(
-                seed >> ext("bad_idx", "bi", config={"idx": bad_idx}, children=[inc]),
+                seed
+                >> custom_step(
+                    "bad_idx", "bi", config={"idx": bad_idx}, children=[inc]
+                ),
                 1,
             )
 
@@ -798,10 +813,13 @@ async def test_extension_repeated_eval_child_paths_and_active_error() -> None:
 
     rt = Runtime(
         extensions={"poll": poll_handler, "err_ext": inspect_err},
-        middlewares=default_middlewares(outer=[RecordPathMW()]),
+        middlewares=default_middlewares(before_retry=[RecordPathMW()]),
     )
-    child_flow = inc >> combine_refs(inner_ref=inc.out, outer_ref=seed.out)
-    assert await rt.arun(seed >> ext("poll", "retry3", children=[child_flow]), 1) == 29
+    child_flow = inc >> combine_refs(inner_ref=inc.output, outer_ref=seed.output)
+    assert (
+        await rt.arun(seed >> custom_step("poll", "retry3", children=[child_flow]), 1)
+        == 29
+    )
     assert ext_paths == [
         "/s0/@seed",
         "/s1/x[poll:retry3]/c0/s0/@inc",
@@ -821,9 +839,9 @@ async def test_extension_repeated_eval_child_paths_and_active_error() -> None:
         "@inc",
     )
 
-    assert await rt.arun(ext("err_ext", "outside")) == "none"
+    assert await rt.arun(custom_step("err_ext", "outside")) == "none"
     assert seen_errors[-1] is None
-    assert await rt.arun(boom | {ValueError: ext("err_ext", "inside")}, 7) == (
+    assert await rt.arun(boom | {ValueError: custom_step("err_ext", "inside")}, 7) == (
         "builtins.ValueError"
     )
     assert seen_errors[-1] is not None and seen_errors[-1].matches(ValueError)
@@ -847,13 +865,18 @@ async def test_extension_remaining_timeout_and_cancellation_symmetry() -> None:
     rt_obs = Runtime(
         extensions={"obs": inspect_timeout, "overrun": overrun_deadline_ext}
     )
-    assert await rt_obs.arun(ext("obs", "unbounded")) == "ok"
+    assert await rt_obs.arun(custom_step("obs", "unbounded")) == "ok"
     assert observed["rem"] is None and observed["cancelled"] is False
-    assert await rt_obs.aexecute(ext("obs", "bounded"), flow_timeout=5.0) == "ok"
+    assert (
+        await rt_obs.arun_with(custom_step("obs", "bounded"), flow_timeout=5.0) == "ok"
+    )
     assert observed["rem"] is not None and 0.0 < observed["rem"] <= 5.0
     assert observed["cancelled"] is False
 
-    assert await rt_obs.aexecute(ext("overrun", "ov"), flow_timeout=0.01) == "done"
+    assert (
+        await rt_obs.arun_with(custom_step("overrun", "ov"), flow_timeout=0.01)
+        == "done"
+    )
     assert observed["expired_cancelled"] is True
 
     # Flow timeout, CancelScope, task_group, and worker thread cancellation symmetry
@@ -873,12 +896,12 @@ async def test_extension_remaining_timeout_and_cancellation_symmetry() -> None:
 
     rt_shield = Runtime(extensions={"sh": shield_ext})
     with pytest.raises(FlowTimeoutError):
-        await rt_shield.aexecute(ext("sh", "ft"), flow_timeout=0.03)
+        await rt_shield.arun_with(custom_step("sh", "ft"), flow_timeout=0.03)
     assert ext_shield_states[-1] == (True, True)
 
     ext_shield_states.clear()
     with anyio.move_on_after(0.02):
-        await rt_shield.arun(ext("sh", "m"))
+        await rt_shield.arun(custom_step("sh", "m"))
     assert ext_shield_states == [(True, True)]
 
 
@@ -918,17 +941,19 @@ async def test_extension_nested_scope_cancellation_and_race_combinator() -> None
     )
     assert (
         await rt_nested.arun(
-            ext("outer_cancel", "o", children=[ext("inner_probe", "i")])
+            custom_step("outer_cancel", "o", children=[custom_step("inner_probe", "i")])
         )
         == "inner"
     )
     assert (
-        await rt_nested.arun(ext("tg_cancel", "t", children=[ext("inner_probe", "i")]))
+        await rt_nested.arun(
+            custom_step("tg_cancel", "t", children=[custom_step("inner_probe", "i")])
+        )
         == "tg-done"
     )
     assert inner_cancelled == [True, True]
     assert await anyio.to_thread.run_sync(captured_ctx[0].is_cancelled) is True
-    assert await rt_nested.arun(ext("unc", "u")) == "ok"
+    assert await rt_nested.arun(custom_step("unc", "u")) == "ok"
     assert await anyio.to_thread.run_sync(captured_ctx[-1].is_cancelled) is False
 
 
@@ -954,14 +979,14 @@ async def test_extension_race_combinator_cancels_losers() -> None:
 
     @node
     async def fast_winner() -> str:
-        winner_ctx_holder.append(current_flow())
+        winner_ctx_holder.append(current_context())
         await loser_ready.wait()
         await ext_loser_ready.wait()
         return "won"
 
     @node
     async def slow_loser() -> str:
-        ctx = current_flow()
+        ctx = current_context()
         loser_ready.set()
         try:
             await anyio.sleep(5.0)
@@ -977,7 +1002,11 @@ async def test_extension_race_combinator_cancels_losers() -> None:
     rt_race = Runtime(extensions={"race": _race_handler, "slow_ext": slow_ext_loser})
     assert (
         await rt_race.arun(
-            ext("race", "r", children=[fast_winner, slow_loser, ext("slow_ext", "se")])
+            custom_step(
+                "race",
+                "r",
+                children=[fast_winner, slow_loser, custom_step("slow_ext", "se")],
+            )
         )
         == "won"
     )
@@ -991,7 +1020,7 @@ def test_dynamic_subflow_digest_continuity() -> None:
 
     class RecordCallMW:
         async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
-            recorded.append((call.step_path, call.topology_digest))
+            recorded.append((call.step_path, call.structure_hash))
             return await call_next(call)
 
     @node
@@ -1010,10 +1039,10 @@ def test_dynamic_subflow_digest_continuity() -> None:
     def plan(x: int) -> Flow[int]:
         return leaf(x)
 
-    sub_static_digest = leaf(0).compile().topology_digest
+    sub_static_digest = leaf(0).compile().structure_hash
     flow_a = (prefix_a >> plan).compile()
     flow_b = (prefix_b >> plan).compile()
-    rt_sub = Runtime(middlewares=default_middlewares(outer=[RecordCallMW()]))
+    rt_sub = Runtime(middlewares=default_middlewares(before_retry=[RecordCallMW()]))
 
     assert rt_sub.run(flow_a, 3) == 8
     run_a_records = list(recorded)
@@ -1025,12 +1054,12 @@ def test_dynamic_subflow_digest_continuity() -> None:
     run_b_records = list(recorded)
 
     assert run_a_records == run_a_repeat
-    assert run_a_records[1] == ("/s1/@plan", flow_a.topology_digest)
+    assert run_a_records[1] == ("/s1/@plan", flow_a.structure_hash)
     assert run_a_records[2][0] == "/s1/@plan/$sub/@leaf"
-    assert run_a_records[2][1] != flow_a.topology_digest
+    assert run_a_records[2][1] != flow_a.structure_hash
     assert run_a_records[2][1] != sub_static_digest
     assert run_a_records[2][1] != run_b_records[2][1]
-    assert leaf(0).compile().topology_digest == sub_static_digest
+    assert leaf(0).compile().structure_hash == sub_static_digest
 
 
 async def test_tier1_flow_runner_composition_tracing_and_isolation_guards() -> None:
@@ -1047,12 +1076,12 @@ async def test_tier1_flow_runner_composition_tracing_and_isolation_guards() -> N
             self,
             compiled: CompiledFlow,
             args: tuple[Any, ...] = (),
-            kwargs: Mapping[str, Any] = EMPTY_MAP,
+            kwargs: Mapping[str, Any] = EMPTY_MAPPING,
             **opts: Any,
         ) -> Any:
             self.runs += 1
             seen_wrapper_opts.append((opts.get("run_id"), opts.get("flow_name")))
-            flow_events.append(f"start:{compiled.topology_digest[:8]}")
+            flow_events.append(f"start:{compiled.structure_hash[:8]}")
             try:
                 res = await self._inner.arun(compiled, args, kwargs, **opts)
             except BaseException as exc:
@@ -1063,13 +1092,13 @@ async def test_tier1_flow_runner_composition_tracing_and_isolation_guards() -> N
 
     @node
     def add_offset(x: int) -> int:
-        ctx = current_flow()
+        ctx = current_context()
         seen_node_ctx.append((ctx.run_id, ctx.name))
         return x + ctx.resource("offset")
 
     @node
     def inc(x: int) -> int:
-        ctx = current_flow()
+        ctx = current_context()
         seen_node_ctx.append((ctx.run_id, ctx.name))
         return x + 1
 
@@ -1081,8 +1110,8 @@ async def test_tier1_flow_runner_composition_tracing_and_isolation_guards() -> N
     rt = Runtime(runner=wrapped)
     assert rt.default_executor is None
     assert rt.middlewares == ()
-    assert rt.resources == EMPTY_MAP
-    assert rt.extensions == EMPTY_MAP
+    assert rt.resources == EMPTY_MAPPING
+    assert rt.extensions == EMPTY_MAPPING
     assert rt.executors == ()
     assert rt.concurrency is None
     assert rt.strict_tags is False
@@ -1095,7 +1124,7 @@ async def test_tier1_flow_runner_composition_tracing_and_isolation_guards() -> N
     assert wrap_flow_name == "add_offset"
     assert seen_node_ctx[-1] == (wrap_run_id, wrap_flow_name)
 
-    assert await rt.arun(named("custom_alias", add_offset), 1) == 101
+    assert await rt.arun(alias("custom_alias", add_offset), 1) == 101
     assert seen_wrapper_opts[-1][1] == "custom_alias"
     assert seen_node_ctx[-1] == seen_wrapper_opts[-1]
 
@@ -1121,12 +1150,14 @@ async def test_tier1_flow_runner_composition_tracing_and_isolation_guards() -> N
     async def async_reenter(x: int) -> int:
         return await rt.arun(add_offset, x)
 
-    with pytest.raises(WiringError, match="Cannot re-enter bounded Runtime"):
+    with pytest.raises(FlowDefinitionError, match="Cannot re-enter bounded Runtime"):
         await rt.arun(async_reenter, 1)
-    with pytest.raises(WiringError, match="Cannot combine custom FlowRunner"):
+    with pytest.raises(FlowDefinitionError, match="Cannot combine custom FlowRunner"):
         Runtime(runner=wrapped, resources={"offset": 1})
-    with pytest.raises(WiringError, match="Cannot override LocalRunner options"):
-        rt.with_(resources={"offset": 2})
+    with pytest.raises(
+        FlowDefinitionError, match="Cannot override LocalRunner options"
+    ):
+        rt.override(resources={"offset": 2})
 
 
 async def test_node_call_remaining_timeout_inside_timeout_middleware() -> None:
@@ -1142,7 +1173,7 @@ async def test_node_call_remaining_timeout_inside_timeout_middleware() -> None:
         return x + 1
 
     rt = Runtime(middlewares=[TimeoutMiddleware(), ProbeInsideTimeoutMW()])
-    assert await rt.aexecute(fast, args=(4,), flow_timeout=5.0) == 5
+    assert await rt.arun_with(fast, args=(4,), flow_timeout=5.0) == 5
     rem, cancelled = seen_inside[0]
     assert rem is not None and 0.0 < rem <= 2.0
     assert cancelled is False
@@ -1175,33 +1206,33 @@ class _CancelProbeMW:
                 )
 
 
-@pytest.mark.parametrize("timeout_s", [None, 5.0])
+@pytest.mark.parametrize("timeout_seconds", [None, 5.0])
 async def test_middlewares_observe_cancellation_across_scopes(
-    timeout_s: float | None,
+    timeout_seconds: float | None,
 ) -> None:
     outer_seen: list[tuple[str, bool, bool]] = []
     attempt_seen: list[tuple[str, int, bool, bool]] = []
     rt = Runtime(
         middlewares=default_middlewares(
-            outer=[_CancelProbeMW("outer", outer_seen, attempt_seen)],
-            attempt=[_CancelProbeMW("attempt", outer_seen, attempt_seen)],
+            before_retry=[_CancelProbeMW("outer", outer_seen, attempt_seen)],
+            per_attempt=[_CancelProbeMW("attempt", outer_seen, attempt_seen)],
         ),
         extensions={"race": _race_handler},
     )
 
-    @node(timeout=timeout_s, name="slow_target")
+    @node(timeout=timeout_seconds, name="slow_target")
     async def slow_target() -> str:
         await anyio.sleep(5.0)
         return "never"
 
     with pytest.raises(FlowTimeoutError):
-        await rt.aexecute(slow_target, flow_timeout=0.05)
+        await rt.arun_with(slow_target, flow_timeout=0.05)
     assert outer_seen == [("slow_target", True, True)]
     assert attempt_seen == [("slow_target", 1, True, True)]
 
     started = asyncio.Event()
 
-    @node(timeout=timeout_s, name="par_slow")
+    @node(timeout=timeout_seconds, name="par_slow")
     async def par_slow() -> str:
         started.set()
         await anyio.sleep(5.0)
@@ -1215,7 +1246,7 @@ async def test_middlewares_observe_cancellation_across_scopes(
     outer_seen.clear()
     attempt_seen.clear()
     with pytest.raises(RuntimeError, match="boom"):
-        await rt.arun(par(par_slow, par_fail))
+        await rt.arun(parallel(par_slow, par_fail))
     assert ("par_slow", True, True) in outer_seen
     assert ("par_slow", 1, True, True) in attempt_seen
 
@@ -1229,7 +1260,7 @@ async def test_middlewares_observe_cancellation_across_scopes(
 
     racer_started = asyncio.Event()
 
-    @node(timeout=timeout_s, name="race_loser")
+    @node(timeout=timeout_seconds, name="race_loser")
     async def race_loser() -> str:
         racer_started.set()
         await anyio.sleep(5.0)
@@ -1243,7 +1274,8 @@ async def test_middlewares_observe_cancellation_across_scopes(
     outer_seen.clear()
     attempt_seen.clear()
     assert (
-        await rt.arun(ext("race", "first", children=(race_loser, race_winner))) == "won"
+        await rt.arun(custom_step("race", "first", children=(race_loser, race_winner)))
+        == "won"
     )
     assert ("race_loser", True, False) in outer_seen
     assert ("race_loser", 1, True, True) in attempt_seen
@@ -1271,7 +1303,7 @@ async def test_middlewares_observe_retry_isolation_and_live_timeout_budgets() ->
             )
             return await call_next(call)
 
-    @node(timeout=0.03, retry=RetryPolicy(max_attempts=2, backoff_s=0.01))
+    @node(timeout=0.03, retry=RetryPolicy(max_attempts=2, delay_seconds=0.01))
     async def timeout_then_recover() -> str:
         nonlocal retry_attempts
         retry_attempts += 1
@@ -1281,15 +1313,18 @@ async def test_middlewares_observe_retry_isolation_and_live_timeout_budgets() ->
 
     rt_budget = Runtime(
         middlewares=default_middlewares(
-            outer=[_CancelProbeMW("outer", outer_seen, attempt_seen), BudgetOuterMW()],
-            attempt=[
+            before_retry=[
+                _CancelProbeMW("outer", outer_seen, attempt_seen),
+                BudgetOuterMW(),
+            ],
+            per_attempt=[
                 _CancelProbeMW("attempt", outer_seen, attempt_seen),
                 BudgetAttemptMW(),
             ],
         )
     )
     assert (
-        await rt_budget.aexecute(timeout_then_recover, flow_timeout=0.5) == "recovered"
+        await rt_budget.arun_with(timeout_then_recover, flow_timeout=0.5) == "recovered"
     )
     assert retry_attempts == 2
     assert outer_seen == [("timeout_then_recover", False, False)]
@@ -1305,7 +1340,7 @@ async def test_middlewares_observe_retry_isolation_and_live_timeout_budgets() ->
     attempt_budgets.clear()
     flaky_calls = 0
 
-    @node(retry=RetryPolicy(max_attempts=2, backoff_s=0.02))
+    @node(retry=RetryPolicy(max_attempts=2, delay_seconds=0.02))
     async def flaky_untimed() -> str:
         nonlocal flaky_calls
         flaky_calls += 1
@@ -1313,7 +1348,7 @@ async def test_middlewares_observe_retry_isolation_and_live_timeout_budgets() ->
             raise ValueError("retry-me")
         return "ok"
 
-    assert await rt_budget.aexecute(flaky_untimed, flow_timeout=0.5) == "ok"
+    assert await rt_budget.arun_with(flaky_untimed, flow_timeout=0.5) == "ok"
     b1, b2 = outer_budgets[0]
     assert b1 is not None and b2 is not None and 0.0 < b2 < b1 <= 0.5
     a1, a2 = attempt_budgets[0][1], attempt_budgets[1][1]
@@ -1330,9 +1365,11 @@ async def test_middlewares_observe_retry_isolation_and_live_timeout_budgets() ->
     async def never_runs() -> str:
         return "never"
 
-    rt_overrun = Runtime(middlewares=default_middlewares(outer=[BusyOverrunOuterMW()]))
+    rt_overrun = Runtime(
+        middlewares=default_middlewares(before_retry=[BusyOverrunOuterMW()])
+    )
     with pytest.raises(FlowTimeoutError):
-        await rt_overrun.aexecute(never_runs, flow_timeout=0.01)
+        await rt_overrun.arun_with(never_runs, flow_timeout=0.01)
 
 
 async def test_outer_middleware_external_cancel_event_is_never_mutated() -> None:
@@ -1356,7 +1393,7 @@ async def test_outer_middleware_external_cancel_event_is_never_mutated() -> None
     async def quick_ok() -> str:
         return "ok"
 
-    rt_ext = Runtime(middlewares=default_middlewares(outer=[InjectExternalMW()]))
+    rt_ext = Runtime(middlewares=default_middlewares(before_retry=[InjectExternalMW()]))
     with anyio.move_on_after(0.02) as ext_scope:
         await rt_ext.arun(slow_timed)
     assert ext_scope.cancelled_caught is True
@@ -1376,9 +1413,9 @@ async def test_outer_middleware_external_cancel_event_is_never_mutated() -> None
     assert external_ev.is_set() is False
 
 
-@pytest.mark.parametrize("timeout_s", [1.0, None])
+@pytest.mark.parametrize("timeout_seconds", [1.0, None])
 async def test_outer_middleware_local_timeout_retry_does_not_pollute_cancel_event(
-    timeout_s: float | None,
+    timeout_seconds: float | None,
 ) -> None:
     class OuterFailAfterRetryMW:
         async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
@@ -1392,11 +1429,11 @@ async def test_outer_middleware_local_timeout_retry_does_not_pollute_cancel_even
     first_cancelled: list[tuple[bool, bool]] = []
     second_cancelled: list[bool] = []
 
-    @node(timeout=timeout_s, name="retry_target")
+    @node(timeout=timeout_seconds, name="retry_target")
     async def target() -> str:
         nonlocal attempts
         attempts += 1
-        ctx = current_flow()
+        ctx = current_context()
         if attempts == 1:
             try:
                 await anyio.sleep(5.0)
@@ -1411,16 +1448,18 @@ async def test_outer_middleware_local_timeout_retry_does_not_pollute_cancel_even
         second_cancelled.append(ctx.node.is_cancelled())
         return "ok"
 
-    rt = Runtime(middlewares=default_middlewares(outer=[OuterFailAfterRetryMW()]))
+    rt = Runtime(
+        middlewares=default_middlewares(before_retry=[OuterFailAfterRetryMW()])
+    )
     assert await rt.arun(target) == "ok"
     assert attempts == 2
     assert first_cancelled == [(True, True)]
     assert second_cancelled == [False]
 
 
-@pytest.mark.parametrize("timeout_s", [1.0, None])
+@pytest.mark.parametrize("timeout_seconds", [1.0, None])
 async def test_outer_middleware_hedging_cancel_does_not_pollute_healthy_sibling(
-    timeout_s: float | None,
+    timeout_seconds: float | None,
 ) -> None:
     slow_started = anyio.Event()
     slow_done = anyio.Event()
@@ -1455,12 +1494,12 @@ async def test_outer_middleware_hedging_cancel_does_not_pollute_healthy_sibling(
                 tg.start_soon(_cancel_slow)
             return results["healthy"]
 
-    @node(timeout=timeout_s, name="hedge_target")
+    @node(timeout=timeout_seconds, name="hedge_target")
     async def target() -> str:
         nonlocal launch_idx
         launch_idx += 1
         branch_id = launch_idx
-        ctx = current_flow()
+        ctx = current_context()
         if branch_id == 1:
             slow_started.set()
             try:
@@ -1474,7 +1513,7 @@ async def test_outer_middleware_hedging_cancel_does_not_pollute_healthy_sibling(
         healthy_cancelled.append(ctx.node.is_cancelled())
         return "healthy"
 
-    rt = Runtime(middlewares=default_middlewares(outer=[OuterHedgeMW()]))
+    rt = Runtime(middlewares=default_middlewares(before_retry=[OuterHedgeMW()]))
     assert await rt.arun(target) == "healthy"
     assert slow_cancelled == [True]
     assert healthy_cancelled == [False]
@@ -1496,7 +1535,7 @@ async def test_node_timeout_latches_attempt_cancel_without_polluting_outer() -> 
             attempt_starts.append((call.attempt, call.is_cancelled()))
             return await call_next(call)
 
-    @node(timeout=0.02, retry=RetryPolicy(max_attempts=2, backoff_s=0.0))
+    @node(timeout=0.02, retry=RetryPolicy(max_attempts=2, delay_seconds=0.0))
     async def silent_timeout_node() -> str:
         nonlocal calls
         calls += 1
@@ -1506,11 +1545,11 @@ async def test_node_timeout_latches_attempt_cancel_without_polluting_outer() -> 
 
     rt = Runtime(
         middlewares=default_middlewares(
-            outer=[
+            before_retry=[
                 _CancelProbeMW("outer", outer_seen, attempt_seen),
                 InjectExternalMW(),
             ],
-            attempt=[
+            per_attempt=[
                 _CancelProbeMW("attempt", outer_seen, attempt_seen),
                 StartProbeMW(),
             ],
@@ -1556,24 +1595,24 @@ async def test_timeout_budget_monotonic_upper_bound_and_nested_clamping() -> Non
             self._observed = observed
 
         async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
-            updated = replace(call, timeout_s=self._new_timeout)
+            updated = replace(call, timeout_seconds=self._new_timeout)
             if self._observed is not None:
                 self._observed.append(updated.remaining_timeout())
             return await call_next(updated)
 
-    # 1. Inside TimeoutMiddleware, shortening timeout_s tightens remaining_timeout()
+    # 1. Inside TimeoutMiddleware, shorter timeout_seconds tightens remaining_timeout()
     short_mw_obs: list[float | None] = []
     short_node_obs: list[float | None] = []
 
     @node(timeout=5.0)
     async def read_budget() -> str:
-        short_node_obs.append(current_flow().node.remaining_timeout())
+        short_node_obs.append(current_context().node.remaining_timeout())
         return "ok"
 
     rt_shorten = Runtime(
         middlewares=[TimeoutMiddleware(), OverrideTimeoutMW(0.05, short_mw_obs)]
     )
-    assert await rt_shorten.aexecute(read_budget, flow_timeout=10.0) == "ok"
+    assert await rt_shorten.arun_with(read_budget, flow_timeout=10.0) == "ok"
     assert short_mw_obs[0] is not None and 0.0 < short_mw_obs[0] <= 0.05
     assert short_node_obs[0] is not None and 0.0 < short_node_obs[0] <= 0.05
 
@@ -1582,7 +1621,7 @@ async def test_timeout_budget_monotonic_upper_bound_and_nested_clamping() -> Non
 
     @node(timeout=0.03)
     async def slow_nested() -> str:
-        enlarge_obs.append(current_flow().node.remaining_timeout())
+        enlarge_obs.append(current_context().node.remaining_timeout())
         await anyio.sleep(1.0)
         return "never"
 
@@ -1595,7 +1634,7 @@ async def test_timeout_budget_monotonic_upper_bound_and_nested_clamping() -> Non
     )
     start = time.monotonic()
     with pytest.raises(NodeTimeoutError) as nested_err:
-        await rt_nested_enlarge.aexecute(slow_nested, flow_timeout=5.0)
+        await rt_nested_enlarge.arun_with(slow_nested, flow_timeout=5.0)
     elapsed = time.monotonic() - start
     assert nested_err.value.node_name == "slow_nested"
     assert elapsed < 0.5
@@ -1616,20 +1655,20 @@ async def test_timeout_budget_monotonic_upper_bound_and_nested_clamping() -> Non
         return "never"
 
     with pytest.raises(NodeTimeoutError) as shrunk_err:
-        await rt_nested_shrink.aexecute(slow_shrunk, flow_timeout=5.0)
+        await rt_nested_shrink.arun_with(slow_shrunk, flow_timeout=5.0)
     assert shrunk_err.value.node_name == "slow_shrunk"
     assert shrunk_err.value.timeout_seconds == 0.02
 
-    # 4. Pre-TimeoutMiddleware may enlarge timeout_s, still capped by flow_timeout
+    # 4. Pre-TimeoutMiddleware may enlarge timeout_seconds, still capped by flow_timeout
     @node(timeout=0.01)
     async def medium_work() -> str:
         await anyio.sleep(0.04)
         return "done"
 
     rt_pre_enlarge = Runtime(
-        middlewares=default_middlewares(outer=[OverrideTimeoutMW(0.5)])
+        middlewares=default_middlewares(before_retry=[OverrideTimeoutMW(0.5)])
     )
-    assert await rt_pre_enlarge.aexecute(medium_work, flow_timeout=5.0) == "done"
+    assert await rt_pre_enlarge.arun_with(medium_work, flow_timeout=5.0) == "done"
     with pytest.raises(FlowTimeoutError) as flow_capped:
-        await rt_pre_enlarge.aexecute(medium_work, flow_timeout=0.02)
+        await rt_pre_enlarge.arun_with(medium_work, flow_timeout=0.02)
     assert flow_capped.value.node_name == "medium_work"

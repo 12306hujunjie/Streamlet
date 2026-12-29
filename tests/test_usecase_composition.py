@@ -13,30 +13,29 @@ import pytest
 from immutables import Map as FrozenMap
 
 from streamlet import (
-    Error,
+    CAUGHT_ERROR,
     ErrorRecord,
     Flow,
+    FlowDefinitionError,
     Runtime,
-    WiringError,
+    alias,
     each,
     loop,
-    named,
     node,
-    par,
+    parallel,
     route,
     safe,
 )
 from streamlet.compiler import CompiledFlow, PipeMode
-from streamlet.dsl import ext
 from streamlet.exceptions import (
     InputValidationError,
     OutputValidationError,
     RoutingError,
-    SyncAwaitableError,
+    UnexpectedAwaitableError,
 )
-from streamlet.ir import Route
-from streamlet.mermaid import render_mermaid
-from streamlet.spi import dumps, loads
+from streamlet.flow import custom_step
+from streamlet.plugins import dumps, loads
+from streamlet.steps import RouteStep
 from tests import _worker_fixtures as wf
 
 
@@ -51,7 +50,7 @@ def test_node_decorator_supports_sync_async_callable_and_staticmethod() -> None:
         tags=["io"],
         retry=2,
         timeout=5.0,
-        meta={"v": 1},
+        metadata={"v": 1},
     )
     async def async_fn(x: int) -> int:
         await asyncio.sleep(0)
@@ -96,9 +95,9 @@ def test_node_decorator_rejects_invalid_targets_and_sync_coroutines() -> None:
         async def __call__(self, x: int) -> Any:
             yield x
 
-    with pytest.raises(WiringError, match="functools.partial"):
+    with pytest.raises(FlowDefinitionError, match="functools.partial"):
         node(functools.partial(sync_fn.fn, 1))
-    with pytest.raises(WiringError, match="expects a callable"):
+    with pytest.raises(FlowDefinitionError, match="expects a callable"):
         node(123)  # type: ignore[call-overload]
     for bad_gen in (
         gen,
@@ -107,11 +106,15 @@ def test_node_decorator_rejects_invalid_targets_and_sync_coroutines() -> None:
         AsyncGenCallable(),
         staticmethod(gen),
     ):
-        with pytest.raises(WiringError, match="generator"):
+        with pytest.raises(FlowDefinitionError, match="generator"):
             node(bad_gen)
-    with pytest.raises(WiringError, match="cannot wrap an existing Flow or Node"):
+    with pytest.raises(
+        FlowDefinitionError, match="cannot wrap an existing Flow or Node"
+    ):
         node(sync_fn)
-    with pytest.raises(WiringError, match="cannot wrap an existing Flow or Node"):
+    with pytest.raises(
+        FlowDefinitionError, match="cannot wrap an existing Flow or Node"
+    ):
         node(sync_fn >> sync_fn)
 
     @node
@@ -121,13 +124,13 @@ def test_node_decorator_rejects_invalid_targets_and_sync_coroutines() -> None:
 
         return _coro()
 
-    with pytest.raises(SyncAwaitableError):
+    with pytest.raises(UnexpectedAwaitableError):
         bad_sync.run()
 
 
 @pytest.mark.parametrize("builtin_fn", [int, str, range, dict, getattr, next])
 def test_node_decorator_rejects_uninspectable_builtins(builtin_fn: object) -> None:
-    with pytest.raises(WiringError) as dec_exc:
+    with pytest.raises(FlowDefinitionError) as dec_exc:
         node(builtin_fn)  # type: ignore[call-overload]
     assert dec_exc.value.node_name == builtin_fn.__name__  # type: ignore[attr-defined]
 
@@ -160,24 +163,24 @@ def test_dsl_operators_coercion_errors_and_binding() -> None:
     assert has_self_param(self="ok").run() == "self=ok"
 
     bound = add(b=5)
-    assert (bound >> zero >> combine(prev=bound.out)).run(3) == "discarded-ok:8"
+    assert (bound >> zero >> combine(prev=bound.output)).run(3) == "discarded-ok:8"
 
-    with pytest.raises(WiringError, match="Duplicate entry keyword"):
+    with pytest.raises(FlowDefinitionError, match="Duplicate entry keyword"):
         add(a=1).run(a=2, b=3)
-    with pytest.raises(WiringError):
+    with pytest.raises(FlowDefinitionError):
         _ = inc >> []
-    with pytest.raises(WiringError):
+    with pytest.raises(FlowDefinitionError):
         _ = inc >> [..., ...]
-    with pytest.raises(WiringError):
+    with pytest.raises(FlowDefinitionError):
         _ = inc >> [inc, inc, ...]
-    with pytest.raises(WiringError):
+    with pytest.raises(FlowDefinitionError):
         _ = inc >> 123  # type: ignore[operator]
-    with pytest.raises(WiringError):
+    with pytest.raises(FlowDefinitionError):
         _ = inc | {(): inc}
-    with pytest.raises(WiringError):
+    with pytest.raises(FlowDefinitionError):
         _ = inc * 0
-    with pytest.raises(WiringError):
-        par()
+    with pytest.raises(FlowDefinitionError):
+        parallel()
 
 
 def test_flow_and_node_immutability_serialization_and_unhashable_meta() -> None:
@@ -190,12 +193,12 @@ def test_flow_and_node_immutability_serialization_and_unhashable_meta() -> None:
         def __eq__(self, other: object) -> bool:
             return isinstance(other, UnhashableBox) and self.v == other.v
 
-    @node(meta={"box": UnhashableBox(1)})
+    @node(metadata={"box": UnhashableBox(1)})
     def meta_node(x: int) -> int:
         return x + 1
 
-    ext_flow = ext("k", "e", config={"box": UnhashableBox(1)})
-    as_flow = Flow(meta_node.expr)
+    ext_flow = custom_step("k", "e", config={"box": UnhashableBox(1)})
+    as_flow = Flow(meta_node.step)
     assert meta_node == as_flow
     assert hash(meta_node) == hash(as_flow)
 
@@ -203,12 +206,12 @@ def test_flow_and_node_immutability_serialization_and_unhashable_meta() -> None:
     compiled = composed.compile()
     assert {composed, meta_node, compiled} == {composed, meta_node, compiled}
 
-    flow_obj = Flow(wf.double_value.expr)
+    flow_obj = Flow(wf.double_value.step)
     for target in (flow_obj, wf.double_value):
         with pytest.raises(AttributeError, match="immutable"):
-            target.expr = wf.double_value.expr  # type: ignore[misc]
+            target.step = wf.double_value.step  # type: ignore[misc]
         with pytest.raises(AttributeError, match="immutable"):
-            del target.expr  # type: ignore[misc]
+            del target.step  # type: ignore[misc]
         for clone in (
             copy.copy,
             copy.deepcopy,
@@ -237,9 +240,9 @@ def test_route_combinator_bool_int_distinction_and_default_handling() -> None:
     flow_tuple_bool = identity >> {(True, "a"): emit("true"), ...: emit("default")}
     flow_tuple_int = identity >> {(1, "a"): emit("one"), ...: emit("default")}
     flow_tuple_both = identity >> Flow(
-        Route(
-            branches=(((True, "a"), emit("true").expr), ((1, "a"), emit("one").expr)),
-            default=emit("default").expr,
+        RouteStep(
+            branches=(((True, "a"), emit("true").step), ((1, "a"), emit("one").step)),
+            default=emit("default").step,
         )
     )
     assert rt.run(flow_int, 1) == "one"
@@ -262,16 +265,15 @@ def test_route_combinator_bool_int_distinction_and_default_handling() -> None:
     assert route({1: emit("one"), ...: emit("other")}).run(True) == "other"
     assert route({}, default=emit("only-def")).run("anything") == "only-def"
 
-    strict_route = named("router", route({"vip": emit("VIP")}))
+    strict_route = alias("router", route({"vip": emit("VIP")}))
     assert strict_route.run("vip") == "VIP"
     assert loop(route({"go": emit("go")}), max_steps=2).run("go") == "go"
     with pytest.raises(RoutingError, match="no branch matching") as route_err:
         (identity >> {"a": emit("A")}).run("z")
     assert route_err.value.step_path == "/s1/$route"
-    assert (strict_route | {RoutingError: on_route_err(err=Error)}).run(
+    assert (strict_route | {RoutingError: on_route_err(err=CAUGHT_ERROR)}).run(
         "guest"
     ) == "missed:guest:True"
-    assert "route" in strict_route.to_mermaid()
     assert strict_route.compile()
 
 
@@ -281,13 +283,13 @@ def test_route_combinator_rejects_invalid_definitions() -> None:
         return label
 
     with pytest.raises(
-        WiringError,
+        FlowDefinitionError,
         match=r"Cannot specify both '\.\.\.' branch and default= in route\(\)",
     ):
         route({"a": emit("A"), ...: emit("E")}, default=emit("D"))
-    with pytest.raises(WiringError, match="at least one branch or a default"):
+    with pytest.raises(FlowDefinitionError, match="at least one branch or a default"):
         route({})
-    with pytest.raises(WiringError, match="expects a Mapping"):
+    with pytest.raises(FlowDefinitionError, match="expects a Mapping"):
         route(123)  # type: ignore[arg-type]
 
 
@@ -304,24 +306,23 @@ def test_each_combinator_composition_empty_and_input_validation() -> None:
     def fallback_zero(_val: Any) -> int:
         return 0
 
-    mapped = named("mapped", each(inc, concurrency=2))
+    mapped = alias("mapped", each(inc, concurrency=2))
     assert (mapped >> sum_list).run([1, 2, 3]) == 9
     assert each(inc).run([]) == []
     assert loop(each(inc), max_steps=2).run([1, 2]) == [3, 4]
     assert each([inc, inc]).run([1, 2]) == [(2, 2), (3, 3)]
     assert (each(inc) | fallback_zero).run("not-a-list") == 0
-    assert "map [...]" in each(inc).to_mermaid()
     assert each(inc, concurrency=2).compile()
 
     for invalid in (None, "abc", b"bytes", bytearray(b"x"), {"a": 1}, 42):
         with pytest.raises(InputValidationError, match="iterable"):
             each(inc).run(invalid)
 
-    with pytest.raises(WiringError, match="expects exactly 1 positional"):
+    with pytest.raises(FlowDefinitionError, match="expects exactly 1 positional"):
         each(inc).run(1, 2)
-    with pytest.raises(WiringError, match="concurrency"):
+    with pytest.raises(FlowDefinitionError, match="concurrency"):
         each(inc, concurrency=0)
-    with pytest.raises(WiringError, match="concurrency"):
+    with pytest.raises(FlowDefinitionError, match="concurrency"):
         each(inc, concurrency=True)
 
 
@@ -363,7 +364,7 @@ async def test_loop_until_max_steps_void_and_nested_repeat_wiring() -> None:
 
     runs = 0
 
-    @node(void=True)
+    @node(discard_output=True)
     def tick() -> None:
         nonlocal runs
         runs += 1
@@ -380,14 +381,16 @@ async def test_loop_until_max_steps_void_and_nested_repeat_wiring() -> None:
     rt = Runtime(extensions={"probe": probe})
     assert (
         await rt.arun(
-            loop(tick, until=lambda _v: True, max_steps=3) >> ext("probe", "early")
+            loop(tick, until=lambda _v: True, max_steps=3)
+            >> custom_step("probe", "early")
         )
         == "probed"
     )
     assert probed[-1] == (False, None)
     assert (
         await rt.arun(
-            loop(tick, until=lambda _v: False, max_steps=2) >> ext("probe", "full")
+            loop(tick, until=lambda _v: False, max_steps=2)
+            >> custom_step("probe", "full")
         )
         == "probed"
     )
@@ -411,7 +414,7 @@ def test_lexical_out_scoping_reuse_ambiguity_and_void_rejections() -> None:
     def fail_then(x: int) -> int:
         raise ValueError(str(x))
 
-    @node(void=True)
+    @node(discard_output=True)
     def void_fn(x: int = 0) -> None:
         del x
 
@@ -419,52 +422,52 @@ def test_lexical_out_scoping_reuse_ambiguity_and_void_rejections() -> None:
     def consumer(x: Any = None) -> Any:
         return x
 
-    sub = add_one >> join_ref(ref=add_one.out)
+    sub = add_one >> join_ref(ref=add_one.output)
     rt = Runtime()
 
     route_flow = choose >> {"x": sub(1), "y": sub(2)}
     assert rt.run(route_flow, "x") == 22
     assert rt.run(route_flow, "y") == 33
-    assert rt.run(par(sub, sub), 3) == (44, 44)
+    assert rt.run(parallel(sub, sub), 3) == (44, 44)
     assert rt.run(sub | add_one, 4) == 55
     assert rt.run(fail_then | sub, 4) == 55
-    assert rt.run(named("first", sub) >> named("second", sub), 1) == 253
+    assert rt.run(alias("first", sub) >> alias("second", sub), 1) == 253
 
-    with pytest.raises(WiringError, match="outside this workflow"):
-        join_ref(ref=add_one.out).compile()
-    with pytest.raises(WiringError, match="Ambiguous .out"):
+    with pytest.raises(FlowDefinitionError, match="outside this workflow"):
+        join_ref(ref=add_one.output).compile()
+    with pytest.raises(FlowDefinitionError, match="Ambiguous .output"):
         (sub >> sub).compile()
-    with pytest.raises(WiringError, match="Ambiguous .out"):
-        (par(add_one, add_one) >> join_ref(ref=add_one.out)).compile()
-    with pytest.raises(WiringError, match="outside current lexical scope"):
-        (safe(add_one) >> join_ref(ref=add_one.out)).compile()
+    with pytest.raises(FlowDefinitionError, match="Ambiguous .output"):
+        (parallel(add_one, add_one) >> join_ref(ref=add_one.output)).compile()
+    with pytest.raises(FlowDefinitionError, match="outside current lexical scope"):
+        (safe(add_one) >> join_ref(ref=add_one.output)).compile()
 
     for bad_void_expr in (
         void_fn,
         void_fn(1),
-        named("nv", void_fn),
-        named("nv_bind", void_fn(1)),
-        named("outer", named("inner", void_fn(1))),
+        alias("nv", void_fn),
+        alias("nv_bind", void_fn(1)),
+        alias("outer", alias("inner", void_fn(1))),
     ):
-        with pytest.raises(WiringError, match="void node"):
-            _ = bad_void_expr.out
+        with pytest.raises(FlowDefinitionError, match="discard_output node"):
+            _ = bad_void_expr.output
 
-    with pytest.raises(WiringError, match="pipe_out='empty'"):
-        _ = ext("k", "e", pipe_out="empty").out
-    with pytest.raises(WiringError, match="pipe_out='empty'"):
-        _ = named("ne", ext("k", "e", pipe_out="empty")).out
+    with pytest.raises(FlowDefinitionError, match="pipe_out='empty'"):
+        _ = custom_step("k", "e", pipe_out="empty").output
+    with pytest.raises(FlowDefinitionError, match="pipe_out='empty'"):
+        _ = alias("ne", custom_step("k", "e", pipe_out="empty")).output
 
     for empty_named in (
-        named("empty_seq", add_one >> void_fn),
-        named("empty_route", add_one >> {1: void_fn, 2: void_fn}),
-        named("empty_loop", loop(void_fn, max_steps=2)),
+        alias("empty_seq", add_one >> void_fn),
+        alias("empty_route", add_one >> {1: void_fn, 2: void_fn}),
+        alias("empty_loop", loop(void_fn, max_steps=2)),
         (add_one >> void_fn)(1),
     ):
-        with pytest.raises(WiringError, match="outside current lexical scope"):
-            (empty_named >> consumer(x=empty_named.out)).compile()
+        with pytest.raises(FlowDefinitionError, match="outside current lexical scope"):
+            (empty_named >> consumer(x=empty_named.output)).compile()
 
     bound_empty_seq = (add_one >> void_fn)(1)
-    assert rt.run(bound_empty_seq >> consumer(x=add_one.out)) == 2
+    assert rt.run(bound_empty_seq >> consumer(x=add_one.output)) == 2
 
 
 def test_bind_rejects_nested_output_ref_and_error_in_containers() -> None:
@@ -480,39 +483,39 @@ def test_bind_rejects_nested_output_ref_and_error_in_containers() -> None:
     def consume(val: Any) -> Any:
         return val
 
-    assert Runtime().run(step_a >> consume(val=step_a.out), 3) == 4
+    assert Runtime().run(step_a >> consume(val=step_a.output), 3) == 4
     assert isinstance(
-        Runtime().run((step_a >> step_b) | consume(val=Error), "bad"),
+        Runtime().run((step_a >> step_b) | consume(val=CAUGHT_ERROR), "bad"),
         ErrorRecord,
     )
 
     bad_payloads: list[Any] = [
-        [step_a.out, step_b.out],
-        (1, step_a.out),
-        {"bad": step_a.out},
-        {step_a.out: "k"},
-        {step_a.out},
-        frozenset({step_a.out}),
-        FrozenMap({"nested": [step_a.out]}),
-        [Error],
-        {"err": (Error,)},
-        {Error: 1},
-        frozenset({Error}),
-        FrozenMap({"err": Error}),
+        [step_a.output, step_b.output],
+        (1, step_a.output),
+        {"bad": step_a.output},
+        {step_a.output: "k"},
+        {step_a.output},
+        frozenset({step_a.output}),
+        FrozenMap({"nested": [step_a.output]}),
+        [CAUGHT_ERROR],
+        {"err": (CAUGHT_ERROR,)},
+        {CAUGHT_ERROR: 1},
+        frozenset({CAUGHT_ERROR}),
+        FrozenMap({"err": CAUGHT_ERROR}),
     ]
     for payload in bad_payloads:
-        with pytest.raises(WiringError, match="not nested inside containers"):
+        with pytest.raises(FlowDefinitionError, match="not nested inside containers"):
             consume(val=payload)
-        with pytest.raises(WiringError, match="not nested inside containers"):
+        with pytest.raises(FlowDefinitionError, match="not nested inside containers"):
             consume(payload)
 
     cyclic: list[Any] = []
     cyclic.append(cyclic)
-    assert consume(val=cyclic).expr is not None
+    assert consume(val=cyclic).step is not None
 
 
 def test_void_node_and_empty_ext_produce_empty_pipe() -> None:
-    @node(void=True)
+    @node(discard_output=True)
     def void_branch() -> str:
         return "ignored"
 
@@ -528,9 +531,14 @@ def test_void_node_and_empty_ext_produce_empty_pipe() -> None:
     rt = Runtime(extensions={"probe": probe, "empty": empty_ext})
     assert rt.run(void_branch) is None
     assert rt.run(safe(void_branch)).unwrap() is None
-    assert rt.run(void_branch >> ext("probe", "p1")) == "ok"
+    assert rt.run(void_branch >> custom_step("probe", "p1")) == "ok"
     assert probed[-1] == (False, None)
-    assert rt.run(ext("empty", "e1", pipe_out="empty") >> ext("probe", "p2")) == "ok"
+    assert (
+        rt.run(
+            custom_step("empty", "e1", pipe_out="empty") >> custom_step("probe", "p2")
+        )
+        == "ok"
+    )
     assert probed[-1] == (False, None)
 
 
@@ -539,7 +547,7 @@ def test_maybe_empty_pipe_propagation_across_route_catch_and_loop() -> None:
     def pick(k: str) -> str:
         return k
 
-    @node(void=True)
+    @node(discard_output=True)
     def void_branch() -> str:
         return "ignored"
 
@@ -569,7 +577,7 @@ def test_maybe_empty_pipe_propagation_across_route_catch_and_loop() -> None:
     def varargs_consumer(*vals: str) -> tuple[str, ...]:
         return vals
 
-    @node(void=True)
+    @node(discard_output=True)
     def void_fallback(ok: bool = True) -> None:
         del ok
 
@@ -577,11 +585,11 @@ def test_maybe_empty_pipe_propagation_across_route_catch_and_loop() -> None:
     mixed_route = pick >> {"v": void_branch, "r": real_branch}
     mixed_catch = fail_or_real | void_fallback
     for mixed in (mixed_route, mixed_catch):
-        with pytest.raises(WiringError, match="may be empty"):
+        with pytest.raises(FlowDefinitionError, match="may be empty"):
             (mixed >> required_consumer).compile()
-        with pytest.raises(WiringError, match="Map requires"):
+        with pytest.raises(FlowDefinitionError, match=r"each\(\) requires"):
             (mixed >> [optional_consumer, ...]).compile()
-        with pytest.raises(WiringError, match="Route requires"):
+        with pytest.raises(FlowDefinitionError, match=r"route\(\) requires"):
             (mixed >> {"real": zero_consumer}).compile()
 
         assert (
@@ -604,13 +612,13 @@ def test_maybe_empty_pipe_propagation_across_route_catch_and_loop() -> None:
     assert rt.run(mixed_catch >> optional_consumer, False) == "DEF"
     assert rt.run(mixed_catch >> optional_consumer, True) == "real"
 
-    with pytest.raises(WiringError, match="may be empty"):
+    with pytest.raises(FlowDefinitionError, match="may be empty"):
         loop(mixed_route, max_steps=2).compile()
-    with pytest.raises(WiringError, match="Map requires"):
+    with pytest.raises(FlowDefinitionError, match=r"each\(\) requires"):
         loop(
             each(optional_consumer) >> (real_branch | void_branch), max_steps=2
         ).compile()
-    with pytest.raises(WiringError, match="Route requires"):
+    with pytest.raises(FlowDefinitionError, match=r"route\(\) requires"):
         loop(route({1: void_branch, 2: real_branch}), max_steps=2).compile()
 
     @node
@@ -673,33 +681,43 @@ def test_par_strict_unpacking_preserves_optional_defaults() -> None:
         return "discarded"
 
     rt = Runtime()
-    assert PipeMode.SINGLE in (par(inc, dbl) >> summarize).compile().pipe_modes.values()
-    assert rt.run(par(inc, dbl) >> summarize, 3) == ((4, 6), "default")
-    assert rt.run(par(inc, dbl, sqr) >> summarize, 3) == ((4, 6, 9), "default")
-
-    assert PipeMode.UNPACK_PAR in (par(inc, dbl) >> merge).compile().pipe_modes.values()
-    assert rt.run(par(inc, dbl) >> merge, 3) == (4, 6, "ok")
-    with pytest.raises(WiringError, match=r"rejects Par\(3\)"):
-        (par(inc, dbl, sqr) >> merge).compile()
+    assert (
+        PipeMode.SINGLE
+        in (parallel(inc, dbl) >> summarize).compile().pipe_modes.values()
+    )
+    assert rt.run(parallel(inc, dbl) >> summarize, 3) == ((4, 6), "default")
+    assert rt.run(parallel(inc, dbl, sqr) >> summarize, 3) == ((4, 6, 9), "default")
 
     assert (
-        PipeMode.UNPACK_PAR in (par(inc, dbl) >> collect).compile().pipe_modes.values()
+        PipeMode.UNPACK_PAR
+        in (parallel(inc, dbl) >> merge).compile().pipe_modes.values()
     )
-    assert rt.run(par(inc) >> collect, 3) == (4,)
-    assert rt.run(par(inc, dbl) >> collect, 3) == (4, 6)
-    assert rt.run(par(inc, dbl, sqr) >> collect, 3) == (4, 6, 9)
+    assert rt.run(parallel(inc, dbl) >> merge, 3) == (4, 6, "ok")
+    with pytest.raises(FlowDefinitionError, match=r"rejects parallel\(3\)"):
+        (parallel(inc, dbl, sqr) >> merge).compile()
 
-    assert rt.run(par(inc, dbl) >> opt_varargs, 3) == ((4, 6), "default", ())
-    assert rt.run(par(inc, dbl) >> opt_one_varargs, 3) == ((4, 6), ())
-    assert rt.run(par(inc, dbl) >> prebound_opt_varargs("hdr"), 3) == (
+    assert (
+        PipeMode.UNPACK_PAR
+        in (parallel(inc, dbl) >> collect).compile().pipe_modes.values()
+    )
+    assert rt.run(parallel(inc) >> collect, 3) == (4,)
+    assert rt.run(parallel(inc, dbl) >> collect, 3) == (4, 6)
+    assert rt.run(parallel(inc, dbl, sqr) >> collect, 3) == (4, 6, 9)
+
+    assert rt.run(parallel(inc, dbl) >> opt_varargs, 3) == ((4, 6), "default", ())
+    assert rt.run(parallel(inc, dbl) >> opt_one_varargs, 3) == ((4, 6), ())
+    assert rt.run(parallel(inc, dbl) >> prebound_opt_varargs("hdr"), 3) == (
         "hdr",
         (4, 6),
         "default",
         (),
     )
-    assert rt.run(par(inc, dbl) >> first_and_rest, 3) == ((4, 6), ())
-    assert PipeMode.DISCARD in (par(inc, dbl) >> zero_arg).compile().pipe_modes.values()
-    assert rt.run(par(inc, dbl) >> zero_arg, 3) == "discarded"
+    assert rt.run(parallel(inc, dbl) >> first_and_rest, 3) == ((4, 6), ())
+    assert (
+        PipeMode.DISCARD
+        in (parallel(inc, dbl) >> zero_arg).compile().pipe_modes.values()
+    )
+    assert rt.run(parallel(inc, dbl) >> zero_arg, 3) == "discarded"
 
 
 def test_route_and_catch_par_arity_merging() -> None:
@@ -735,25 +753,27 @@ def test_route_and_catch_par_arity_merging() -> None:
 
     rt = Runtime()
     same_par_route = (
-        pick >> {"a": par(inc, dbl), "b": par(dbl, inc)} >> merge_two
+        pick >> {"a": parallel(inc, dbl), "b": parallel(dbl, inc)} >> merge_two
     ).compile()
     assert PipeMode.UNPACK_PAR in same_par_route.pipe_modes.values()
     assert rt.run(same_par_route, "a") == 22
     assert rt.run(same_par_route, "b") == 22
 
-    hetero_route = pick >> {"a": par(inc, dbl), "b": par(inc, dbl, sqr)}
-    with pytest.raises(WiringError, match="single pipe"):
+    hetero_route = pick >> {"a": parallel(inc, dbl), "b": parallel(inc, dbl, sqr)}
+    with pytest.raises(FlowDefinitionError, match="single pipe"):
         (hetero_route >> merge_two).compile()
     assert rt.run(hetero_route >> accept_tuple, "a") == (2, 2)
     assert rt.run(hetero_route >> accept_tuple, "b") == (2, 2, 1)
 
-    same_par_catch = ((par(maybe_fail, dbl) | par(dbl, inc)) >> merge_two).compile()
+    same_par_catch = (
+        (parallel(maybe_fail, dbl) | parallel(dbl, inc)) >> merge_two
+    ).compile()
     assert PipeMode.UNPACK_PAR in same_par_catch.pipe_modes.values()
     assert rt.run(same_par_catch, 2) == 24
     assert rt.run(same_par_catch, -1) == -20
 
-    hetero_catch = par(maybe_fail, dbl) | par(inc, dbl, sqr)
-    with pytest.raises(WiringError, match="single pipe"):
+    hetero_catch = parallel(maybe_fail, dbl) | parallel(inc, dbl, sqr)
+    with pytest.raises(FlowDefinitionError, match="single pipe"):
         (hetero_catch >> merge_two).compile()
     assert rt.run(hetero_catch >> accept_tuple, -1) == (0, -2, 1)
 
@@ -826,11 +846,11 @@ def test_entry_catch_and_loop_discard_zero_or_optional_kw_handlers() -> None:
     rt = Runtime()
     assert rt.run(fail | fb_zero, 5) == "zero"
     assert rt.run(fail | fb_zero | fb_backup, 5) == "zero"
-    assert rt.run(fail | fb_err(err=Error), 5) == "default:boom:5"
-    assert rt.run(fail | fb_err(err=Error), x=5) == "default:boom:5"
-    assert rt.run(fail_err_kw | fb_err(err=Error), err=5) == "default:boom-kw:5"
-    assert rt.run(fail | fb_err_kwonly(err=Error), 5) == "kwonly:boom:5"
-    assert rt.run(fail | fb_err_posonly(Error), 5) == "posonly:boom:5"
+    assert rt.run(fail | fb_err(err=CAUGHT_ERROR), 5) == "default:boom:5"
+    assert rt.run(fail | fb_err(err=CAUGHT_ERROR), x=5) == "default:boom:5"
+    assert rt.run(fail_err_kw | fb_err(err=CAUGHT_ERROR), err=5) == "default:boom-kw:5"
+    assert rt.run(fail | fb_err_kwonly(err=CAUGHT_ERROR), 5) == "kwonly:boom:5"
+    assert rt.run(fail | fb_err_posonly(CAUGHT_ERROR), 5) == "posonly:boom:5"
     assert rt.run(fail | health, 5) == "ok"
     assert rt.run(fail | fb_ab(a=1), 5) == (1, 0)
     assert rt.run(loop(fail | fb_zero, max_steps=3), 1) == "zero"
@@ -864,12 +884,12 @@ def test_entry_par_discards_args_while_direct_and_safe_reject_extra_args() -> No
         return (a, b)
 
     rt = Runtime()
-    par_flow = par(inc, fb_zero)
+    par_flow = parallel(inc, fb_zero)
     assert PipeMode.DISCARD in par_flow.compile().pipe_modes.values()
     assert rt.run(par_flow, 5) == (6, "zero")
-    assert rt.run(par(inc, fb_zero >> fmt), 5) == (6, "[zero]")
-    assert rt.run(par(inc, health), 5) == (6, "ok")
-    assert rt.run(par(inc, fb_ab(a=1)), 5) == (6, (1, 0))
+    assert rt.run(parallel(inc, fb_zero >> fmt), 5) == (6, "[zero]")
+    assert rt.run(parallel(inc, health), 5) == (6, "ok")
+    assert rt.run(parallel(inc, fb_ab(a=1)), 5) == (6, (1, 0))
 
     with pytest.raises(InputValidationError, match="Binding failed"):
         rt.run(fb_zero, 5)
@@ -899,14 +919,14 @@ def test_positional_only_with_var_kwargs_wiring() -> None:
 
     rt = Runtime()
     assert rt.run(inc >> posonly_kw(x=99), 1) == (2, {"x": 99})
-    assert rt.run(par(inc, inc) >> posonly_pair_kw(x=99), 1) == (2, 2, {"x": 99})
-    with pytest.raises(WiringError, match="Invalid binding"):
+    assert rt.run(parallel(inc, inc) >> posonly_pair_kw(x=99), 1) == (2, 2, {"x": 99})
+    with pytest.raises(FlowDefinitionError, match="Invalid binding"):
         (inc >> posonly_no_kw(x=99)).compile()
 
 
 @dataclass
 class _DomainQuery:
-    expr: Any
+    step: Any
     label: str = "q"
 
 
@@ -928,7 +948,7 @@ def test_dynamic_subflow_recursion_guard_and_no_duck_typing_hijack() -> None:
         infinite_subflow.run(0)
 
     compiled = leaf.compile()
-    query = _DomainQuery(expr=leaf.expr)
+    query = _DomainQuery(step=leaf.step)
 
     @node
     def return_compiled() -> CompiledFlow:
@@ -947,10 +967,10 @@ def test_dynamic_subflow_recursion_guard_and_no_duck_typing_hijack() -> None:
     assert rt.run(return_query) is query
     with pytest.raises(OutputValidationError):
         rt.run(return_query_bad_type)
-    with pytest.raises(WiringError, match="Expected Flow/CompiledFlow/Expr"):
+    with pytest.raises(
+        FlowDefinitionError, match="Expected Flow/CompiledFlow/FlowStep"
+    ):
         rt.run(query)  # type: ignore[arg-type]
-    with pytest.raises(WiringError, match="Expected Flow/CompiledFlow/Expr"):
-        render_mermaid(query)
 
 
 def test_compiler_static_wiring_guards_and_compiled_metadata() -> None:
@@ -966,7 +986,7 @@ def test_compiler_static_wiring_guards_and_compiled_metadata() -> None:
     def zero_arg() -> int:
         return 1
 
-    @node(void=True)
+    @node(discard_output=True)
     def void_step(x: int) -> None:
         del x
 
@@ -987,44 +1007,44 @@ def test_compiler_static_wiring_guards_and_compiled_metadata() -> None:
     assert isinstance(compiled_tagged.node_specs, FrozenMap)
     assert isinstance(compiled_tagged.pipe_modes, FrozenMap)
 
-    with pytest.raises(WiringError, match="kwonly"):
+    with pytest.raises(FlowDefinitionError, match="keyword-only"):
         (one_arg >> need_kw).compile()
-    with pytest.raises(WiringError, match="blocked by kwarg"):
+    with pytest.raises(FlowDefinitionError, match="blocked by kwarg"):
         (one_arg >> two_pos(a=1)).compile()
-    with pytest.raises(WiringError, match="Invalid binding"):
+    with pytest.raises(FlowDefinitionError, match="Invalid binding"):
         one_arg(unknown_kw=1).compile()
-    with pytest.raises(WiringError, match="Duplicate keyword"):
+    with pytest.raises(FlowDefinitionError, match="Duplicate keyword"):
         two_pos(a=1)(a=2).compile()
-    with pytest.raises(WiringError, match="empty pipe"):
+    with pytest.raises(FlowDefinitionError, match="empty pipe"):
         (void_step >> one_arg).compile()
-    with pytest.raises(WiringError, match="Map requires"):
+    with pytest.raises(FlowDefinitionError, match=r"each\(\) requires"):
         (void_step >> [one_arg, ...]).compile()
-    with pytest.raises(WiringError, match="Route requires"):
+    with pytest.raises(FlowDefinitionError, match=r"route\(\) requires"):
         (void_step >> {1: one_arg}).compile()
-    with pytest.raises(WiringError, match="Bind cannot bind"):
+    with pytest.raises(FlowDefinitionError, match="Cannot bind arguments"):
         each(one_arg)(1).compile()
-    with pytest.raises(WiringError, match="Bind cannot bind"):
+    with pytest.raises(FlowDefinitionError, match="Cannot bind arguments"):
         (one_arg | zero_arg)(10).compile()
-    with pytest.raises(WiringError, match="Bind cannot bind"):
+    with pytest.raises(FlowDefinitionError, match="Cannot bind arguments"):
         (one_arg >> (one_arg | zero_arg)(10)).compile()
-    with pytest.raises(WiringError, match="rejects Par"):
+    with pytest.raises(FlowDefinitionError, match="rejects parallel"):
         ([one_arg, one_arg] >> three_args).compile()
-    with pytest.raises(WiringError, match="single pipe"):
+    with pytest.raises(FlowDefinitionError, match="single pipe"):
         (one_arg >> two_pos).compile()
-    with pytest.raises(WiringError, match="Error sentinel"):
-        one_arg(Error).compile()
+    with pytest.raises(FlowDefinitionError, match="CAUGHT_ERROR"):
+        one_arg(CAUGHT_ERROR).compile()
 
     assert loop(two_pos(b=1), max_steps=2).compile().loop_repeat_modes
     assert loop([one_arg, one_arg] >> accept_tuple, max_steps=2).compile()
     assert loop(one_arg | {ValueError: one_arg, ...: one_arg}, max_steps=2).compile()
     assert loop(one_arg | {ValueError: one_arg}, max_steps=2).compile()
     assert loop(safe(one_arg) >> zero_arg, max_steps=2).compile()
-    assert loop(named("alias", one_arg), max_steps=2).compile()
-    assert loop(ext("k", "e", children=[one_arg]), max_steps=2).compile()
+    assert loop(alias("alias", one_arg), max_steps=2).compile()
+    assert loop(custom_step("k", "e", children=[one_arg]), max_steps=2).compile()
     assert loop(
-        ext("k", "e", children=[zero_arg], child_pipe="empty"), max_steps=2
+        custom_step("k", "e", children=[zero_arg], child_pipe="empty"), max_steps=2
     ).compile()
-    with pytest.raises(WiringError, match="Map requires"):
+    with pytest.raises(FlowDefinitionError, match=r"each\(\) requires"):
         loop([one_arg, ...] >> void_step, max_steps=2).compile()
 
     @node(id="same.id", name="a")
@@ -1036,5 +1056,5 @@ def test_compiler_static_wiring_guards_and_compiled_metadata() -> None:
         return x
 
     assert (d1 >> d1).compile()
-    with pytest.raises(WiringError, match="pass explicit id= to @node"):
+    with pytest.raises(FlowDefinitionError, match="pass explicit id= to @node"):
         (d1 >> d2).compile()

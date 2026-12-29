@@ -1,4 +1,4 @@
-"""User usecase tests: Mermaid visualization, serialization, and spawn workers."""
+"""User usecase tests: serialization, structure hashes, and spawn workers."""
 
 from __future__ import annotations
 
@@ -18,134 +18,40 @@ from typing import Any
 import pytest
 
 from streamlet import (
-    Error,
+    CAUGHT_ERROR,
     ErrorRecord,
+    FlowDefinitionError,
+    InputValidationError,
+    OutputValidationError,
+    RoutingError,
     Runtime,
     StreamletError,
-    WiringError,
-    loop,
-    named,
     node,
-    par,
-    safe,
+    parallel,
 )
-from streamlet.dsl import ext
 from streamlet.exceptions import (
     FlowControlSignal,
     FlowTimeoutError,
-    InputValidationError,
     NodeTimeoutError,
-    OutputValidationError,
     RetryExhaustedError,
-    RoutingError,
-    SyncAwaitableError,
+    UnexpectedAwaitableError,
 )
-from streamlet.ir import EMPTY_MAP, Bind, ExtExpr, Route, topology_digest
-from streamlet.mermaid import MermaidCompiler, render_mermaid
-from streamlet.spi import FlowContext, NodeCall, NodeContext, dumps, loads
+from streamlet.plugins import FlowContext, NodeCall, NodeContext, dumps, loads
+from streamlet.steps import (
+    EMPTY_MAPPING,
+    BoundStep,
+    CustomStep,
+    RouteStep,
+    structure_hash,
+)
 from tests import _worker_fixtures as wf
-
-
-def test_mermaid_renders_all_11_ast_nodes_and_validates_direction() -> None:
-    @node(tags="gpu", void=True)
-    def leaf_a() -> None:
-        return None
-
-    @node
-    def leaf_b(x: int = 1) -> int:
-        return x
-
-    @node
-    def route_k(x: int) -> int:
-        return x
-
-    flow = (
-        named("grp", route_k(1))
-        >> par(leaf_b, safe(leaf_b))
-        >> {
-            1: loop(leaf_b, max_steps=2),
-            ...: (leaf_b | {(ValueError, KeyError): leaf_a, ...: leaf_b}),
-        }
-    )
-    mmd = MermaidCompiler(direction="TD").compile(flow.compile())
-    assert mmd.startswith("flowchart TD")
-    assert "@gpu void" in mmd
-    assert "ValueError, KeyError" in mmd
-    assert "loop (max=2)" in mmd
-
-    e_leaf = ext("hitl", "approve")
-    e_wrap = ext("hitl", "group", children=[leaf_b])
-    e_multi = ext("hitl", "multi", children=[leaf_a, leaf_b])
-    assert 'ext1[["hitl: approve"]]' in render_mermaid(e_leaf.expr)
-    assert 'subgraph ext1["hitl: group"]' in render_mermaid(e_wrap.expr)
-    multi_mmd = render_mermaid((route_k >> e_multi).expr)
-    assert 'ext_in3(("hitl: multi"))' in multi_mmd
-    assert '|"c0"|' in multi_mmd and '|"c1"|' in multi_mmd
-
-    for bad_dir in ("INVALID", "BAD", [], {}, 123, None):
-        with pytest.raises(WiringError, match="Unsupported Mermaid direction"):
-            render_mermaid(leaf_b, direction=bad_dir)  # type: ignore[arg-type]
-        with pytest.raises(WiringError, match="Unsupported Mermaid direction"):
-            MermaidCompiler(direction=bad_dir)  # type: ignore[arg-type]
-
-    with pytest.raises(WiringError, match="Expected Flow/CompiledFlow/Expr"):
-        render_mermaid(123)  # type: ignore[arg-type]
-
-
-def test_mermaid_escapes_quotes_angles_comments_and_all_unicode_line_separators() -> (
-    None
-):
-    @node
-    def route_k(x: int) -> int:
-        return x
-
-    @node
-    def leaf_a() -> int:
-        return 1
-
-    @node
-    def leaf_b() -> int:
-        return 2
-
-    lam_node = node(lambda x: x)
-    lam_mmd = lam_node.to_mermaid(direction="TB")
-    assert lam_mmd.startswith("flowchart TB")
-    assert "#lt;lambda#gt;" in lam_mmd
-    assert "<lambda>" not in lam_mmd
-
-    route_mmd = render_mermaid(route_k >> {'"': leaf_b, "'": leaf_a})
-    assert "#quot;" in route_mmd
-    assert "&#39;" not in route_mmd and "'\"'" not in route_mmd
-
-    @node(name="bad\r\n\u2028\u2029\x85\x0b\x0c\x1c\x1d\x1e|%%comment")
-    def exotic_name() -> int:
-        return 1
-
-    exotic_mmd = render_mermaid(exotic_name)
-    assert len(exotic_mmd.splitlines()) == 2
-    assert "%%" not in exotic_mmd
-    assert "#37;#37;" in exotic_mmd
-    assert "#124;" in exotic_mmd
-    for sep in (
-        "\r",
-        "\n",
-        "\u2028",
-        "\u2029",
-        "\x85",
-        "\x0b",
-        "\x0c",
-        "\x1c",
-        "\x1d",
-        "\x1e",
-    ):
-        assert sep not in exotic_mmd.splitlines()[1]
 
 
 @pytest.mark.parametrize(
     "exc",
     [
         StreamletError("base", node_name="n1", retryable=True, context={"k": 1}),
-        WiringError("wire", node_name="n2"),
+        FlowDefinitionError("wire", node_name="n2"),
         InputValidationError("in"),
         OutputValidationError("out"),
         RoutingError("miss", step_path="/s1/$route"),
@@ -157,7 +63,7 @@ def test_mermaid_escapes_quotes_angles_comments_and_all_unicode_line_separators(
             last_exception=ValueError("root"),
             node_name="n4",
         ),
-        SyncAwaitableError("awaitable", node_name="n5"),
+        UnexpectedAwaitableError("awaitable", node_name="n5"),
         FlowControlSignal("pause", step_path="/x[hitl:a]", payload={"id": 1}),
     ],
 )
@@ -232,12 +138,12 @@ def test_compiled_flow_context_and_transient_field_serialization() -> None:
     compiled = wf.build_ref_flow().compile()
     restored = loads(dumps(compiled))
     assert restored == compiled and hash(restored) == hash(compiled)
-    assert restored.topology_digest == compiled.topology_digest
+    assert restored.structure_hash == compiled.structure_hash
     assert restored.pipe_modes == compiled.pipe_modes
     assert restored.loop_repeat_modes == compiled.loop_repeat_modes
     assert restored.resolved_refs == compiled.resolved_refs
-    assert restored.retained_paths == compiled.retained_paths
-    assert restored.ext_kinds == compiled.ext_kinds
+    assert restored.saved_output_paths == compiled.saved_output_paths
+    assert restored.custom_kinds == compiled.custom_kinds
     assert restored.tags == compiled.tags
     assert restored.node_specs[wf.double_value.id].fn is wf.double_value.fn
     assert Runtime().run(restored, 6) == 24
@@ -249,9 +155,9 @@ def test_compiled_flow_context_and_transient_field_serialization() -> None:
     )
     assert restored_node.spec.fn is wf.double_value.fn
     assert loads(dumps(wf.double_value >> wf.add_numbers(b=3))).run(5) == 13
-    assert loads(dumps(par(wf.double_value, wf.double_value))).run(4) == (8, 8)
-    assert loads(dumps(ExtExpr("hitl", "approve", config={"step": 1}))) == ExtExpr(
-        "hitl", "approve", config={"step": 1}
+    assert loads(dumps(parallel(wf.double_value, wf.double_value))).run(4) == (8, 8)
+    assert loads(dumps(CustomStep("hitl", "approve", config={"step": 1}))) == (
+        CustomStep("hitl", "approve", config={"step": 1})
     )
 
     fc = FlowContext(
@@ -263,21 +169,21 @@ def test_compiled_flow_context_and_transient_field_serialization() -> None:
     assert restored_nctx.remaining_timeout() is None
     assert restored_nctx.is_cancelled() is False
 
-    # NodeCall strips unserializable resources & cancel_event, preserving timeout_s
+    # NodeCall strips local-only resources & cancel_event, preserving timeout_seconds
     call_transient = NodeCall(
         run_id="r-lock",
         flow_name="f-lock",
         step_path="/@double_value",
         spec=wf.double_value.spec,
         args=(21,),
-        timeout_s=12.5,
+        timeout_seconds=12.5,
         resources={"lock": threading.Lock()},
         cancel_event=threading.Event(),
     )
     restored_call = loads(dumps(call_transient))
-    assert restored_call.resources == EMPTY_MAP
+    assert restored_call.resources == EMPTY_MAPPING
     assert restored_call.cancel_event is None
-    assert restored_call.timeout_s == 12.5
+    assert restored_call.timeout_seconds == 12.5
     assert restored_call.remaining_timeout() == 12.5
     assert restored_call.is_cancelled() is False
 
@@ -301,7 +207,7 @@ def test_real_spawn_process_pool_cloudpickle_execution() -> None:
             spec=wf.double_value.spec,
             args=(21,),
             cancel_event=threading.Event(),
-            timeout_s=10.0,
+            timeout_seconds=10.0,
         )
         assert (
             pool.submit(wf.worker_run_serialized_call, dumps(call1)).result(timeout=20)
@@ -326,7 +232,7 @@ def test_real_spawn_process_pool_cloudpickle_execution() -> None:
             step_path="/@check",
             spec=wf.read_remaining_timeout.spec,
             args=(7,),
-            timeout_s=5.0,
+            timeout_seconds=5.0,
         )
         assert pool.submit(wf.worker_run_serialized_call, dumps(call3)).result(
             timeout=20
@@ -457,7 +363,7 @@ def test_node_serialization_adversarial_identity_and_broken_ref_deserialization(
     assert loads(dumps(deleted_node)).run(4) == 12
 
 
-def test_topology_digest_structure_sensitivity_and_metadata_invariance() -> None:
+def test_structure_hash_sensitivity_and_metadata_invariance() -> None:
     @node(id="same", name="n1")
     def f1(x: int) -> int:
         return x
@@ -486,26 +392,26 @@ def test_topology_digest_structure_sensitivity_and_metadata_invariance() -> None
     def s_c(x: int, ref: int) -> int:
         return x + ref
 
-    assert topology_digest(f1.expr) != topology_digest(f2.expr)
-    tuned = node(id="same", name="n1", retry=3, timeout=5.0, tags="gpu", meta={"k": 1})(
-        f1.fn
+    assert structure_hash(f1.step) != structure_hash(f2.step)
+    tuned = node(
+        id="same", name="n1", retry=3, timeout=5.0, tags="gpu", metadata={"k": 1}
+    )(f1.fn)
+    assert structure_hash(f1.step) == structure_hash(tuned.step)
+    assert structure_hash((s_a >> s_b >> s_c(ref=s_a.output)).step) != structure_hash(
+        (s_a >> s_b >> s_c(ref=s_b.output)).step
     )
-    assert topology_digest(f1.expr) == topology_digest(tuned.expr)
-    assert topology_digest((s_a >> s_b >> s_c(ref=s_a.out)).expr) != topology_digest(
-        (s_a >> s_b >> s_c(ref=s_b.out)).expr
+    assert structure_hash((s_a | s_c(ref=CAUGHT_ERROR)).step) != structure_hash(
+        (s_a | s_c(ref=1)).step
     )
-    assert topology_digest((s_a | s_c(ref=Error)).expr) != topology_digest(
-        (s_a | s_c(ref=1)).expr
+    assert structure_hash(parallel(parallel(s_a), s_b).step) != structure_hash(
+        parallel(parallel(s_a, s_b)).step
     )
-    assert topology_digest(par(par(s_a), s_b).expr) != topology_digest(
-        par(par(s_a, s_b)).expr
-    )
-    assert topology_digest(
-        Bind(Bind(s_a.expr, args=(1,)), args=(2,))
-    ) != topology_digest(Bind(s_a.expr, args=(1, 2)))
-    assert topology_digest(n_ab_c.expr) != topology_digest(n_a_bc.expr)
-    assert topology_digest(ExtExpr(kind="a,b", name="c")) != topology_digest(
-        ExtExpr(kind="a", name="b,c")
+    assert structure_hash(
+        BoundStep(BoundStep(s_a.step, args=(1,)), args=(2,))
+    ) != structure_hash(BoundStep(s_a.step, args=(1, 2)))
+    assert structure_hash(n_ab_c.step) != structure_hash(n_a_bc.step)
+    assert structure_hash(CustomStep(kind="a,b", name="c")) != structure_hash(
+        CustomStep(kind="a", name="b,c")
     )
 
     class KeyType:
@@ -514,19 +420,19 @@ def test_topology_digest_structure_sensitivity_and_metadata_invariance() -> None
 
     key_a = type("KeyType", (KeyType,), {"__module__": "mod_a"})
     key_b = type("KeyType", (KeyType,), {"__module__": "mod_b"})
-    assert topology_digest(Route(branches=((key_a(), s_a.expr),))) != topology_digest(
-        Route(branches=((key_b(), s_a.expr),))
+    assert structure_hash(RouteStep(branches=((key_a(), s_a.step),))) != structure_hash(
+        RouteStep(branches=((key_b(), s_a.step),))
     )
 
 
-def test_route_digest_and_mermaid_determinism_across_pythonhashseed() -> None:
+def test_route_hash_and_error_formatting_determinism_across_pythonhashseed() -> None:
     probe_code = """
 import json
 from dataclasses import dataclass
 from enum import Enum
 from immutables import Map as FrozenMap
-from streamlet import node, route
-from streamlet.ir import topology_digest
+from streamlet import RoutingError, node, route
+from streamlet.steps import structure_hash
 
 class Mode(Enum):
     FAST = "fast"
@@ -552,9 +458,17 @@ r = route({
     helper_fn: target,
     Mode.FAST: target,
 })
+miss_key = KeyBox(
+    tags=frozenset({"beta", "alpha", "gamma"}),
+    attrs=FrozenMap({"z": 1, "a": 2}),
+)
+try:
+    r.run(miss_key)
+except RoutingError as exc:
+    err_msg = str(exc)
 print(json.dumps({
-    "digest": topology_digest(r.expr),
-    "mermaid": r.to_mermaid(),
+    "hash": structure_hash(r.step),
+    "err": err_msg,
 }))
 """
     outputs = []
@@ -570,7 +484,8 @@ print(json.dumps({
         outputs.append(json.loads(proc.stdout))
 
     assert outputs[0] == outputs[1] == outputs[2]
-    assert "0x" not in outputs[0]["mermaid"]
-    assert "helper_fn" in outputs[0]["mermaid"]
-    assert "frozenset({'alpha', 'beta', 'delta', 'gamma'})" in outputs[0]["mermaid"]
-    assert "Map({'a': 2, 'k': 4, 'm': 3, 'z': 1})" in outputs[0]["mermaid"]
+    assert "0x" not in outputs[0]["err"]
+    assert (
+        "KeyBox(tags=frozenset({'alpha', 'beta', 'gamma'}), "
+        "attrs=Map({'a': 2, 'z': 1}))"
+    ) in outputs[0]["err"]

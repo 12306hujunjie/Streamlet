@@ -31,11 +31,11 @@ else:
 
 from streamlet import Flow, Node, RetryPolicy, Runtime, node
 from streamlet.exceptions import InputValidationError, OutputValidationError
-from streamlet.ir import NodeSpec
-from streamlet.spi import NodeCall
+from streamlet.plugins import NodeCall
+from streamlet.steps import NodeSpec
 from streamlet.validation import (
     PydanticValidationMiddleware,
-    clear_adapter_cache,
+    clear_validation_cache,
     get_type_adapter,
     validate_value,
 )
@@ -165,7 +165,7 @@ def test_default_runtime_validates_inputs_outputs_and_varargs() -> None:
 
 
 def test_reflection_cache_has_zero_gc_leak_for_dynamic_callables() -> None:
-    clear_adapter_cache()
+    clear_validation_cache()
     rt = Runtime()
 
     def _run_dynamic() -> tuple[
@@ -219,13 +219,13 @@ def test_reflection_cache_has_zero_gc_leak_for_dynamic_callables() -> None:
     assert closure_ref() is None
     assert cls_ref() is None
     assert inst_ref() is None
-    clear_adapter_cache()
+    clear_validation_cache()
     gc.collect()
     assert self_cls_ref() is None
 
 
 def test_reflection_cache_bounded_lru_evicts_transitive_reference_cycles() -> None:
-    clear_adapter_cache()
+    clear_validation_cache()
     rt = Runtime()
     refs: list[weakref.ref[Any]] = []
 
@@ -251,13 +251,13 @@ def test_reflection_cache_bounded_lru_evicts_transitive_reference_cycles() -> No
     gc.collect()
     assert all(ref() is None for ref in refs[:200])
 
-    clear_adapter_cache()
+    clear_validation_cache()
     gc.collect()
     assert all(ref() is None for ref in refs)
 
 
 def test_reflection_lock_reentrant_under_aggressive_cyclic_gc() -> None:
-    clear_adapter_cache()
+    clear_validation_cache()
     rt = Runtime()
     old_thresholds = gc.get_threshold()
     try:
@@ -277,11 +277,11 @@ def test_reflection_lock_reentrant_under_aggressive_cyclic_gc() -> None:
             assert rt.run(node(name=f"cyc_{idx}")(inst), "1") == 1 + idx
     finally:
         gc.set_threshold(*old_thresholds)
-        clear_adapter_cache()
+        clear_validation_cache()
 
 
 def test_reflection_lock_no_deadlock_on_sync_refcount_eviction() -> None:
-    clear_adapter_cache()
+    clear_validation_cache()
     rt = Runtime()
 
     def _register_held_pair(idx: int) -> tuple[Any, weakref.ref[Any]]:
@@ -301,7 +301,7 @@ def test_reflection_lock_no_deadlock_on_sync_refcount_eviction() -> None:
 
     holder_clear, target_clear_ref = _register_held_pair(0)
     assert target_clear_ref() is not None
-    clear_adapter_cache()
+    clear_validation_cache()
     assert target_clear_ref() is None
     assert holder_clear(3) == 3
 
@@ -316,7 +316,7 @@ def test_reflection_lock_no_deadlock_on_sync_refcount_eviction() -> None:
         keep_alive.append(_filler)
         assert rt.run(node(name=f"lru_filler_{idx}")(_filler), "1") == 1 + idx
     assert target_lru_ref() is None
-    clear_adapter_cache()
+    clear_validation_cache()
 
 
 def test_default_self_healing_output_retry_and_hard_input_error() -> None:
@@ -324,7 +324,7 @@ def test_default_self_healing_output_retry_and_hard_input_error() -> None:
 
     @node(
         retry=RetryPolicy(
-            max_attempts=3, backoff_s=0.0, retry_on=(OutputValidationError,)
+            max_attempts=3, delay_seconds=0.0, retry_on=(OutputValidationError,)
         )
     )
     def flaky_llm(x: int) -> ScoreModel:
@@ -340,7 +340,7 @@ def test_default_self_healing_output_retry_and_hard_input_error() -> None:
 
     in_calls = 0
 
-    @node(retry=RetryPolicy(max_attempts=3, backoff_s=0.0, retry_on=(Exception,)))
+    @node(retry=RetryPolicy(max_attempts=3, delay_seconds=0.0, retry_on=(Exception,)))
     def strict_in(x: int) -> int:
         nonlocal in_calls
         in_calls += 1
@@ -355,7 +355,7 @@ def test_default_self_healing_output_retry_and_hard_input_error() -> None:
 
 
 def test_validation_disable_opt_out_and_subflow_bypass() -> None:
-    @node(meta={"validate": False})
+    @node(metadata={"validate": False})
     def unchecked(x: int) -> int:
         return x
 
@@ -376,7 +376,7 @@ def test_validation_disable_opt_out_and_subflow_bypass() -> None:
         return "not-int"  # type: ignore[return-value]
 
     assert Runtime(validate=False).run(pass_int, "raw") == "raw"
-    assert Runtime().with_(validate=False).run(pass_int, "raw") == "raw"
+    assert Runtime().override(validate=False).run(pass_int, "raw") == "raw"
 
     rt = Runtime(middlewares=[PydanticValidationMiddleware()])
     assert rt.run(unchecked, "raw") == "raw"
@@ -433,7 +433,7 @@ def test_dataclass_and_annotated_callable_instance_validation() -> None:
     flaky_node = node(
         name="flaky_dc",
         retry=RetryPolicy(
-            max_attempts=2, backoff_s=0.0, retry_on=(OutputValidationError,)
+            max_attempts=2, delay_seconds=0.0, retry_on=(OutputValidationError,)
         ),
     )(flaky_inst)
     healed = rt.run(flaky_node, "6")
@@ -645,7 +645,7 @@ def test_posonly_optional_with_var_kwargs_validation_parity() -> None:
     def src(v: int) -> int:
         return v
 
-    @node(void=True)
+    @node(discard_output=True)
     def void_src() -> None:
         return None
 
@@ -678,7 +678,7 @@ def test_posonly_optional_with_var_kwargs_validation_parity() -> None:
 
 
 def test_pep563_unresolvable_forward_ref_warns_once() -> None:
-    clear_adapter_cache()
+    clear_validation_cache()
 
     def build_local() -> Node[Any, Any]:
         class LocalOnly:
@@ -759,7 +759,7 @@ def test_unhashable_annotated_unannotated_param_and_explicit_forward_ref() -> No
 
 
 def test_unresolvable_warning_cache_is_bounded_and_thread_safe() -> None:
-    clear_adapter_cache()
+    clear_validation_cache()
 
     def _make_missing_call(label: str) -> NodeCall:
         def _fn(x: Any) -> Any:
@@ -820,8 +820,8 @@ def test_unresolvable_warning_cache_is_bounded_and_thread_safe() -> None:
         assert anyio.run(mw, sentinel_call, _noop) == "opaque"
     assert len([w for w in evicted_warn if issubclass(w.category, RuntimeWarning)]) == 1
 
-    # clear_adapter_cache resets deduplication so the next call warns again
-    clear_adapter_cache()
+    # clear_validation_cache resets deduplication so the next call warns again
+    clear_validation_cache()
     with warnings.catch_warnings(record=True) as reset_warn:
         warnings.simplefilter("always")
         assert anyio.run(mw, sentinel_call, _noop) == "opaque"

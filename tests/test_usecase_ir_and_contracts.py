@@ -1,4 +1,4 @@
-"""IR contracts, StepPath bijection, Route keys, public exports, and DAG guards."""
+"""Step contracts, StepPath bijection, Route keys, public exports, and DAG guards."""
 
 from __future__ import annotations
 
@@ -17,48 +17,59 @@ import pytest
 from immutables import Map as FrozenMap
 
 import streamlet
-import streamlet.ir as ir_mod
-import streamlet.local as local_mod
+import streamlet.compiler as compiler_mod
+import streamlet.exceptions as exceptions_mod
+import streamlet.flow as flow_mod
+import streamlet.plugins as plugins_mod
+import streamlet.runner as runner_mod
+import streamlet.runtime as runtime_mod
+import streamlet.steps as steps_mod
+import streamlet.validation as validation_mod
 from streamlet import (
-    Error,
+    CAUGHT_ERROR,
     ErrorRecord,
     Flow,
+    FlowDefinitionError,
+    RoutingError,
     Runtime,
-    WiringError,
-    current_flow,
+    current_context,
     node,
-    spi,
 )
 from streamlet.compiler import compile_flow, to_static_path
-from streamlet.dsl import ext
-from streamlet.ir import (
-    Bind,
-    Catch,
-    ExtExpr,
-    Loop,
-    Map,
-    Named,
-    NodeExpr,
+from streamlet.flow import custom_step
+from streamlet.plugins import (
+    NO_PIPE,
+    ExtensionContext,
+    FlowContext,
+    NodeCall,
+    NodeContext,
+)
+from streamlet.steps import (
+    AliasStep,
+    BoundStep,
+    CatchStep,
+    CustomStep,
+    EachStep,
+    LoopStep,
     NodeSpec,
+    NodeStep,
     OutputRef,
-    Par,
-    Route,
-    Safe,
-    Seq,
-    extract_subflow_expr,
+    ParallelStep,
+    RouteStep,
+    SafeStep,
+    SequenceStep,
+    extract_subflow_step,
     format_step_path,
     parse_step_path,
-    topology_digest,
-    walk_expr,
+    structure_hash,
+    walk_steps,
 )
-from streamlet.mermaid import render_mermaid
-from streamlet.spi import ExtensionContext, FlowContext, NodeCall, NodeContext
 from tests import _worker_fixtures as wf
 
 
-def test_public_ir_deep_freezing_tuple_normalization_and_walk() -> None:
-    assert repr(Error) == "Error"
-    assert pickle.loads(pickle.dumps(Error)) is Error
+def test_public_steps_deep_freezing_tuple_normalization_and_walk() -> None:
+    assert repr(CAUGHT_ERROR) == "CAUGHT_ERROR"
+    assert pickle.loads(pickle.dumps(CAUGHT_ERROR)) is CAUGHT_ERROR
 
     raw_meta: dict[str, Any] = {
         "items": [1, 2],
@@ -67,19 +78,23 @@ def test_public_ir_deep_freezing_tuple_normalization_and_walk() -> None:
         "buf": bytearray(b"hi"),
     }
     spec = NodeSpec(
-        id="m.test", name="m", fn=wf.double_value.fn, is_async=False, meta=raw_meta
+        id="m.test",
+        name="m",
+        fn=wf.double_value.fn,
+        is_async=False,
+        metadata=raw_meta,
     )
-    ext_expr = ExtExpr(kind="k", name="n", config=raw_meta)
+    custom = CustomStep(kind="k", name="n", config=raw_meta)
     raw_meta["items"].append(99)
     raw_meta["nested"]["k"].append(99)
     raw_meta["s"].add(99)
-    assert spec.meta["items"] == (1, 2)
-    assert spec.meta["nested"]["k"] == (3,)
-    assert spec.meta["s"] == frozenset({4})
-    assert spec.meta["buf"] == b"hi"
-    assert ext_expr.config["items"] == (1, 2)
+    assert spec.metadata["items"] == (1, 2)
+    assert spec.metadata["nested"]["k"] == (3,)
+    assert spec.metadata["s"] == frozenset({4})
+    assert spec.metadata["buf"] == b"hi"
+    assert custom.config["items"] == (1, 2)
     assert hash(spec) == hash(copy.deepcopy(spec))
-    assert hash(ext_expr) == hash(copy.deepcopy(ext_expr))
+    assert hash(custom) == hash(copy.deepcopy(custom))
 
     # Nested mutable mapping inside FrozenMap is frozen recursively
     nested_fm = FrozenMap({"a": FrozenMap({"b": {"c": 1}, "items": [1, 2]})})
@@ -87,40 +102,40 @@ def test_public_ir_deep_freezing_tuple_normalization_and_walk() -> None:
     assert isinstance(fc.metadata["a"]["b"], FrozenMap)
     assert isinstance(fc.metadata["a"]["items"], list)
 
-    # Bind.kwargs keeps caller types & list inputs normalize to immutable tuples
+    # BoundStep.kwargs keeps caller types & list inputs normalize to immutable tuples
     lock = threading.Lock()
-    ne = NodeExpr(spec)
-    assert extract_subflow_expr(ne) is ne
-    assert extract_subflow_expr(123) is None
-    bound = Bind(ne, args=([1, 2],), kwargs={"items": [3, 4], "lock": lock})
+    ns = NodeStep(spec)
+    assert extract_subflow_step(ns) is ns
+    assert extract_subflow_step(123) is None
+    bound = BoundStep(ns, args=([1, 2],), kwargs={"items": [3, 4], "lock": lock})
     assert isinstance(bound.kwargs, FrozenMap) and isinstance(
         bound.kwargs["items"], list
     )
     assert bound.kwargs["lock"] is lock and isinstance(hash(bound), int)
 
-    par_list = [ne, ne]
-    p = Par(branches=par_list)  # type: ignore[arg-type]
+    par_list = [ns, ns]
+    par_step = ParallelStep(branches=par_list)  # type: ignore[arg-type]
     par_list.clear()
-    assert isinstance(p.branches, tuple) and len(p.branches) == 2
+    assert isinstance(par_step.branches, tuple) and len(par_step.branches) == 2
 
-    route_list = [[1, ne], [2, ne]]
-    r = Route(branches=route_list)  # type: ignore[arg-type]
+    route_list = [[1, ns], [2, ns]]
+    route_step = RouteStep(branches=route_list)  # type: ignore[arg-type]
     route_list.clear()
-    assert r.branches == ((1, ne), (2, ne))
+    assert route_step.branches == ((1, ns), (2, ns))
 
-    ext_list = [ne]
-    e = ExtExpr(kind="k", name="n", children=ext_list)  # type: ignore[arg-type]
+    ext_list = [ns]
+    custom_with_children = CustomStep(kind="k", name="n", children=ext_list)  # type: ignore[arg-type]
     ext_list.clear()
-    assert len(e.children) == 1
+    assert len(custom_with_children.children) == 1
 
     call = NodeCall("r", "f", "/@m", spec, args=[1, 2])  # type: ignore[arg-type]
     assert call.args == (1, 2) and isinstance(call.args, tuple)
 
-    async def _dummy_eval(index: int, pipe_override: Any = spi.NO_PIPE) -> Any:
+    async def _dummy_eval(index: int, pipe_override: Any = NO_PIPE) -> Any:
         return index
 
     ext_ctx = ExtensionContext(
-        expr=ExtExpr("k", "n"),
+        step=CustomStep("k", "n"),
         step_path="/x[k:n]",
         run_id="r",
         flow_name="f",
@@ -134,31 +149,31 @@ def test_public_ir_deep_freezing_tuple_normalization_and_walk() -> None:
     )
     assert ext_ctx.entry_args == (3, 4) and isinstance(ext_ctx.entry_args, tuple)
 
-    full_expr = Seq(
+    full_step = SequenceStep(
         (
-            Named("n", Bind(ne, args=(1,), kwargs={"k": Error})),
-            Par((ne, ne)),
-            Map(body=ne, concurrency=2),
-            Route(branches=((1, ne),), default=ne),
-            Catch(primary=ne, handlers=(((ValueError,), ne),), default=ne),
-            Safe(ne),
-            Loop(body=ne, max_steps=2),
-            ExtExpr("k", "e", children=(ne,)),
+            AliasStep("n", BoundStep(ns, args=(1,), kwargs={"k": CAUGHT_ERROR})),
+            ParallelStep((ns, ns)),
+            EachStep(body=ns, concurrency=2),
+            RouteStep(branches=((1, ns),), default=ns),
+            CatchStep(primary=ns, handlers=(((ValueError,), ns),), default=ns),
+            SafeStep(ns),
+            LoopStep(body=ns, max_steps=2),
+            CustomStep("k", "e", children=(ns,)),
         )
     )
-    assert len(list(walk_expr(full_expr))) >= 15
+    assert len(list(walk_steps(full_step))) >= 15
 
 
-def test_public_ir_and_spi_construction_boundary_guards() -> None:
+def test_public_steps_and_plugins_construction_boundary_guards() -> None:
     spec = NodeSpec(id="m.ok", name="m", fn=lambda x: x, is_async=False)
-    ne = NodeExpr(spec)
-    with pytest.raises(WiringError):
+    ns = NodeStep(spec)
+    with pytest.raises(FlowDefinitionError):
         NodeSpec(id=" ", name="a", fn=lambda: 1, is_async=False)
-    with pytest.raises(WiringError):
+    with pytest.raises(FlowDefinitionError):
         NodeSpec(id=123, name="a", fn=lambda: 1, is_async=False)  # type: ignore[arg-type]
-    with pytest.raises(WiringError):
+    with pytest.raises(FlowDefinitionError):
         NodeSpec(id="a", name=" ", fn=lambda: 1, is_async=False)
-    with pytest.raises(WiringError, match="must be callable") as ns_exc:
+    with pytest.raises(FlowDefinitionError, match="must be callable") as ns_exc:
         NodeSpec(id="bad.fn", name="bad_node", fn=None, is_async=False)  # type: ignore[arg-type]
     assert ns_exc.value.node_name == "bad_node"
     with pytest.raises(TypeError, match="each tag must be a str"):
@@ -173,49 +188,51 @@ def test_public_ir_and_spi_construction_boundary_guards() -> None:
         NodeSpec(id="r1", name="r1", fn=lambda: 1, is_async=False, retry=3)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="is_async must be a bool"):
         NodeSpec(id="b1", name="b1", fn=lambda: 1, is_async="false")  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="void must be a bool"):
-        NodeSpec(id="b2", name="b2", fn=lambda: 1, is_async=False, void="false")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="discard_output must be a bool"):
+        NodeSpec(
+            id="b2", name="b2", fn=lambda: 1, is_async=False, discard_output="false"
+        )  # type: ignore[arg-type]
 
     for bad_map in ([1, 2], [], 123, "abc"):
         with pytest.raises(TypeError, match="Expected a Mapping"):
-            NodeSpec(id="m", name="m", fn=lambda: 1, is_async=False, meta=bad_map)  # type: ignore[arg-type]
+            NodeSpec(id="m", name="m", fn=lambda: 1, is_async=False, metadata=bad_map)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="Expected a Mapping"):
-            ext("k", "n", config=bad_map)  # type: ignore[arg-type]
+            custom_step("k", "n", config=bad_map)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="Expected a Mapping"):
             FlowContext("r", "f", NodeContext("/@n"), metadata=bad_map)  # type: ignore[arg-type]
 
-    with pytest.raises(WiringError):
-        Seq(steps=())
-    with pytest.raises(WiringError):
-        Par(branches=())
-    with pytest.raises(WiringError):
-        Route(branches=(), default=None)
-    with pytest.raises(WiringError):
-        Catch(primary=ne, handlers=(), default=None)
-    with pytest.raises(WiringError):
-        Catch(primary=ne, handlers=(((BaseException,), ne),))  # type: ignore[arg-type]
-    with pytest.raises(WiringError):
-        Loop(body=ne, max_steps=0)
-    with pytest.raises(WiringError):
-        Loop(body=ne, max_steps=2, until=123)  # type: ignore[arg-type]
-    with pytest.raises(WiringError):
-        Named(alias=" ", expr=ne)
-    with pytest.raises(WiringError):
-        Named(alias=123, expr=ne)  # type: ignore[arg-type]
-    with pytest.raises(WiringError):
-        ExtExpr(kind=" ", name="x")
-    with pytest.raises(WiringError):
-        ExtExpr(kind=123, name="x")  # type: ignore[arg-type]
-    with pytest.raises(WiringError):
-        ExtExpr(kind="k", name=" ")
-    with pytest.raises(WiringError):
-        ExtExpr(kind="k", name="n", pipe_out="bad")  # type: ignore[arg-type]
-    with pytest.raises(WiringError):
-        ExtExpr(kind="k", name="n", child_pipe="bad")  # type: ignore[arg-type]
-    with pytest.raises(WiringError, match=r"wrap with named\('alias', flow\)"):
-        OutputRef(Seq((ne, ne)))
-    with pytest.raises(WiringError) as comp_exc:
-        compile_flow(NodeExpr(NodeSpec("b.int", "int", int, False)))
+    with pytest.raises(FlowDefinitionError):
+        SequenceStep(steps=())
+    with pytest.raises(FlowDefinitionError):
+        ParallelStep(branches=())
+    with pytest.raises(FlowDefinitionError):
+        RouteStep(branches=(), default=None)
+    with pytest.raises(FlowDefinitionError):
+        CatchStep(primary=ns, handlers=(), default=None)
+    with pytest.raises(FlowDefinitionError):
+        CatchStep(primary=ns, handlers=(((BaseException,), ns),))  # type: ignore[arg-type]
+    with pytest.raises(FlowDefinitionError):
+        LoopStep(body=ns, max_steps=0)
+    with pytest.raises(FlowDefinitionError):
+        LoopStep(body=ns, max_steps=2, until=123)  # type: ignore[arg-type]
+    with pytest.raises(FlowDefinitionError):
+        AliasStep(alias=" ", step=ns)
+    with pytest.raises(FlowDefinitionError):
+        AliasStep(alias=123, step=ns)  # type: ignore[arg-type]
+    with pytest.raises(FlowDefinitionError):
+        CustomStep(kind=" ", name="x")
+    with pytest.raises(FlowDefinitionError):
+        CustomStep(kind=123, name="x")  # type: ignore[arg-type]
+    with pytest.raises(FlowDefinitionError):
+        CustomStep(kind="k", name=" ")
+    with pytest.raises(FlowDefinitionError):
+        CustomStep(kind="k", name="n", pipe_out="bad")  # type: ignore[arg-type]
+    with pytest.raises(FlowDefinitionError):
+        CustomStep(kind="k", name="n", child_pipe="bad")  # type: ignore[arg-type]
+    with pytest.raises(FlowDefinitionError, match=r"wrap with alias\('name', flow\)"):
+        OutputRef(SequenceStep((ns, ns)))
+    with pytest.raises(FlowDefinitionError) as comp_exc:
+        compile_flow(NodeStep(NodeSpec("b.int", "int", int, False)))
     assert comp_exc.value.node_name == "int"
 
 
@@ -225,7 +242,7 @@ def test_step_path_bijection_and_static_path_normalization() -> None:
 
     @node(name="my step/v1 100%")
     def escaped_step() -> str:
-        return current_flow().node.path
+        return current_context().node.path
 
     @node
     def seed() -> int:
@@ -249,21 +266,21 @@ def test_step_path_bijection_and_static_path_normalization() -> None:
         "i*",
         "c0",
     )
-    with pytest.raises(WiringError):
+    with pytest.raises(FlowDefinitionError):
         format_step_path(("bad/seg",))
-    with pytest.raises(WiringError):
+    with pytest.raises(FlowDefinitionError):
         format_step_path(["s0"])  # type: ignore[arg-type]
-    with pytest.raises(WiringError):
+    with pytest.raises(FlowDefinitionError):
         format_step_path((123,))  # type: ignore[arg-type]
-    with pytest.raises(WiringError):
+    with pytest.raises(FlowDefinitionError):
         parse_step_path("no-leading-slash")
-    with pytest.raises(WiringError):
+    with pytest.raises(FlowDefinitionError):
         parse_step_path("/a//b")
-    with pytest.raises(WiringError):
+    with pytest.raises(FlowDefinitionError):
         parse_step_path(123)  # type: ignore[arg-type]
 
 
-def test_public_route_nan_guards_and_rich_key_rendering() -> None:
+def test_public_route_nan_guards_and_rich_key_hashing_and_formatting() -> None:
     @dataclass(frozen=True)
     class Box:
         val: Any
@@ -306,10 +323,9 @@ def test_public_route_nan_guards_and_rich_key_rendering() -> None:
         {"x": [float("nan")]},
         Box(float("nan")),
     ):
-        with pytest.raises(WiringError, match="NaN"):
-            Route(branches=((bad_key, leaf.expr),))
+        with pytest.raises(FlowDefinitionError, match="NaN"):
+            RouteStep(branches=((bad_key, leaf.step),))
 
-    # Rich key types render and digest cleanly without 0x addresses
     def sample_fn() -> int:
         return 1
 
@@ -318,35 +334,44 @@ def test_public_route_nan_guards_and_rich_key_rendering() -> None:
             return 2
 
     dc_key = TagKey(tags=frozenset({"b", "a"}), meta=FrozenMap({"y": 2, "x": 1}))
-    rich_route = Route(
+    rich_route = RouteStep(
         branches=(
-            (Decimal("1.5"), leaf.expr),
-            (complex(1.0, 2.0), leaf.expr),
-            (float("inf"), leaf.expr),
-            (None, leaf.expr),
-            (b"\x01\x02", leaf.expr),
-            ((), leaf.expr),
-            ((1,), leaf.expr),
-            ([], leaf.expr),
-            (frozenset(), leaf.expr),
-            (set(), leaf.expr),
-            ({1, 2}, leaf.expr),
-            ({"b": 2, "a": 1}, leaf.expr),
-            (Color.RED, leaf.expr),
-            (Code.OK, leaf.expr),
-            (Perm.R | Perm.W, leaf.expr),
-            (dc_key, leaf.expr),
-            (sample_fn, leaf.expr),
-            (Holder().method, leaf.expr),
-            (Holder, leaf.expr),
+            (Decimal("1.5"), leaf.step),
+            (complex(1.0, 2.0), leaf.step),
+            (float("inf"), leaf.step),
+            (None, leaf.step),
+            (b"\x01\x02", leaf.step),
+            ((), leaf.step),
+            ((1,), leaf.step),
+            ([], leaf.step),
+            (frozenset(), leaf.step),
+            (set(), leaf.step),
+            ({1, 2}, leaf.step),
+            ({"b": 2, "a": 1}, leaf.step),
+            (Color.RED, leaf.step),
+            (Code.OK, leaf.step),
+            (Perm.R | Perm.W, leaf.step),
+            (dc_key, leaf.step),
+            (sample_fn, leaf.step),
+            (Holder().method, leaf.step),
+            (Holder, leaf.step),
         )
     )
-    assert topology_digest(rich_route) == topology_digest(rich_route)
-    rich_mmd = render_mermaid(rich_route)
-    assert "Color.RED" in rich_mmd and "sample_fn" in rich_mmd
-    assert "0x" not in rich_mmd
-    assert "frozenset()" in rich_mmd and "set()" in rich_mmd
-    assert "TagKey(tags=frozenset({'a', 'b'}), meta=Map({'x': 1, 'y': 2}))" in rich_mmd
+    assert structure_hash(rich_route) == structure_hash(rich_route)
+
+    # RoutingError formats unmatched rich keys deterministically without 0x addresses
+    miss_route = Flow(RouteStep(branches=(("only", leaf.step),)))
+    for miss_key, expected_snippet in (
+        (Color.RED, "Color.RED"),
+        (sample_fn, "sample_fn"),
+        (frozenset(), "frozenset()"),
+        (set(), "set()"),
+        (dc_key, "TagKey(tags=frozenset({'a', 'b'}), meta=Map({'x': 1, 'y': 2}))"),
+    ):
+        with pytest.raises(RoutingError) as err:
+            Runtime().run(miss_route, miss_key)
+        assert expected_snippet in str(err.value)
+        assert "0x" not in str(err.value)
 
 
 def test_public_route_compound_bool_int_equality_and_dispatch() -> None:
@@ -367,152 +392,122 @@ def test_public_route_compound_bool_int_equality_and_dispatch() -> None:
     def leaf(label: str = "ok") -> str:
         return label
 
-    assert Route(branches=((True, leaf.expr),)) != Route(branches=((1, leaf.expr),))
-    assert (Route(branches=((True, leaf.expr),)) == "not-a-route") is False
-    assert Route(branches=(((True, "a"), leaf.expr),)) != Route(
-        branches=(((1, "a"), leaf.expr),)
+    assert RouteStep(branches=((True, leaf.step),)) != RouteStep(
+        branches=((1, leaf.step),)
     )
-    assert Route(branches=((frozenset({True}), leaf.expr),)) != Route(
-        branches=((frozenset({1}), leaf.expr),)
+    assert (RouteStep(branches=((True, leaf.step),)) == "not-a-route") is False
+    assert RouteStep(branches=(((True, "a"), leaf.step),)) != RouteStep(
+        branches=(((1, "a"), leaf.step),)
     )
-    assert Route(branches=((frozenset({1}), leaf.expr),)) != Route(
-        branches=((frozenset({1, 2}), leaf.expr),)
+    assert RouteStep(branches=((frozenset({True}), leaf.step),)) != RouteStep(
+        branches=((frozenset({1}), leaf.step),)
     )
-    assert Route(branches=((FrozenMap({"a": True}), leaf.expr),)) != Route(
-        branches=((FrozenMap({"a": 1}), leaf.expr),)
+    assert RouteStep(branches=((frozenset({1}), leaf.step),)) != RouteStep(
+        branches=((frozenset({1, 2}), leaf.step),)
     )
-    assert Route(branches=((FrozenMap({"a": 1}), leaf.expr),)) != Route(
-        branches=((FrozenMap({"a": 1, "b": 2}), leaf.expr),)
+    assert RouteStep(branches=((FrozenMap({"a": True}), leaf.step),)) != RouteStep(
+        branches=((FrozenMap({"a": 1}), leaf.step),)
     )
-    assert Route(branches=(([True, 1], leaf.expr),)) != Route(
-        branches=(([1, 1], leaf.expr),)
+    assert RouteStep(branches=((FrozenMap({"a": 1}), leaf.step),)) != RouteStep(
+        branches=((FrozenMap({"a": 1, "b": 2}), leaf.step),)
     )
-    assert Route(branches=(([True, 1], leaf.expr),)) != Route(
-        branches=(((True, 1), leaf.expr),)
+    assert RouteStep(branches=(([True, 1], leaf.step),)) != RouteStep(
+        branches=(([1, 1], leaf.step),)
     )
-    assert Route(branches=((Box(True, note="a"), leaf.expr),)) == Route(
-        branches=((Box(True, note="b"), leaf.expr),)
+    assert RouteStep(branches=(([True, 1], leaf.step),)) != RouteStep(
+        branches=(((True, 1), leaf.step),)
     )
-    assert Route(branches=((Box(True), leaf.expr),)) != Route(
-        branches=((Box(1), leaf.expr),)
+    assert RouteStep(branches=((Box(True, note="a"), leaf.step),)) == RouteStep(
+        branches=((Box(True, note="b"), leaf.step),)
     )
-    assert Route(branches=((Box(True), leaf.expr),)) != Route(
-        branches=((OtherBox(True), leaf.expr),)
+    assert RouteStep(branches=((Box(True), leaf.step),)) != RouteStep(
+        branches=((Box(1), leaf.step),)
+    )
+    assert RouteStep(branches=((Box(True), leaf.step),)) != RouteStep(
+        branches=((OtherBox(True), leaf.step),)
     )
 
     rt = Runtime()
-    r_set_ir = Flow(
-        Seq(
+    r_set = Flow(
+        SequenceStep(
             (
-                identity.expr,
-                Route(
+                identity.step,
+                RouteStep(
                     branches=(
-                        (frozenset({True}), leaf("bool-set").expr),
-                        (frozenset({1}), leaf("int-set").expr),
+                        (frozenset({True}), leaf("bool-set").step),
+                        (frozenset({1}), leaf("int-set").step),
                     )
                 ),
             )
         )
     )
-    assert rt.run(r_set_ir, frozenset({True})) == "bool-set"
-    assert rt.run(r_set_ir, frozenset({1})) == "int-set"
-    assert rt.run(r_set_ir, {True}) == "bool-set"
+    assert rt.run(r_set, frozenset({True})) == "bool-set"
+    assert rt.run(r_set, frozenset({1})) == "int-set"
+    assert rt.run(r_set, {True}) == "bool-set"
 
-    r_map_ir = Flow(
-        Seq(
+    r_map = Flow(
+        SequenceStep(
             (
-                identity.expr,
-                Route(
+                identity.step,
+                RouteStep(
                     branches=(
-                        (FrozenMap({"a": True}), leaf("bool-map").expr),
-                        (FrozenMap({"a": 1}), leaf("int-map").expr),
+                        (FrozenMap({"a": True}), leaf("bool-map").step),
+                        (FrozenMap({"a": 1}), leaf("int-map").step),
                     )
                 ),
             )
         )
     )
-    assert rt.run(r_map_ir, FrozenMap({"a": True})) == "bool-map"
-    assert rt.run(r_map_ir, FrozenMap({"a": 1})) == "int-map"
-    assert rt.run(r_map_ir, {"a": True}) == "bool-map"
+    assert rt.run(r_map, FrozenMap({"a": True})) == "bool-map"
+    assert rt.run(r_map, FrozenMap({"a": 1})) == "int-map"
+    assert rt.run(r_map, {"a": True}) == "bool-map"
 
 
-def test_top_level_exports_exact_19() -> None:
-    expected = {
-        "Error",
-        "ErrorRecord",
-        "Flow",
-        "Node",
-        "OutputValidationError",
-        "Result",
-        "RetryPolicy",
-        "RoutingError",
-        "Runtime",
-        "StreamletError",
-        "WiringError",
-        "current_flow",
-        "each",
-        "loop",
-        "named",
+def test_top_level_exports_exact_20() -> None:
+    expected = [
         "node",
-        "par",
+        "Node",
+        "Flow",
+        "Runtime",
+        "RetryPolicy",
+        "Result",
+        "ErrorRecord",
+        "parallel",
+        "each",
         "route",
+        "loop",
         "safe",
-    }
-    assert len(streamlet.__all__) == 19
-    assert set(streamlet.__all__) == expected
-    assert streamlet.__all__ == sorted(
-        streamlet.__all__, key=lambda s: (s.islower(), s)
-    )
+        "alias",
+        "CAUGHT_ERROR",
+        "current_context",
+        "StreamletError",
+        "FlowDefinitionError",
+        "InputValidationError",
+        "OutputValidationError",
+        "RoutingError",
+    ]
+    assert len(streamlet.__all__) == 20
+    assert streamlet.__all__ == expected
     for name in expected:
         assert hasattr(streamlet, name)
+    assert not hasattr(Flow, "to_mermaid")
+    assert not hasattr(plugins_mod, "FlowCompiler")
 
 
 def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
-    expected_ir_all = {
-        "EMPTY_MAP",
-        "Bind",
-        "Catch",
-        "Error",
-        "ErrorSentinel",
-        "Expr",
-        "ExtExpr",
-        "Loop",
-        "Map",
-        "Named",
-        "NodeExpr",
-        "NodeSpec",
-        "OutputRef",
-        "Par",
-        "RetryPolicy",
-        "Route",
-        "Safe",
-        "Seq",
-        "StepPath",
-        "default_flow_name",
-        "extract_subflow_expr",
-        "format_step_path",
-        "freeze_mapping",
-        "iter_children_with_segments",
-        "parse_step_path",
-        "topology_digest",
-        "walk_expr",
-    }
-    assert set(ir_mod.__all__) == expected_ir_all
-    assert len(ir_mod.__all__) == 27
+    assert len(exceptions_mod.__all__) == 10
+    assert len(compiler_mod.__all__) == 5
+    assert len(plugins_mod.__all__) == 19
+    assert len(validation_mod.__all__) == 4
+    assert len(runner_mod.__all__) == 6
+    assert len(runtime_mod.__all__) == 2
+    assert len(flow_mod.__all__) == 10
+    assert len(steps_mod.__all__) == 28
 
-    expected_local_all = {
-        "LocalExecutor",
-        "LocalRunner",
-        "LoggingMiddleware",
-        "RetryMiddleware",
-        "TimeoutMiddleware",
-        "default_middlewares",
-    }
-    assert set(local_mod.__all__) == expected_local_all
-    assert not hasattr(local_mod, "toggle_validation_middleware")
-
-    assert "ChildEvaluator" in spi.__all__
+    assert not hasattr(runner_mod, "toggle_validation_middleware")
+    assert "ChildEvaluator" in plugins_mod.__all__
     assert "_seen" not in inspect.signature(ErrorRecord.from_exception).parameters
+
     expected_rt_kw = [
         "concurrency",
         "resources",
@@ -524,14 +519,17 @@ def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
         "extensions",
     ]
     assert list(inspect.signature(Runtime.__init__).parameters)[2:] == expected_rt_kw
-    assert list(inspect.signature(Runtime.with_).parameters)[2:] == expected_rt_kw
+    assert list(inspect.signature(Runtime.override).parameters)[2:] == expected_rt_kw
 
-    with pytest.raises(WiringError, match="Flow expects an IR Expr"):
+    with pytest.raises(FlowDefinitionError, match="Flow expects a FlowStep"):
         Flow("bad")  # type: ignore[arg-type]
 
-    @node
+    @node(discard_output=False, metadata={"tier": "fast"})
     def identity(x: int) -> int:
         return x
+
+    assert identity.discard_output is False
+    assert identity.metadata == FrozenMap({"tier": "fast"})
 
     plain_call = NodeCall("r", "f", "/@id", identity.spec, args=(1,))
     assert plain_call.remaining_timeout() is None
@@ -539,7 +537,13 @@ def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
 
     ev = threading.Event()
     timed_call = NodeCall(
-        "r", "f", "/@id", identity.spec, args=(1,), timeout_s=3.5, cancel_event=ev
+        "r",
+        "f",
+        "/@id",
+        identity.spec,
+        args=(1,),
+        timeout_seconds=3.5,
+        cancel_event=ev,
     )
     assert timed_call.remaining_timeout() == 3.5
     assert timed_call.is_cancelled() is False
@@ -547,94 +551,109 @@ def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
     assert timed_call.is_cancelled() is True
 
 
-def test_architecture_invariants_dag_layers_and_runtime_hygiene() -> None:
+def test_architecture_13_module_dag_layers_and_zero_asyncio() -> None:
     pkg_dir = Path(__file__).resolve().parents[1] / "src" / "streamlet"
     py_files = sorted(pkg_dir.rglob("*.py"))
-    assert py_files
-    mod_names = {"streamlet" if p.stem == "__init__" else p.stem for p in py_files}
+    layers = {
+        "exceptions": 0,
+        "_route_key": 0,
+        "_helpers": 1,
+        "steps": 2,
+        "compiler": 3,
+        "plugins": 4,
+        "validation": 5,
+        "_concurrency": 5,
+        "_middlewares": 6,
+        "runner": 7,
+        "runtime": 8,
+        "flow": 9,
+        "streamlet": 10,
+    }
+    actual_mods = {"streamlet" if p.stem == "__init__" else p.stem for p in py_files}
+    assert actual_mods == set(layers)
+    assert len(py_files) == 13
+    assert len([m for m in actual_mods if m.startswith("_")]) == 4
+    assert len([m for m in actual_mods if not m.startswith("_")]) == 9
 
-    graph: dict[str, set[str]] = {}
+    dispatch_guards = 0
     for py_file in py_files:
         mod = "streamlet" if py_file.stem == "__init__" else py_file.stem
-        tree = ast.parse(py_file.read_text(encoding="utf-8"))
-
-        # 1. Zero top-level asyncio imports in src/streamlet/
-        for stmt in tree.body:
-            if isinstance(stmt, ast.Import):
-                for alias in stmt.names:
-                    assert alias.name != "asyncio" and not alias.name.startswith(
-                        "asyncio."
-                    ), f"Forbidden top-level asyncio import in {py_file}"
-            elif isinstance(stmt, ast.ImportFrom) and stmt.module:
-                assert stmt.module != "asyncio" and not stmt.module.startswith(
-                    "asyncio."
-                ), f"Forbidden top-level asyncio import in {py_file}"
-
-        # 2. Zero direct instantiation of get_cancelled_exc_class()(...) in src/
+        source = py_file.read_text(encoding="utf-8")
+        tree = ast.parse(source)
         deps: set[str] = set()
         for ast_node in ast.walk(tree):
-            if (
-                isinstance(ast_node, ast.Call)
-                and isinstance(ast_node.func, ast.Call)
-                and isinstance(ast_node.func.func, ast.Attribute)
-                and ast_node.func.func.attr == "get_cancelled_exc_class"
-            ):
-                raise AssertionError(
-                    f"Forbidden get_cancelled_exc_class() instantiation in {py_file}"
-                )
             if isinstance(ast_node, ast.Import):
-                for alias in ast_node.names:
-                    if alias.name == "streamlet":
+                for item in ast_node.names:
+                    assert item.name != "asyncio" and not item.name.startswith(
+                        "asyncio."
+                    ), f"Forbidden asyncio import in {py_file}"
+                    if item.name == "streamlet":
                         deps.add("streamlet")
-                    elif alias.name.startswith("streamlet."):
-                        deps.add(alias.name.split(".")[1])
+                    elif item.name.startswith("streamlet."):
+                        deps.add(item.name.split(".")[1])
             elif isinstance(ast_node, ast.ImportFrom) and ast_node.module:
+                assert ast_node.module != "asyncio" and not ast_node.module.startswith(
+                    "asyncio."
+                ), f"Forbidden asyncio import in {py_file}"
                 if ast_node.module == "streamlet":
-                    for alias in ast_node.names:
-                        if alias.name in mod_names:
-                            deps.add(alias.name)
+                    for item in ast_node.names:
+                        if item.name in actual_mods:
+                            deps.add(item.name)
                 elif ast_node.module.startswith("streamlet."):
                     deps.add(ast_node.module.split(".")[1])
-        graph[mod] = deps
-
-    # 3. Strict acyclic module dependency graph (including TYPE_CHECKING imports)
-    visiting: set[str] = set()
-    visited: set[str] = set()
-
-    def _dfs(node_mod: str, trail: list[str]) -> None:
-        visiting.add(node_mod)
-        for dep in sorted(graph.get(node_mod, ())):
-            if dep in visiting:
-                cycle = " -> ".join([*trail, dep])
-                raise AssertionError(f"Module import cycle detected: {cycle}")
-            if dep not in visited:
-                _dfs(dep, [*trail, dep])
-        visiting.remove(node_mod)
-        visited.add(node_mod)
-
-    for mod in sorted(graph):
-        if mod not in visited:
-            _dfs(mod, [mod])
-
-    # 4. Layer boundary invariants: lower modules never depend on public facades
-    facades = {"dsl", "runtime", "streamlet"}
-    assert graph.get("exceptions", set()) == set(), (
-        f"exceptions must not depend on internal modules: {graph.get('exceptions')}"
-    )
-    assert graph.get("_route_key", set()) == set(), (
-        f"_route_key must not depend on internal modules: {graph.get('_route_key')}"
-    )
-    assert graph.get("_primitives", set()) <= {"exceptions"}, (
-        f"_primitives may only depend on exceptions: {graph.get('_primitives')}"
-    )
-    assert "local" not in graph.get("_middlewares", set()), (
-        f"_middlewares must not depend on local: {graph.get('_middlewares')}"
-    )
-    assert not (graph.get("runtime", set()) & {"dsl", "streamlet"})
-    assert "streamlet" not in graph.get("dsl", set())
-    for mod, deps in graph.items():
-        if mod not in facades:
-            illegal = deps & facades
-            assert not illegal, (
-                f"Lower module {mod!r} must not depend on high-level facade {illegal}"
+            elif isinstance(ast_node, ast.Call):
+                if (
+                    isinstance(ast_node.func, ast.Name)
+                    and ast_node.func.id == "assert_all_step_types_covered"
+                ):
+                    dispatch_guards += 1
+                if (
+                    isinstance(ast_node.func, ast.Call)
+                    and isinstance(ast_node.func.func, ast.Attribute)
+                    and ast_node.func.func.attr == "get_cancelled_exc_class"
+                ):
+                    raise AssertionError(
+                        f"Forbidden get_cancelled_exc_class() call in {py_file}"
+                    )
+        for dep in deps:
+            assert layers[dep] < layers[mod], (
+                f"Layer violation: {mod} (L{layers[mod]}) imports "
+                f"{dep} (L{layers[dep]})"
             )
+    assert dispatch_guards == 5
+
+
+def test_suite_hygiene_imports_monkeypatch_and_compact_tests() -> None:
+    tests_dir = Path(__file__).resolve().parents[1] / "tests"
+    for py_file in sorted(tests_dir.glob("test_usecase_*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        for ast_node in ast.walk(tree):
+            if isinstance(ast_node, ast.Import):
+                for item in ast_node.names:
+                    assert not item.name.startswith("streamlet._"), (
+                        f"Private import {item.name!r} in {py_file.name}"
+                    )
+            elif isinstance(ast_node, ast.ImportFrom) and ast_node.module:
+                assert not ast_node.module.startswith("streamlet._"), (
+                    f"Private import from {ast_node.module!r} in {py_file.name}"
+                )
+            elif (
+                isinstance(ast_node, ast.Call)
+                and isinstance(ast_node.func, ast.Attribute)
+                and ast_node.func.attr == "setattr"
+                and ast_node.args
+                and isinstance(ast_node.args[0], ast.Constant)
+                and isinstance(ast_node.args[0].value, str)
+                and ast_node.args[0].value.startswith("streamlet.")
+            ):
+                raise AssertionError(
+                    f"Internal monkeypatch {ast_node.args[0].value!r} in {py_file.name}"
+                )
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+                stmt.name.startswith("test_")
+            ):
+                length = (stmt.end_lineno or stmt.lineno) - stmt.lineno + 1
+                assert length < 100, (
+                    f"{py_file.name}:{stmt.name} is {length} lines (must be < 100)"
+                )

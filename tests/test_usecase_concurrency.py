@@ -12,16 +12,16 @@ import anyio.lowlevel
 import pytest
 
 from streamlet import (
-    Error,
+    CAUGHT_ERROR,
     ErrorRecord,
+    FlowDefinitionError,
     RetryPolicy,
     Runtime,
     StreamletError,
-    WiringError,
-    current_flow,
+    current_context,
     each,
     node,
-    par,
+    parallel,
     safe,
 )
 from streamlet.exceptions import (
@@ -30,8 +30,8 @@ from streamlet.exceptions import (
     NodeTimeoutError,
     RetryExhaustedError,
 )
-from streamlet.ir import EMPTY_MAP
-from streamlet.local import (
+from streamlet.plugins import NextCall, NodeCall, dumps, loads
+from streamlet.runner import (
     LocalExecutor,
     LocalRunner,
     RetryMiddleware,
@@ -39,7 +39,7 @@ from streamlet.local import (
     default_middlewares,
 )
 from streamlet.runtime import current_runtime
-from streamlet.spi import NextCall, NodeCall, dumps, loads
+from streamlet.steps import EMPTY_MAPPING
 from streamlet.validation import PydanticValidationMiddleware
 from tests.conftest import BaseExcGroup, ExcGroup, TaggedFuncExecutor
 
@@ -60,7 +60,7 @@ async def test_par_zero_deepcopy_and_fail_fast_cancellation() -> None:
         seen_ids.append(id(payload["token"]))
         return 2
 
-    res = await par(branch_a, branch_b).arun(shared)
+    res = await parallel(branch_a, branch_b).arun(shared)
     assert res == (1, 2)
     assert len(seen_ids) == 2 and seen_ids[0] == seen_ids[1] == id(shared["token"])
 
@@ -81,7 +81,7 @@ async def test_par_zero_deepcopy_and_fail_fast_cancellation() -> None:
         raise ValueError("fast fail")
 
     with pytest.raises(ValueError, match="fast fail"):
-        await par(slow_branch, fail_branch).arun(1)
+        await parallel(slow_branch, fail_branch).arun(1)
     assert cancelled is True
 
 
@@ -126,7 +126,7 @@ async def test_each_and_runtime_concurrency_caps_are_deterministic() -> None:
         return x
 
     assert await rt.arun(
-        par(par_worker(1), par_worker(2), par_worker(3), par_worker(4))
+        parallel(par_worker(1), par_worker(2), par_worker(3), par_worker(4))
     ) == (1, 2, 3, 4)
     assert par_peak == 2
 
@@ -187,42 +187,48 @@ async def test_parallel_exception_group_merging_and_single_branch_cause() -> Non
         return f"any:{err.message}"
 
     with pytest.raises(BaseException) as raw_grp:
-        await par(fail_val_a, fail_val_b).arun()
+        await parallel(fail_val_a, fail_val_b).arun()
     assert len(getattr(raw_grp.value, "exceptions", ())) == 2
 
     caught_same = await (
-        par(fail_val_a, fail_val_b)
-        | {ValueError: fallback(err=Error), Exception: fallback_any(err=Error)}
+        parallel(fail_val_a, fail_val_b)
+        | {
+            ValueError: fallback(err=CAUGHT_ERROR),
+            Exception: fallback_any(err=CAUGHT_ERROR),
+        }
     ).arun()
     assert caught_same.startswith("caught:")
     assert "ValueError: branch-a" in caught_same
     assert "ValueError: branch-b" in caught_same
 
     with pytest.raises(Exception, match="TaskGroup"):
-        await (par(fail_val_a, fail_key) | {ValueError: fallback(err=Error)}).arun()
+        await (
+            parallel(fail_val_a, fail_key) | {ValueError: fallback(err=CAUGHT_ERROR)}
+        ).arun()
     caught_mixed = await (
-        par(fail_val_a, fail_key) | {(ValueError, KeyError): fallback(err=Error)}
+        parallel(fail_val_a, fail_key)
+        | {(ValueError, KeyError): fallback(err=CAUGHT_ERROR)}
     ).arun()
     assert "ValueError: branch-a" in caught_mixed and "KeyError:" in caught_mixed
 
-    safe_res = await safe(par(fail_val_a, fail_val_b)).arun()
+    safe_res = await safe(parallel(fail_val_a, fail_val_b)).arun()
     assert not safe_res.ok and safe_res.error is not None
     assert "ValueError: branch-a" in safe_res.error.message
     assert "ValueError: branch-b" in safe_res.error.message
     assert safe_res.error.cause is not None and safe_res.error.cause.matches(ValueError)
 
-    nested_res = await safe(par(par(fail_val_a, fail_val_b), fail_key)).arun()
+    nested_res = await safe(parallel(parallel(fail_val_a, fail_val_b), fail_key)).arun()
     assert not nested_res.ok and nested_res.error is not None
     assert "ValueError: branch-a" in nested_res.error.message
     assert "ValueError: branch-b" in nested_res.error.message
     assert "KeyError:" in nested_res.error.message
 
     with pytest.raises(ValueError, match="outer-err") as single_err:
-        await par(ok_branch, fail_with_cause).arun()
+        await parallel(ok_branch, fail_with_cause).arun()
     assert isinstance(single_err.value.__cause__, KeyError)
     assert single_err.value.__suppress_context__ is True
 
-    safe_single = await safe(par(ok_branch, fail_with_cause)).arun()
+    safe_single = await safe(parallel(ok_branch, fail_with_cause)).arun()
     assert not safe_single.ok and safe_single.error is not None
     assert safe_single.error.cause is not None
     assert safe_single.error.cause.matches(KeyError)
@@ -235,7 +241,7 @@ async def test_parallel_wiring_and_flow_timeout_penetrate_safe_and_catch() -> No
 
     @node
     async def fail_wiring() -> int:
-        raise WiringError("hard-wire")
+        raise FlowDefinitionError("hard-wire")
 
     @node
     async def fail_flow_timeout() -> int:
@@ -252,7 +258,7 @@ async def test_parallel_wiring_and_flow_timeout_penetrate_safe_and_catch() -> No
     @node
     async def map_dispatch(kind: str) -> int:
         if kind == "wire":
-            raise WiringError("map-wire")
+            raise FlowDefinitionError("map-wire")
         if kind == "timeout":
             raise FlowTimeoutError("map-timeout")
         raise ValueError("map-val")
@@ -262,26 +268,28 @@ async def test_parallel_wiring_and_flow_timeout_penetrate_safe_and_catch() -> No
         return f"caught:{err.message}"
 
     for bad_par, expected_cls in (
-        (par(fail_val, fail_wiring), WiringError),
-        (par(fail_wiring, fail_val), WiringError),
-        (par(fail_val, fail_flow_timeout), FlowTimeoutError),
-        (par(fail_flow_timeout, fail_val), FlowTimeoutError),
+        (parallel(fail_val, fail_wiring), FlowDefinitionError),
+        (parallel(fail_wiring, fail_val), FlowDefinitionError),
+        (parallel(fail_val, fail_flow_timeout), FlowTimeoutError),
+        (parallel(fail_flow_timeout, fail_val), FlowTimeoutError),
     ):
         with pytest.raises(expected_cls):
             await safe(bad_par).arun()
         with pytest.raises(expected_cls):
-            await (bad_par | fallback(err=Error)).arun()
+            await (bad_par | fallback(err=CAUGHT_ERROR)).arun()
         with pytest.raises(expected_cls):
-            await (bad_par | {Exception: fallback(err=Error)}).arun()
+            await (bad_par | {Exception: fallback(err=CAUGHT_ERROR)}).arun()
 
-    with pytest.raises(WiringError, match="map-wire"):
+    with pytest.raises(FlowDefinitionError, match="map-wire"):
         await safe(make_pair >> [map_dispatch, ...]).arun()
-    with pytest.raises(WiringError, match="map-wire"):
-        await ((make_pair >> [map_dispatch, ...]) | fallback(err=Error)).arun()
+    with pytest.raises(FlowDefinitionError, match="map-wire"):
+        await ((make_pair >> [map_dispatch, ...]) | fallback(err=CAUGHT_ERROR)).arun()
     with pytest.raises(FlowTimeoutError, match="map-timeout"):
         await safe(make_timeout_pair >> [map_dispatch, ...]).arun()
     with pytest.raises(FlowTimeoutError, match="map-timeout"):
-        await ((make_timeout_pair >> [map_dispatch, ...]) | fallback(err=Error)).arun()
+        await (
+            (make_timeout_pair >> [map_dispatch, ...]) | fallback(err=CAUGHT_ERROR)
+        ).arun()
 
 
 async def test_parallel_fatal_base_exception_user_group_and_branch_cancel() -> None:
@@ -301,7 +309,7 @@ async def test_parallel_fatal_base_exception_user_group_and_branch_cancel() -> N
         return f"caught:{err.message}"
 
     with pytest.raises(BaseExcGroup) as base_exc:
-        await safe(par(fail_val, fail_base)).arun()
+        await safe(parallel(fail_val, fail_base)).arun()
     assert not isinstance(base_exc.value, Exception)
 
     ready = 0
@@ -324,23 +332,23 @@ async def test_parallel_fatal_base_exception_user_group_and_branch_cancel() -> N
         return await _sync_raise(_CustomBase("fatal"))
 
     with pytest.raises(BaseExcGroup) as fatal_grp:
-        await par(raise_sig, raise_fatal).arun()
+        await parallel(raise_sig, raise_fatal).arun()
     assert not isinstance(fatal_grp.value, FlowControlSignal)
 
     user_attempts = 0
 
-    @node(retry=RetryPolicy(max_attempts=3, backoff_s=0.0))
+    @node(retry=RetryPolicy(max_attempts=3, delay_seconds=0.0))
     async def user_group_wiring() -> int:
         nonlocal user_attempts
         user_attempts += 1
-        raise ExcGroup("user-tg", [ValueError("v"), WiringError("nested-wire")])
+        raise ExcGroup("user-tg", [ValueError("v"), FlowDefinitionError("nested-wire")])
 
     with pytest.raises(ExcGroup) as caught_eg:
         await safe(user_group_wiring).arun()
-    assert any(isinstance(e, WiringError) for e in caught_eg.value.exceptions)
+    assert any(isinstance(e, FlowDefinitionError) for e in caught_eg.value.exceptions)
     assert user_attempts == 1
     with pytest.raises(ExcGroup):
-        await (user_group_wiring | fallback(err=Error)).arun()
+        await (user_group_wiring | fallback(err=CAUGHT_ERROR)).arun()
 
     # CancelledError in branch cancels sibling and raises non-retryable StreamletError
     sibling_cancelled = False
@@ -365,7 +373,7 @@ async def test_parallel_fatal_base_exception_user_group_and_branch_cancel() -> N
     with pytest.raises(
         StreamletError, match="Parallel branch cancelled unexpectedly"
     ) as par_cancel_err:
-        await Runtime().arun(par(raise_cancel_branch, slow_ok_branch))
+        await Runtime().arun(parallel(raise_cancel_branch, slow_ok_branch))
     assert par_cancel_err.value.retryable is False
     assert sibling_cancelled is True
 
@@ -404,21 +412,21 @@ async def test_control_signal_penetrates_par_retry_catch_and_safe() -> None:
         return "recovered"
 
     with pytest.raises(FlowControlSignal, match="w-sig"):
-        await Runtime().arun(safe(par(wait_sig, fail_same_tick)))
+        await Runtime().arun(safe(parallel(wait_sig, fail_same_tick)))
     assert set(raised) == {"sig", "val"}
 
     raised.clear()
     ready_count = 0
     both_ready = anyio.Event()
     with pytest.raises(FlowControlSignal, match="w-sig"):
-        await Runtime().arun(par(wait_sig, fail_same_tick) | fallback)
+        await Runtime().arun(parallel(wait_sig, fail_same_tick) | fallback)
     assert set(raised) == {"sig", "val"}
 
 
 async def test_parallel_timeout_retry_chaos_no_silent_none() -> None:
     @node(
         timeout=0.003,
-        retry=RetryPolicy(max_attempts=3, backoff_s=0.001),
+        retry=RetryPolicy(max_attempts=3, delay_seconds=0.001),
     )
     async def jittery(val: int) -> int:
         delay = 0.0045 if (val % 3 == 0) else 0.001
@@ -426,7 +434,7 @@ async def test_parallel_timeout_retry_chaos_no_silent_none() -> None:
         return val + 100
 
     rt = Runtime(concurrency=2)
-    flow = par(jittery(1), jittery(2), jittery(3), jittery(4)).compile()
+    flow = parallel(jittery(1), jittery(2), jittery(3), jittery(4)).compile()
     successes = 0
     timeouts = 0
     for _ in range(180):
@@ -449,10 +457,10 @@ async def test_bounded_runtime_reentry_and_running_loop_guards() -> None:
     def inc(x: int) -> int:
         return x + 1
 
-    with pytest.raises(WiringError, match="running event loop"):
+    with pytest.raises(FlowDefinitionError, match="running event loop"):
         Runtime().run(inc, 1)
     with pytest.raises(LookupError):
-        current_flow()
+        current_context()
 
     bounded = Runtime(concurrency=2)
 
@@ -464,27 +472,27 @@ async def test_bounded_runtime_reentry_and_running_loop_guards() -> None:
     async def async_reenter(x: int) -> int:
         return await bounded.arun(inc, x)
 
-    with pytest.raises(WiringError, match="Cannot re-enter bounded Runtime"):
+    with pytest.raises(FlowDefinitionError, match="Cannot re-enter bounded Runtime"):
         await bounded.arun(async_reenter, 1)
-    with pytest.raises(WiringError, match="Cannot re-enter bounded Runtime"):
+    with pytest.raises(FlowDefinitionError, match="Cannot re-enter bounded Runtime"):
         await bounded.arun(safe(sync_reenter), 1)
 
 
 async def test_runtime_immutability_lifo_context_and_serialization() -> None:
     @node
     def read_res(x: int) -> int:
-        return x + current_flow().resource("k")
+        return x + current_context().resource("k")
 
     rt1 = Runtime(resources={"k": 1}, concurrency=2)
-    rt2 = rt1.with_(resources={"k": 10}, strict_tags=True)
+    rt2 = rt1.override(resources={"k": 10}, strict_tags=True)
     assert rt1.resources["k"] == 1 and rt2.resources["k"] == 10
     assert rt1.concurrency == 2 and rt2.strict_tags is True
     assert rt1.default_executor is not None
-    assert rt1.extensions == EMPTY_MAP and rt1.executors == ()
-    assert rt1.with_() is rt1
-    assert rt1.with_(concurrency=None).concurrency is None
-    assert rt1.with_(resources=None).resources == EMPTY_MAP
-    assert rt1.with_(extensions=None).extensions == EMPTY_MAP
+    assert rt1.extensions == EMPTY_MAPPING and rt1.executors == ()
+    assert rt1.override() is rt1
+    assert rt1.override(concurrency=None).concurrency is None
+    assert rt1.override(resources=None).resources == EMPTY_MAPPING
+    assert rt1.override(extensions=None).extensions == EMPTY_MAPPING
 
     with pytest.raises(AttributeError):
         rt1.foo = 1  # type: ignore[attr-defined]
@@ -531,10 +539,14 @@ def test_runtime_with_derivation_and_validation_middleware_toggling() -> None:
     metrics = MetricsMW()
     attempt_mw = MetricsMW()
     derived = (
-        rt1.with_(default_executor=default_exec)
-        .with_(default_executor=None)
-        .with_(executors=[custom_exec])
-        .with_(middlewares=default_middlewares(outer=[metrics], attempt=[attempt_mw]))
+        rt1.override(default_executor=default_exec)
+        .override(default_executor=None)
+        .override(executors=[custom_exec])
+        .override(
+            middlewares=default_middlewares(
+                before_retry=[metrics], per_attempt=[attempt_mw]
+            )
+        )
     )
     assert isinstance(derived.default_executor, LocalExecutor)
     assert derived.default_executor is not default_exec
@@ -546,14 +558,14 @@ def test_runtime_with_derivation_and_validation_middleware_toggling() -> None:
         PydanticValidationMiddleware,
         TimeoutMiddleware,
     ]
-    no_val = derived.with_(validate=False)
+    no_val = derived.override(validate=False)
     assert [type(m) for m in no_val.middlewares] == [
         MetricsMW,
         RetryMiddleware,
         MetricsMW,
         TimeoutMiddleware,
     ]
-    re_val = no_val.with_(validate=True)
+    re_val = no_val.override(validate=True)
     assert [type(m) for m in re_val.middlewares] == [
         MetricsMW,
         RetryMiddleware,
@@ -561,20 +573,21 @@ def test_runtime_with_derivation_and_validation_middleware_toggling() -> None:
         PydanticValidationMiddleware,
         TimeoutMiddleware,
     ]
-    assert re_val.with_(validate=True).middlewares == re_val.middlewares
+    assert re_val.override(validate=True).middlewares == re_val.middlewares
     assert [
         type(m)
         for m in Runtime(middlewares=[metrics, TimeoutMiddleware()])
-        .with_(validate=True)
+        .override(validate=True)
         .middlewares
     ] == [MetricsMW, PydanticValidationMiddleware, TimeoutMiddleware]
     assert [
-        type(m) for m in Runtime(middlewares=[metrics]).with_(validate=True).middlewares
+        type(m)
+        for m in Runtime(middlewares=[metrics]).override(validate=True).middlewares
     ] == [MetricsMW, PydanticValidationMiddleware]
-    assert Runtime(middlewares=()).with_(validate=False).middlewares == ()
+    assert Runtime(middlewares=()).override(validate=False).middlewares == ()
 
     new_runner = LocalRunner()
-    assert rt1.with_(runner=new_runner).runner is new_runner
+    assert rt1.override(runner=new_runner).runner is new_runner
 
 
 async def test_runtime_and_local_runner_argument_validation() -> None:
@@ -599,20 +612,20 @@ async def test_runtime_and_local_runner_argument_validation() -> None:
         LocalRunner(extensions={" ": lambda ctx: None})  # type: ignore[dict-item]
     with pytest.raises(ValueError, match="concurrency"):
         LocalRunner(concurrency=0)
-    with pytest.raises(WiringError, match="Expected Flow"):
+    with pytest.raises(FlowDefinitionError, match="Expected Flow"):
         await rt1.arun(123)  # type: ignore[arg-type]
-    with pytest.raises(WiringError, match="Cannot specify both middlewares"):
-        rt1.with_(middlewares=(), validate=False)
-    with pytest.raises(WiringError, match="Cannot specify both middlewares"):
+    with pytest.raises(FlowDefinitionError, match="Cannot specify both middlewares"):
+        rt1.override(middlewares=(), validate=False)
+    with pytest.raises(FlowDefinitionError, match="Cannot specify both middlewares"):
         Runtime(middlewares=(), validate=False)
-    with pytest.raises(WiringError, match="Cannot combine custom FlowRunner"):
+    with pytest.raises(FlowDefinitionError, match="Cannot combine custom FlowRunner"):
         Runtime(runner=LocalRunner(), validate=True)
-    with pytest.raises(WiringError, match="Cannot combine runner"):
-        rt1.with_(runner=LocalRunner(), strict_tags=True)
+    with pytest.raises(FlowDefinitionError, match="Cannot combine runner"):
+        rt1.override(runner=LocalRunner(), strict_tags=True)
     with pytest.raises(TypeError, match="runner must implement FlowRunner"):
-        rt1.with_(runner=None)  # type: ignore[call-overload]
-    with pytest.raises(WiringError, match="Cannot combine runner"):
-        rt1.with_(runner=None, concurrency=2)  # type: ignore[call-overload]
+        rt1.override(runner=None)  # type: ignore[call-overload]
+    with pytest.raises(FlowDefinitionError, match="Cannot combine runner"):
+        rt1.override(runner=None, concurrency=2)  # type: ignore[call-overload]
 
     for bad_map in ([1, 2], [], 123):
         with pytest.raises(TypeError, match="Expected a Mapping"):
@@ -622,9 +635,9 @@ async def test_runtime_and_local_runner_argument_validation() -> None:
         with pytest.raises(TypeError, match="Expected a Mapping"):
             LocalRunner(extensions=bad_map)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="Expected a Mapping"):
-            await rt1.aexecute(add_one, args=(1,), metadata=bad_map)  # type: ignore[arg-type]
+            await rt1.arun_with(add_one, args=(1,), metadata=bad_map)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="Expected a Mapping"):
-            await rt1.aexecute(add_one, kwargs=bad_map)  # type: ignore[arg-type]
+            await rt1.arun_with(add_one, kwargs=bad_map)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="Expected a Mapping"):
             await LocalRunner().arun(add_one.compile(), kwargs=bad_map)  # type: ignore[arg-type]
 
@@ -634,9 +647,9 @@ async def test_runtime_and_local_runner_argument_validation() -> None:
         with pytest.raises(TypeError, match="strict_tags must be a bool"):
             Runtime(strict_tags=bad_bool)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="validate must be a bool"):
-            rt1.with_(validate=bad_bool)  # type: ignore[arg-type]
+            rt1.override(validate=bad_bool)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="strict_tags must be a bool"):
-            rt1.with_(strict_tags=bad_bool)  # type: ignore[arg-type]
+            rt1.override(strict_tags=bad_bool)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="strict_tags must be a bool"):
             LocalRunner(strict_tags=bad_bool)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="validate must be a bool"):
@@ -647,7 +660,7 @@ async def test_runtime_and_local_runner_argument_validation() -> None:
 
     @node
     def read_k(x: int) -> int:
-        return x + current_flow().resource("k")
+        return x + current_context().resource("k")
 
     def _sync_with_ctx() -> int:
         with rt_ctx:

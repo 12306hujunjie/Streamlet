@@ -10,11 +10,11 @@ import warnings
 import weakref
 from collections.abc import Generator, Iterable, Iterator
 from dataclasses import dataclass
-from typing import Annotated, Any, ForwardRef
+from typing import Annotated, Any, ForwardRef, Generic, TypeVar
 
 import anyio
 import pytest
-from pydantic import BaseModel, ConfigDict
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field
 from typing_extensions import TypedDict as ExtTypedDict
 
 if sys.version_info >= (3, 11):
@@ -107,6 +107,116 @@ class _CustomIntIter(Iterator[int]):
 
     def __next__(self) -> int:
         return next(self._inner)
+
+
+_TItem = TypeVar("_TItem")
+
+
+class _TaggedIter(Iterator[int]):
+    def __init__(self, items: Iterable[int], *, tag: str = "init") -> None:
+        self._items = [int(v) for v in items]
+        self._idx = 0
+        self.tag = tag
+
+    def peek(self) -> int | None:
+        return self._items[self._idx] if self._idx < len(self._items) else None
+
+    def __next__(self) -> int:
+        if self._idx >= len(self._items):
+            raise StopIteration
+        val = self._items[self._idx]
+        self._idx += 1
+        return val
+
+
+class _GenericIter(Generic[_TItem], Iterator[_TItem]):
+    def __init__(self, items: Iterable[_TItem], *, tag: str = "gen") -> None:
+        self._items = list(items)
+        self._idx = 0
+        self.tag = tag
+
+    def peek(self) -> _TItem | None:
+        return self._items[self._idx] if self._idx < len(self._items) else None
+
+    def __next__(self) -> _TItem:
+        if self._idx >= len(self._items):
+            raise StopIteration
+        val = self._items[self._idx]
+        self._idx += 1
+        return val
+
+
+class _CustomIterModel(BaseModel):
+    items: list[int]
+    cursor: int = 0
+    tag: str = "model"
+
+    def peek(self) -> int | None:
+        return self.items[self.cursor] if self.cursor < len(self.items) else None
+
+    def __iter__(self) -> _CustomIterModel:  # type: ignore[override]
+        return self
+
+    def __next__(self) -> int:
+        if self.cursor >= len(self.items):
+            raise StopIteration
+        val = self.items[self.cursor]
+        self.cursor += 1
+        return val
+
+
+@dataclass
+class _IterDC:
+    items: list[int]
+    cursor: int = 0
+    tag: str = "dc"
+
+    def peek(self) -> int | None:
+        return self.items[self.cursor] if self.cursor < len(self.items) else None
+
+    def __iter__(self) -> _IterDC:
+        return self
+
+    def __next__(self) -> int:
+        if self.cursor >= len(self.items):
+            raise StopIteration
+        val = self.items[self.cursor]
+        self.cursor += 1
+        return val
+
+
+def _coerce_tagged_iter(value: Any) -> Any:
+    if isinstance(value, list):
+        return _TaggedIter(value, tag="from-list")
+    return value
+
+
+def _retag_iter(value: _TaggedIter) -> _TaggedIter:
+    return _TaggedIter(list(value), tag=f"{value.tag}+after")
+
+
+def _coerce_generic_int_iter(value: Any) -> Any:
+    if isinstance(value, list):
+        return _GenericIter([int(v) for v in value], tag="generic-list")
+    return value
+
+
+_BeforeTagged = Annotated[_TaggedIter, BeforeValidator(_coerce_tagged_iter)]
+_AfterTagged = Annotated[_TaggedIter, AfterValidator(_retag_iter)]
+_UnionModelOrIter = Annotated[
+    _CustomIterModel | Iterable[int], Field(union_mode="left_to_right")
+]
+_UnionBeforeOrIter = Annotated[
+    _BeforeTagged | Iterable[int], Field(union_mode="left_to_right")
+]
+_UnionGenericOrIter = Annotated[
+    Annotated[_GenericIter[int], BeforeValidator(_coerce_generic_int_iter)]
+    | Iterable[int],
+    Field(union_mode="left_to_right"),
+]
+_UnionDictOrIter = Annotated[
+    DictSchema | Iterable[int], Field(union_mode="left_to_right")
+]
 
 
 _DEFAULT_BOX = DataBox(1)
@@ -1012,3 +1122,138 @@ def test_validation_plan_complex_signatures_step_path_and_cache_lifecycle() -> N
     assert ref() is None
     clear_validation_cache()
     assert rt.run(complex_sig, 1, kw_only="after-clear")["kw"] == "after-clear"
+
+
+def test_custom_validators_models_and_dataclasses_preserve_iterator_types() -> None:
+    @node
+    def use_before(it: _BeforeTagged) -> tuple[type[Any], str, int | None, list[int]]:
+        return type(it), it.tag, it.peek(), list(it)
+
+    @node
+    def use_after(it: _AfterTagged) -> tuple[type[Any], str, int | None, list[int]]:
+        return type(it), it.tag, it.peek(), list(it)
+
+    @node
+    def use_model(
+        it: _CustomIterModel,
+    ) -> tuple[type[Any], str, int | None, list[int]]:
+        return type(it), it.tag, it.peek(), list(it)
+
+    @node
+    def use_dc(it: _IterDC) -> tuple[type[Any], str, int | None, list[int]]:
+        return type(it), it.tag, it.peek(), list(it)
+
+    rt = Runtime()
+    assert rt.run(use_before, ["1", "2"]) == (_TaggedIter, "from-list", 1, [1, 2])
+    assert rt.run(use_after, _TaggedIter([3, 4], tag="raw")) == (
+        _TaggedIter,
+        "raw+after",
+        3,
+        [3, 4],
+    )
+    assert rt.run(use_model, {"items": ["5", "6"], "tag": "m1"}) == (
+        _CustomIterModel,
+        "m1",
+        5,
+        [5, 6],
+    )
+    assert rt.run(use_dc, {"items": ["7", "8"], "tag": "d1"}) == (
+        _IterDC,
+        "d1",
+        7,
+        [7, 8],
+    )
+
+    coerced_before = validate_value(["9", "10"], _BeforeTagged)
+    assert isinstance(coerced_before, _TaggedIter) and coerced_before.peek() == 9
+    coerced_model = validate_value({"items": ["11"]}, _CustomIterModel)
+    assert isinstance(coerced_model, _CustomIterModel) and coerced_model.tag == "model"
+    with pytest.raises(InputValidationError):
+        rt.run(use_model, {"items": ["bad"]})
+    with pytest.raises(InputValidationError):
+        rt.run(use_dc, {"items": ["bad"]})
+
+
+def test_lazy_iterator_unions_aliases_and_generic_iterators() -> None:
+    @node
+    def accept_model_union(v: _UnionModelOrIter) -> Any:
+        if isinstance(v, _CustomIterModel):
+            return ("model", v.tag, v.peek(), list(v))
+        return ("iter", list(v))
+
+    @node
+    def accept_before_union(v: _UnionBeforeOrIter) -> Any:
+        if isinstance(v, _TaggedIter):
+            return ("tagged", v.tag, v.peek(), list(v))
+        return ("iter", list(v))
+
+    @node
+    def accept_generic_union(v: _UnionGenericOrIter) -> Any:
+        if isinstance(v, _GenericIter):
+            return ("generic", v.tag, v.peek(), list(v))
+        return ("iter", list(v))
+
+    @node
+    def accept_plain_union(v: Iterable[int] | _CustomIterModel) -> list[int]:
+        return list(v)
+
+    @node
+    def accept_opt_iter(v: Annotated[Iterable[int], "meta"] | None) -> list[int] | None:
+        return None if v is None else list(v)
+
+    @node
+    def accept_td_union(v: _UnionDictOrIter) -> Any:
+        return v if isinstance(v, dict) else list(v)
+
+    rt = Runtime()
+    assert rt.run(accept_model_union, {"items": ["1", "2"], "tag": "u"}) == (
+        "model",
+        "u",
+        1,
+        [1, 2],
+    )
+    assert rt.run(accept_before_union, ["3", "4"]) == (
+        "tagged",
+        "from-list",
+        3,
+        [3, 4],
+    )
+    assert rt.run(accept_generic_union, ["5", "6"]) == (
+        "generic",
+        "generic-list",
+        5,
+        [5, 6],
+    )
+    assert rt.run(accept_opt_iter, None) is None
+    assert rt.run(accept_td_union, {"tag": "ok"}) == {"tag": "ok"}
+
+    for fn_node in (
+        accept_model_union,
+        accept_before_union,
+        accept_generic_union,
+        accept_plain_union,
+        accept_opt_iter,
+        accept_td_union,
+    ):
+        with pytest.raises(InputValidationError):
+            rt.run(fn_node, (x for x in ["1", "bad"]))
+
+    dup_ann = Annotated[Iterable[int], "a"] | Annotated[Iterable[int], "b"]
+    dup_it = iter(validate_value((x for x in ["1", "bad"]), dup_ann))
+    assert next(dup_it) == 1
+    with pytest.raises(InputValidationError):
+        next(dup_it)
+
+    if sys.version_info >= (3, 12):
+        src = (
+            "from collections.abc import Iterable\n"
+            "type IntStream = Iterable[int]\n"
+            "type RecStream = Iterable[int] | RecStream\n"
+        )
+        ns: dict[str, Any] = {}
+        exec(compile(src, "<pep695_lazy_iter>", "exec"), ns)
+        for alias_key in ("IntStream", "RecStream"):
+            it = iter(validate_value((x for x in ["7", "bad"]), ns[alias_key]))
+            assert next(it) == 7
+            with pytest.raises(InputValidationError):
+                next(it)

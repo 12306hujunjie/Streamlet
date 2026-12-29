@@ -5,13 +5,25 @@ from __future__ import annotations
 import inspect
 import sys
 import threading
+import typing
 import warnings
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from functools import lru_cache
-from typing import Any, Final, ForwardRef, TypeAlias, get_type_hints
+from types import UnionType
+from typing import (
+    Annotated,
+    Any,
+    Final,
+    ForwardRef,
+    TypeAlias,
+    Union,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
 
 from pydantic import ConfigDict, PydanticUserError, TypeAdapter, ValidationError
 
@@ -94,14 +106,14 @@ def validate_value(
     step_path: str | None = None,
 ) -> Any:
     """Validate and coerce ``value`` against ``annotation`` using Pydantic v2."""
-    adapter = _get_adapter(annotation)
-    if adapter is None:
+    validator = _get_validator(annotation)
+    if validator is None:
         return value
     error_cls: type[InputValidationError | OutputValidationError] = (
         OutputValidationError if is_output else InputValidationError
     )
     return _run_validator(
-        adapter,
+        validator,
         value,
         error_cls=error_cls,
         context=context,
@@ -112,12 +124,13 @@ def validate_value(
 
 def get_type_adapter(annotation: Any) -> TypeAdapter[Any] | None:
     """Return a cached Pydantic :class:`TypeAdapter` for ``annotation``, or ``None``."""
-    return _get_adapter(annotation)
+    validator = _get_validator(annotation)
+    return None if validator is None else validator.adapter
 
 
 def clear_validation_cache() -> None:
     """Clear the Pydantic adapter, reflection, and warning deduplication caches."""
-    _cached_adapter.cache_clear()
+    _cached_validator.cache_clear()
     with _WARNED_LOCK:
         _WARNED_UNRESOLVED.clear()
     with _REFLECTION_LOCK:
@@ -128,17 +141,24 @@ def clear_validation_cache() -> None:
 
 
 @dataclass(frozen=True, slots=True)
+class _CompiledValidator:
+    adapter: TypeAdapter[Any]
+    may_yield_lazy: bool
+    concrete_types: tuple[type[Any], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class _ValidationPlan:
     signature: inspect.Signature
-    param_validators: Mapping[str, TypeAdapter[Any]]
-    return_validator: TypeAdapter[Any] | None
-    pos_validators: tuple[tuple[str, TypeAdapter[Any] | None], ...] | None
+    param_validators: Mapping[str, _CompiledValidator]
+    return_validator: _CompiledValidator | None
+    pos_validators: tuple[tuple[str, _CompiledValidator | None], ...] | None
     min_pos: int
     max_pos: int
 
 
 def _run_validator(
-    adapter: TypeAdapter[Any],
+    validator: _CompiledValidator,
     value: Any,
     *,
     error_cls: type[InputValidationError | OutputValidationError],
@@ -147,11 +167,18 @@ def _run_validator(
     step_path: str | None = None,
 ) -> Any:
     try:
-        validated = adapter.validate_python(value)
+        validated = validator.adapter.validate_python(value)
     except ValidationError as exc:
         message = f"{context}: {exc}" if context else str(exc)
         raise error_cls(message, node_name=node_name, step_path=step_path) from exc
-    if validated is not value and isinstance(validated, Iterator):
+    if (
+        validator.may_yield_lazy
+        and validated is not value
+        and isinstance(validated, Iterator)
+        and not (
+            validator.concrete_types and isinstance(validated, validator.concrete_types)
+        )
+    ):
         return _ValidatingIterator(
             validated,
             error_cls=error_cls,
@@ -163,7 +190,7 @@ def _run_validator(
 
 
 def _validate_positional_fast(
-    pos_validators: tuple[tuple[str, TypeAdapter[Any] | None], ...],
+    pos_validators: tuple[tuple[str, _CompiledValidator | None], ...],
     args: tuple[Any, ...],
     *,
     node_name: str,
@@ -171,13 +198,13 @@ def _validate_positional_fast(
 ) -> tuple[Any, ...]:
     new_args: list[Any] | None = None
     for index, raw in enumerate(args):
-        param_name, adapter = pos_validators[index]
-        if adapter is None:
+        param_name, validator = pos_validators[index]
+        if validator is None:
             if new_args is not None:
                 new_args.append(raw)
             continue
         validated = _run_validator(
-            adapter,
+            validator,
             raw,
             error_cls=InputValidationError,
             context=f"{node_name}({param_name})",
@@ -212,12 +239,12 @@ def _validate_inputs(
         ) from exc
     changed = False
     for name, raw_value in list(bound.arguments.items()):
-        adapter = plan.param_validators.get(name)
-        if adapter is None:
+        validator = plan.param_validators.get(name)
+        if validator is None:
             continue
         param = signature.parameters[name]
         validated, item_changed = _validate_bound_param(
-            adapter, param, raw_value, node_name=node_name, step_path=step_path
+            validator, param, raw_value, node_name=node_name, step_path=step_path
         )
         if item_changed:
             bound.arguments[name] = validated
@@ -228,7 +255,7 @@ def _validate_inputs(
 
 
 def _validate_bound_param(
-    adapter: TypeAdapter[Any],
+    validator: _CompiledValidator,
     param: inspect.Parameter,
     raw_value: Any,
     *,
@@ -238,7 +265,7 @@ def _validate_bound_param(
     if param.kind is inspect.Parameter.VAR_POSITIONAL:
         validated_items = tuple(
             _run_validator(
-                adapter,
+                validator,
                 item,
                 error_cls=InputValidationError,
                 context=f"{node_name}(*{param.name}[{index}])",
@@ -257,7 +284,7 @@ def _validate_bound_param(
         changed = False
         for key, val in raw_value.items():
             coerced = _run_validator(
-                adapter,
+                validator,
                 val,
                 error_cls=InputValidationError,
                 context=f"{node_name}(**{param.name}[{key!r}])",
@@ -269,7 +296,7 @@ def _validate_bound_param(
             validated_dict[key] = coerced
         return validated_dict, changed
     coerced = _run_validator(
-        adapter,
+        validator,
         raw_value,
         error_cls=InputValidationError,
         context=f"{node_name}({param.name})",
@@ -305,28 +332,24 @@ _UNRESOLVED_ANNOTATION: Final[_UnresolvedAnnotationMarker] = (
 )
 
 
-class _AnnotationHolder:
-    pass
-
-
 def _build_validation_plan(
     signature: inspect.Signature, hints: Mapping[str, Any]
 ) -> _ValidationPlan:
-    param_validators: dict[str, TypeAdapter[Any]] = {}
+    param_validators: dict[str, _CompiledValidator] = {}
     for name in signature.parameters:
         if name in hints:
-            adapter = _get_adapter(hints[name])
-            if adapter is not None:
-                param_validators[name] = adapter
+            validator = _get_validator(hints[name])
+            if validator is not None:
+                param_validators[name] = validator
     return_validator = (
         None
         if signature.return_annotation is inspect.Parameter.empty
-        else _get_adapter(hints.get("return", inspect.Parameter.empty))
+        else _get_validator(hints.get("return", inspect.Parameter.empty))
     )
     params = tuple(signature.parameters.values())
     if all(param.kind in _SIMPLE_POSITIONAL_KINDS for param in params):
-        pos_validators: tuple[tuple[str, TypeAdapter[Any] | None], ...] | None = tuple(
-            (param.name, param_validators.get(param.name)) for param in params
+        pos_validators: tuple[tuple[str, _CompiledValidator | None], ...] | None = (
+            tuple((param.name, param_validators.get(param.name)) for param in params)
         )
         min_pos = sum(1 for param in params if param.default is inspect.Parameter.empty)
         max_pos = len(params)
@@ -448,12 +471,15 @@ def _resolve_single_annotation(
         raw_str = raw
     else:
         return raw
-    holder = _AnnotationHolder()
-    holder.__annotations__ = {"v": raw_str}
+
+    class _Holder:
+        pass
+
+    _Holder.__annotations__ = {"value": raw_str}
     try:
         return get_type_hints(
-            holder, globalns=globalns, localns=localns, include_extras=True
-        )["v"]
+            _Holder, globalns=globalns, localns=localns, include_extras=True
+        )["value"]
     except Exception as exc:
         cache_key = (str(fn_name), str(raw_str))
         should_warn = False
@@ -476,19 +502,81 @@ def _resolve_single_annotation(
 # --- Adapter Construction & Lazy Iterators ---
 
 
-def _get_adapter(annotation: Any) -> TypeAdapter[Any] | None:
+_LAZY_ITERATOR_ORIGINS: Final[tuple[object, ...]] = (
+    Iterable,
+    Generator,
+    typing.Iterable,
+    typing.Generator,
+)
+_SKIP_CONCRETE_TYPES: Final[tuple[type[Any], ...]] = (
+    object,
+    type(None),
+    Iterable,
+    Generator,
+    Iterator,
+)
+
+
+def _supports_isinstance(cls: type[Any]) -> bool:
     try:
-        return _cached_adapter(annotation)
+        isinstance(None, cls)
     except TypeError:
-        return _build_adapter(annotation)
+        return False
+    return True
+
+
+def _inspect_lazy_iterator_target(
+    annotation: Any,
+) -> tuple[bool, tuple[type[Any], ...]]:
+    may_yield_lazy = False
+    concrete: list[type[Any]] = []
+    seen: set[int] = set()
+    stack: list[Any] = [annotation]
+    while stack:
+        current = stack.pop()
+        obj_id = id(current)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+        origin = get_origin(current)
+        if origin is Annotated:
+            stack.append(get_args(current)[0])
+            continue
+        if origin in (Union, UnionType):
+            stack.extend(get_args(current))
+            continue
+        if current in _LAZY_ITERATOR_ORIGINS or origin in _LAZY_ITERATOR_ORIGINS:
+            may_yield_lazy = True
+            continue
+        alias_value = (
+            None if isinstance(current, type) else getattr(current, "__value__", None)
+        )
+        if alias_value is not None:
+            stack.append(alias_value)
+            continue
+        candidate = origin if isinstance(origin, type) else current
+        if (
+            isinstance(candidate, type)
+            and candidate not in _SKIP_CONCRETE_TYPES
+            and _supports_isinstance(candidate)
+        ):
+            concrete.append(candidate)
+    return may_yield_lazy, tuple(dict.fromkeys(concrete))
+
+
+def _get_validator(annotation: Any) -> _CompiledValidator | None:
+    try:
+        return _cached_validator(annotation)
+    except TypeError:
+        return _build_validator(annotation)
 
 
 @lru_cache(maxsize=_ADAPTER_CACHE_SIZE)
-def _cached_adapter(annotation: Any) -> TypeAdapter[Any] | None:
-    return _build_adapter(annotation)
+def _cached_validator(annotation: Any) -> _CompiledValidator | None:
+    return _build_validator(annotation)
 
 
-def _build_adapter(annotation: Any) -> TypeAdapter[Any] | None:
+def _build_validator(annotation: Any) -> _CompiledValidator | None:
     if annotation in (inspect.Parameter.empty, Any, object, _UNRESOLVED_ANNOTATION):
         return None
     try:
@@ -502,7 +590,14 @@ def _build_adapter(annotation: Any) -> TypeAdapter[Any] | None:
             return None
     except Exception:
         return None
-    return adapter if adapter.pydantic_complete else None
+    if not adapter.pydantic_complete:
+        return None
+    may_yield_lazy, concrete_types = _inspect_lazy_iterator_target(annotation)
+    return _CompiledValidator(
+        adapter=adapter,
+        may_yield_lazy=may_yield_lazy,
+        concrete_types=concrete_types,
+    )
 
 
 class _ValidatingIterator(Iterator[Any]):

@@ -61,8 +61,8 @@ def safe_str(obj: Any) -> str:
 
 def require_mapping(mapping: Any) -> Mapping[Any, Any] | None:
     """Validate that ``mapping`` is either ``None`` or a ``Mapping``."""
-    if mapping is None:
-        return None
+    if mapping is None or type(mapping) is dict or type(mapping) is FrozenMap:
+        return cast(Mapping[Any, Any] | None, mapping)
     if not isinstance(mapping, Mapping):
         raise TypeError(f"Expected a Mapping, got {type(mapping).__name__}")
     return mapping
@@ -72,6 +72,10 @@ def freeze_mapping(
     mapping: Mapping[Any, Any] | None, *, recursive: bool = True
 ) -> FrozenMap[Any, Any]:
     """Return an immutable ``immutables.Map`` snapshot of ``mapping``."""
+    if mapping is None or mapping is EMPTY_MAPPING:
+        return EMPTY_MAPPING
+    if not recursive and type(mapping) is FrozenMap:
+        return mapping
     checked = require_mapping(mapping)
     if not checked:
         return EMPTY_MAPPING

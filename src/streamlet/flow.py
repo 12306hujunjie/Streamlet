@@ -44,8 +44,9 @@ _T4 = TypeVar("_T4")
 class Flow(Generic[OutT_co]):
     """Immutable declarative workflow wrapper around a :data:`FlowStep`."""
 
-    __slots__ = ("_step",)
+    __slots__ = ("_step", "_compiled")
     _step: FlowStep
+    _compiled: CompiledFlow | None
     _is_streamlet_flow: Final[bool] = True
 
     def __init__(self, step: FlowStep) -> None:
@@ -54,6 +55,7 @@ class Flow(Generic[OutT_co]):
                 f"Flow expects a FlowStep, got {type(step).__name__!r}"
             )
         object.__setattr__(self, "_step", step)
+        object.__setattr__(self, "_compiled", None)
 
     @property
     def step(self) -> FlowStep:
@@ -67,7 +69,11 @@ class Flow(Generic[OutT_co]):
 
     def compile(self) -> CompiledFlow:
         """Statically compile and validate this flow into a :class:`CompiledFlow`."""
-        return compile_flow(self._step)
+        compiled = self._compiled
+        if compiled is None:
+            compiled = compile_flow(self._step)
+            object.__setattr__(self, "_compiled", compiled)
+        return compiled
 
     def run(self, /, *args: Any, **kwargs: Any) -> OutT_co:
         """Execute synchronously via the active :class:`Runtime`."""

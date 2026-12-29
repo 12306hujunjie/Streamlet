@@ -59,6 +59,12 @@ class TimeoutMiddleware:
         self, call: plugins.NodeCall, call_next: plugins.NextCall
     ) -> Any:
         """Enforce ``call.timeout_seconds`` via ``anyio.fail_after``."""
+        if (
+            call.timeout_seconds is None
+            and call._deadline_mono is None
+            and call._flow_deadline_mono is None
+        ):
+            return await call_next(call)
         budget = _resolve_timeout_budget(call, time.monotonic())
         if budget is None:
             return await call_next(call)
@@ -178,6 +184,8 @@ class LoggingMiddleware:
         self, call: plugins.NodeCall, call_next: plugins.NextCall
     ) -> Any:
         """Log node start, completion duration, suspension, cancellation, or failure."""
+        if not self._logger.isEnabledFor(self._level):
+            return await call_next(call)
         start_ns = time.perf_counter_ns()
         self._logger.log(
             self._level,
@@ -190,53 +198,48 @@ class LoggingMiddleware:
         try:
             result = await call_next(call)
         except FlowControlSignal:
-            duration_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
-            self._logger.log(
-                self._level,
-                "Node suspended: run_id=%s path=%s node=%s attempt=%d ms=%.2f",
-                call.run_id,
-                call.step_path,
-                call.spec.name,
-                call.attempt,
-                duration_ms,
-            )
+            self._log_outcome("suspended", call, start_ns)
             raise
         except anyio.get_cancelled_exc_class():
-            duration_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
-            self._logger.log(
-                self._level,
-                "Node cancelled: run_id=%s path=%s node=%s attempt=%d ms=%.2f",
-                call.run_id,
-                call.step_path,
-                call.spec.name,
-                call.attempt,
-                duration_ms,
-            )
+            self._log_outcome("cancelled", call, start_ns)
             raise
         except Exception as exc:
-            duration_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
+            self._log_outcome("failed", call, start_ns, error=exc)
+            raise
+        self._log_outcome("finished", call, start_ns)
+        return result
+
+    def _log_outcome(
+        self,
+        label: str,
+        call: plugins.NodeCall,
+        start_ns: int,
+        error: BaseException | None = None,
+    ) -> None:
+        duration_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
+        if error is None:
             self._logger.log(
                 self._level,
-                "Node failed: run_id=%s path=%s node=%s attempt=%d ms=%.2f error=%s",
+                "Node %s: run_id=%s path=%s node=%s attempt=%d ms=%.2f",
+                label,
                 call.run_id,
                 call.step_path,
                 call.spec.name,
                 call.attempt,
                 duration_ms,
-                f"{type(exc).__name__}: {_helpers.safe_str(exc)}",
             )
-            raise
-        duration_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
+            return
         self._logger.log(
             self._level,
-            "Node finished: run_id=%s path=%s node=%s attempt=%d ms=%.2f",
+            "Node %s: run_id=%s path=%s node=%s attempt=%d ms=%.2f error=%s",
+            label,
             call.run_id,
             call.step_path,
             call.spec.name,
             call.attempt,
             duration_ms,
+            f"{type(error).__name__}: {_helpers.safe_str(error)}",
         )
-        return result
 
 
 # --- Internal Budget, Cancellation, and Stack Toggle Helpers ---

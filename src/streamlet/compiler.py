@@ -141,19 +141,12 @@ class _UnboundParams:
     blocked: bool
 
 
-@dataclass(frozen=True, slots=True)
-class _OutputTarget:
-    target_static_path: StepPath
-    scope_depth: int
-    relative_path: StepPath
-
-
 class _DuplicateOutputTarget:
     __slots__ = ()
 
 
 _DUPLICATE_TARGET: Final[_DuplicateOutputTarget] = _DuplicateOutputTarget()
-_OutputScopeEntry: TypeAlias = _OutputTarget | _DuplicateOutputTarget
+_OutputScopeEntry: TypeAlias = ResolvedRef | _DuplicateOutputTarget
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,7 +228,7 @@ def _compile_node(
     _register_spec(spec, state)
     state.pipe_modes[leaf_static] = mode
     output_shape = _PIPE_EMPTY if spec.discard_output else _PIPE_SINGLE
-    target = _OutputTarget(
+    target = ResolvedRef(
         target_static_path=leaf_static,
         scope_depth=ctx.scope_depth,
         relative_path=leaf_relative,
@@ -266,7 +259,7 @@ def _compile_bind(
         bind_depth=ctx.bind_depth + 1,
     )
     result = _compile_step(step.step, inner_ctx, state)
-    target = _OutputTarget(
+    target = ResolvedRef(
         target_static_path=ctx.static_path,
         scope_depth=ctx.scope_depth,
         relative_path=ctx.relative_path,
@@ -423,7 +416,7 @@ def _compile_alias(
 ) -> _CompileResult:
     segment = _step_ops.alias_segment(step.alias)
     result = _compile_step(step.step, ctx.enter(segment), state)
-    target = _OutputTarget(
+    target = ResolvedRef(
         target_static_path=(*ctx.static_path, segment),
         scope_depth=ctx.scope_depth,
         relative_path=(*ctx.relative_path, segment),
@@ -458,7 +451,7 @@ def _compile_custom(
         )
         _compile_step(child, child_ctx, state)
     output_shape = _PIPE_EMPTY if step.pipe_out == "empty" else _PIPE_SINGLE
-    target = _OutputTarget(
+    target = ResolvedRef(
         target_static_path=(*ctx.static_path, segment),
         scope_depth=ctx.scope_depth,
         relative_path=(*ctx.relative_path, segment),
@@ -697,11 +690,7 @@ def _check_bound_value(
             "Ambiguous .output: this step appears multiple times in the flow; "
             "wrap each with alias('name', step)"
         )
-    state.resolved_refs[site] = ResolvedRef(
-        target_static_path=target_entry.target_static_path,
-        scope_depth=target_entry.scope_depth,
-        relative_path=target_entry.relative_path,
-    )
+    state.resolved_refs[site] = target_entry
 
 
 def _merge_bind(outer: _PendingBind, inner: steps.BoundStep) -> _PendingBind:
@@ -753,7 +742,7 @@ def _register_spec(spec: NodeSpec, state: _CompileState) -> None:
 def _export_output_target(
     step: FlowStep,
     output: _PipeShape,
-    target: _OutputTarget,
+    target: ResolvedRef,
     inherited: Mapping[int, _OutputScopeEntry] = EMPTY_MAPPING,
 ) -> _CompileResult:
     if output.kind == "empty":

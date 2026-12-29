@@ -14,7 +14,7 @@ import warnings
 import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import (
     Annotated,
@@ -59,16 +59,43 @@ class PydanticValidationMiddleware:
         if call.spec.metadata.get("validate") is False:
             return await call_next(call)
         node_name = call.spec.name
-        signature, hints = _get_signature_and_hints(call.spec.fn, node_name=node_name)
-        validated_args, validated_kwargs = _validate_inputs(
-            signature, hints, call.args, call.kwargs, node_name=node_name
-        )
-        result = await call_next(
-            replace(call, args=validated_args, kwargs=validated_kwargs)
-        )
-        if not self._validate_outputs or extract_subflow_step(result) is not None:
+        plan = _get_validation_plan(call.spec.fn, node_name=node_name)
+        if (
+            not call.kwargs
+            and plan.pos_validators is not None
+            and plan.min_pos <= len(call.args) <= plan.max_pos
+        ):
+            validated_args = _validate_positional_fast(
+                plan.pos_validators, call.args, node_name=node_name
+            )
+            next_call = (
+                call
+                if validated_args is call.args
+                else replace(call, args=validated_args)
+            )
+        else:
+            validated_args, validated_kwargs, changed = _validate_inputs(
+                plan, call.args, call.kwargs, node_name=node_name
+            )
+            next_call = (
+                replace(call, args=validated_args, kwargs=validated_kwargs)
+                if changed
+                else call
+            )
+        result = await call_next(next_call)
+        if (
+            not self._validate_outputs
+            or plan.return_validator is None
+            or extract_subflow_step(result) is not None
+        ):
             return result
-        return _validate_output(signature, hints, result, node_name=node_name)
+        return _run_validator(
+            plan.return_validator,
+            result,
+            error_cls=OutputValidationError,
+            context=f"{node_name} -> return",
+            node_name=node_name,
+        )
 
 
 def validate_value(
@@ -86,22 +113,9 @@ def validate_value(
     error_cls: type[InputValidationError | OutputValidationError] = (
         OutputValidationError if is_output else InputValidationError
     )
-    try:
-        validated = validator.validate_python(value)
-    except ValidationError as exc:
-        message = f"{context}: {exc}" if context else str(exc)
-        raise error_cls(message, node_name=node_name) from exc
-    validated_type = type(validated)
-    if validated_type.__name__ == "ValidatorIterator" and (
-        validated_type.__module__.startswith("pydantic_core")
-    ):
-        return _ValidatingIterator(
-            validated,
-            error_cls=error_cls,
-            context=context,
-            node_name=node_name,
-        )
-    return validated
+    return _run_validator(
+        validator, value, error_cls=error_cls, context=context, node_name=node_name
+    )
 
 
 def get_type_adapter(annotation: Any) -> TypeAdapter[Any] | None:
@@ -128,72 +142,148 @@ def clear_validation_cache() -> None:
 # --- Input/Output Validation Pipeline ---
 
 
+@dataclass(frozen=True, slots=True)
+class _ValidationPlan:
+    signature: inspect.Signature
+    param_validators: Mapping[str, _ValidatorLike]
+    return_validator: _ValidatorLike | None
+    pos_validators: tuple[tuple[str, _ValidatorLike | None], ...] | None
+    min_pos: int
+    max_pos: int
+
+
+def _run_validator(
+    validator: _ValidatorLike,
+    value: Any,
+    *,
+    error_cls: type[InputValidationError | OutputValidationError],
+    context: str,
+    node_name: str | None,
+) -> Any:
+    try:
+        validated = validator.validate_python(value)
+    except ValidationError as exc:
+        message = f"{context}: {exc}" if context else str(exc)
+        raise error_cls(message, node_name=node_name) from exc
+    validated_type = type(validated)
+    if validated_type.__name__ == "ValidatorIterator" and (
+        validated_type.__module__.startswith("pydantic_core")
+    ):
+        return _ValidatingIterator(
+            validated,
+            error_cls=error_cls,
+            context=context,
+            node_name=node_name,
+        )
+    return validated
+
+
+def _validate_positional_fast(
+    pos_validators: tuple[tuple[str, _ValidatorLike | None], ...],
+    args: tuple[Any, ...],
+    *,
+    node_name: str,
+) -> tuple[Any, ...]:
+    new_args: list[Any] | None = None
+    for index, raw in enumerate(args):
+        param_name, validator = pos_validators[index]
+        if validator is None:
+            if new_args is not None:
+                new_args.append(raw)
+            continue
+        validated = _run_validator(
+            validator,
+            raw,
+            error_cls=InputValidationError,
+            context=f"{node_name}({param_name})",
+            node_name=node_name,
+        )
+        if validated is not raw:
+            if new_args is None:
+                new_args = list(args[:index])
+            new_args.append(validated)
+        elif new_args is not None:
+            new_args.append(validated)
+    return tuple(new_args) if new_args is not None else args
+
+
 def _validate_inputs(
-    signature: inspect.Signature,
-    hints: Mapping[str, Any],
+    plan: _ValidationPlan,
     args: tuple[Any, ...],
     kwargs: Mapping[str, Any],
     *,
     node_name: str,
-) -> tuple[tuple[Any, ...], dict[str, Any]]:
+) -> tuple[tuple[Any, ...], Mapping[str, Any], bool]:
+    signature = plan.signature
     try:
         bound = _helpers.bind_signature(signature, args, kwargs)
     except TypeError as exc:
         raise InputValidationError(
             f"Invalid arguments for node {node_name!r}: {exc}", node_name=node_name
         ) from exc
+    changed = False
     for name, raw_value in list(bound.arguments.items()):
-        if name not in hints:
+        validator = plan.param_validators.get(name)
+        if validator is None:
             continue
         param = signature.parameters[name]
-        annotation = hints[name]
-        if param.kind is inspect.Parameter.VAR_POSITIONAL:
-            bound.arguments[name] = tuple(
-                validate_value(
-                    item,
-                    annotation,
-                    context=f"{node_name}(*{param.name}[{index}])",
-                    node_name=node_name,
-                )
-                for index, item in enumerate(raw_value)
-            )
-        elif param.kind is inspect.Parameter.VAR_KEYWORD:
-            bound.arguments[name] = {
-                key: validate_value(
-                    val,
-                    annotation,
-                    context=f"{node_name}(**{param.name}[{key!r}])",
-                    node_name=node_name,
-                )
-                for key, val in raw_value.items()
-            }
-        else:
-            bound.arguments[name] = validate_value(
-                raw_value,
-                annotation,
-                context=f"{node_name}({param.name})",
-                node_name=node_name,
-            )
-    return bound.args, dict(bound.kwargs)
+        validated, item_changed = _validate_bound_param(
+            validator, param, raw_value, node_name=node_name
+        )
+        if item_changed:
+            bound.arguments[name] = validated
+            changed = True
+    if not changed:
+        return args, kwargs, False
+    return bound.args, dict(bound.kwargs), True
 
 
-def _validate_output(
-    signature: inspect.Signature,
-    hints: Mapping[str, Any],
-    value: Any,
+def _validate_bound_param(
+    validator: _ValidatorLike,
+    param: inspect.Parameter,
+    raw_value: Any,
     *,
     node_name: str,
-) -> Any:
-    if signature.return_annotation is inspect.Parameter.empty:
-        return value
-    return_annotation = hints.get("return", inspect.Parameter.empty)
-    return validate_value(
-        value,
-        return_annotation,
-        is_output=True,
-        context=f"{node_name} -> return",
+) -> tuple[Any, bool]:
+    if param.kind is inspect.Parameter.VAR_POSITIONAL:
+        validated_items = tuple(
+            _run_validator(
+                validator,
+                item,
+                error_cls=InputValidationError,
+                context=f"{node_name}(*{param.name}[{index}])",
+                node_name=node_name,
+            )
+            for index, item in enumerate(raw_value)
+        )
+        changed = any(
+            val is not orig
+            for val, orig in zip(validated_items, raw_value, strict=True)
+        )
+        return validated_items, changed
+    if param.kind is inspect.Parameter.VAR_KEYWORD:
+        validated_dict: dict[str, Any] = {}
+        changed = False
+        for key, val in raw_value.items():
+            coerced = _run_validator(
+                validator,
+                val,
+                error_cls=InputValidationError,
+                context=f"{node_name}(**{param.name}[{key!r}])",
+                node_name=node_name,
+            )
+            if coerced is not val:
+                changed = True
+            validated_dict[key] = coerced
+        return validated_dict, changed
+    coerced = _run_validator(
+        validator,
+        raw_value,
+        error_cls=InputValidationError,
+        context=f"{node_name}({param.name})",
         node_name=node_name,
     )
+    return coerced, coerced is not raw_value
 
 
 # --- Signature & Type-Hint Reflection ---
@@ -205,11 +295,13 @@ _DEFAULT_ADAPTER_CONFIG: Final[ConfigDict] = ConfigDict(arbitrary_types_allowed=
 _TYPING_SELF: Final[Any] = getattr(typing, "Self", None)
 _WARNED_UNRESOLVED: OrderedDict[tuple[str, str], None] = OrderedDict()
 _WARNED_LOCK: Final = threading.RLock()
-_ReflectionEntry: TypeAlias = tuple[
-    weakref.ref[Any], inspect.Signature, Mapping[str, Any]
-]
+_ReflectionEntry: TypeAlias = tuple[weakref.ref[Any], _ValidationPlan]
 _REFLECTION_CACHE: OrderedDict[int, _ReflectionEntry] = OrderedDict()
 _REFLECTION_LOCK: Final = threading.RLock()
+_SIMPLE_POSITIONAL_KINDS: Final[tuple[inspect._ParameterKind, ...]] = (
+    inspect.Parameter.POSITIONAL_ONLY,
+    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+)
 
 
 class _UnresolvedAnnotationMarker:
@@ -225,19 +317,51 @@ class _AnnotationHolder:
     pass
 
 
-def _get_signature_and_hints(
-    fn: Callable[..., Any], *, node_name: str
-) -> tuple[inspect.Signature, Mapping[str, Any]]:
+def _build_validation_plan(
+    signature: inspect.Signature, hints: Mapping[str, Any]
+) -> _ValidationPlan:
+    param_validators: dict[str, _ValidatorLike] = {}
+    for name in signature.parameters:
+        if name in hints:
+            validator = _get_validator(hints[name])
+            if validator is not None:
+                param_validators[name] = validator
+    return_validator = (
+        None
+        if signature.return_annotation is inspect.Parameter.empty
+        else _get_validator(hints.get("return", inspect.Parameter.empty))
+    )
+    params = tuple(signature.parameters.values())
+    if all(param.kind in _SIMPLE_POSITIONAL_KINDS for param in params):
+        pos_validators: tuple[tuple[str, _ValidatorLike | None], ...] | None = tuple(
+            (param.name, param_validators.get(param.name)) for param in params
+        )
+        min_pos = sum(1 for param in params if param.default is inspect.Parameter.empty)
+        max_pos = len(params)
+    else:
+        pos_validators = None
+        min_pos = 0
+        max_pos = 0
+    return _ValidationPlan(
+        signature=signature,
+        param_validators=_helpers.freeze_mapping(param_validators, recursive=False),
+        return_validator=return_validator,
+        pos_validators=pos_validators,
+        min_pos=min_pos,
+        max_pos=max_pos,
+    )
+
+
+def _get_validation_plan(fn: Callable[..., Any], *, node_name: str) -> _ValidationPlan:
     fn_id = id(fn)
     with _REFLECTION_LOCK:
         cached = _REFLECTION_CACHE.get(fn_id)
         if cached is not None and cached[0]() is fn:
             _REFLECTION_CACHE.move_to_end(fn_id)
-            return cached[1], cached[2]
+            return cached[1]
     signature = _helpers.inspect_signature(fn, node_name=node_name)
-    hints = _helpers.freeze_mapping(
-        _resolve_hints(fn, signature, node_name=node_name), recursive=False
-    )
+    hints = _resolve_hints(fn, signature, node_name=node_name)
+    plan = _build_validation_plan(signature, hints)
     if _UNRESOLVED_ANNOTATION not in hints.values():
 
         def _evict(dead_ref: weakref.ref[Any], key: int = fn_id) -> None:
@@ -253,10 +377,18 @@ def _get_signature_and_hints(
         else:
             with _REFLECTION_LOCK:
                 _REFLECTION_CACHE.pop(fn_id, None)
-                _REFLECTION_CACHE[fn_id] = (ref, signature, hints)
+                _REFLECTION_CACHE[fn_id] = (ref, plan)
                 while len(_REFLECTION_CACHE) > _REFLECTION_CACHE_SIZE:
                     _REFLECTION_CACHE.popitem(last=False)
-    return signature, hints
+    return plan
+
+
+def _is_default_pydantic_model(obj: Any) -> bool:
+    return (
+        isinstance(obj, type)
+        and issubclass(obj, BaseModel)
+        and getattr(obj, "__init__", None) is BaseModel.__init__
+    )
 
 
 def _resolve_hints(
@@ -272,12 +404,7 @@ def _resolve_hints(
     owner_cls = _find_owner_class(target, unwrapped, fn)
     localns = _extract_type_params(target, owner_cls)
     raw_hints: Mapping[str, Any] = {}
-    is_default_model = (
-        isinstance(target, type)
-        and issubclass(target, BaseModel)
-        and getattr(target, "__init__", None) is BaseModel.__init__
-    )
-    if not (_has_explicit_signature(target) and not is_default_model):
+    if not (_has_explicit_signature(target) and not _is_default_pydantic_model(target)):
         try:
             raw_hints = get_type_hints(target, localns=localns, include_extras=True)
         except Exception:
@@ -338,11 +465,7 @@ def _unwrap_callable(fn: Any) -> Any:
 
 def _find_annotation_source(unwrapped: Any) -> Any:
     if isinstance(unwrapped, type):
-        uses_default_model_init = (
-            issubclass(unwrapped, BaseModel)
-            and getattr(unwrapped, "__init__", None) is BaseModel.__init__
-        )
-        if uses_default_model_init or (
+        if _is_default_pydantic_model(unwrapped) or (
             not issubclass(unwrapped, BaseModel) and _has_explicit_signature(unwrapped)
         ):
             return unwrapped

@@ -287,24 +287,28 @@ class _RunSession:
         if not items:
             return []
         concurrency = self.concurrency if step.concurrency is None else step.concurrency
-        item_tasks: list[Callable[[], Awaitable[Any]]] = []
-        for index, item in enumerate(items):
+
+        async def _run_item(index: int) -> Any:
             item_path = (*ctx.step_path, _step_ops.each_segment(index))
             item_ctx = _EvalContext(
                 step_path=item_path,
                 scope_path_stack=(*ctx.scope_path_stack, item_path),
                 active_error=ctx.active_error,
-                pipe=item,
+                pipe=items[index],
             )
-            item_tasks.append(
-                functools.partial(
-                    self._eval_step,
-                    step.body,
-                    item_ctx,
-                    _clone_outputs(saved_outputs),
-                )
+            return await self._eval_step(
+                step.body, item_ctx, _clone_outputs(saved_outputs)
             )
-        results = await _concurrency._run_parallel(item_tasks, concurrency=concurrency)
+
+        if concurrency is not None:
+            results = await _concurrency._run_indexed_pool(
+                len(items), _run_item, concurrency=concurrency
+            )
+        else:
+            item_tasks = [
+                functools.partial(_run_item, index) for index in range(len(items))
+            ]
+            results = await _concurrency._run_parallel(item_tasks, concurrency=None)
         return [_no_input_to_none(result) for result in results]
 
     async def _eval_route(
@@ -689,56 +693,50 @@ def _custom_child_context(
 ) -> _EvalContext:
     child_path = (*parent_ctx.step_path, segment, child_segment)
     child_scopes = (*parent_ctx.scope_path_stack, child_path)
-    if pipe_override is plugins.NO_PIPE:
-        if step.child_pipe == "empty":
-            return _EvalContext(
-                step_path=child_path,
-                scope_path_stack=child_scopes,
-                active_error=parent_ctx.active_error,
-            )
-        if step.child_pipe == "single":
-            if parent_ctx.pipe is plugins.NO_PIPE:
-                raise FlowDefinitionError(
-                    f"CustomStep {step.kind}:{step.name!r} has child_pipe='single' "
-                    "and requires an upstream pipe or explicit pipe_override in "
-                    "eval_child()"
-                )
-            return _EvalContext(
-                step_path=child_path,
-                scope_path_stack=child_scopes,
-                active_error=parent_ctx.active_error,
-                pipe=parent_ctx.pipe,
-            )
-        return replace(parent_ctx, step_path=child_path, scope_path_stack=child_scopes)
+    has_override = pipe_override is not plugins.NO_PIPE
     if step.child_pipe == "empty":
-        raise FlowDefinitionError(
-            f"CustomStep {step.kind}:{step.name!r} has child_pipe='empty' and cannot "
-            "pass pipe_override to eval_child()"
-        )
-    if step.child_pipe == "inherit":
-        if parent_ctx.is_entry:
-            return _EvalContext(
-                step_path=child_path,
-                scope_path_stack=child_scopes,
-                active_error=parent_ctx.active_error,
-                pipe=plugins.NO_PIPE,
-                entry_args=(pipe_override,),
-                entry_kwargs=parent_ctx.entry_kwargs,
-                is_entry=True,
+        if has_override:
+            raise FlowDefinitionError(
+                f"CustomStep {step.kind}:{step.name!r} has child_pipe='empty' and "
+                "cannot pass pipe_override to eval_child()"
             )
         return _EvalContext(
             step_path=child_path,
             scope_path_stack=child_scopes,
             active_error=parent_ctx.active_error,
-            pipe=pipe_override,
-            repeat_loop_path=parent_ctx.repeat_loop_path,
-            pipe_overridden=True,
+        )
+    if step.child_pipe == "single":
+        pipe_value = pipe_override if has_override else parent_ctx.pipe
+        if pipe_value is plugins.NO_PIPE:
+            raise FlowDefinitionError(
+                f"CustomStep {step.kind}:{step.name!r} has child_pipe='single' "
+                "and requires an upstream pipe or explicit pipe_override in "
+                "eval_child()"
+            )
+        return _EvalContext(
+            step_path=child_path,
+            scope_path_stack=child_scopes,
+            active_error=parent_ctx.active_error,
+            pipe=pipe_value,
+        )
+    if not has_override:
+        return replace(parent_ctx, step_path=child_path, scope_path_stack=child_scopes)
+    if parent_ctx.is_entry:
+        return _EvalContext(
+            step_path=child_path,
+            scope_path_stack=child_scopes,
+            active_error=parent_ctx.active_error,
+            entry_args=(pipe_override,),
+            entry_kwargs=parent_ctx.entry_kwargs,
+            is_entry=True,
         )
     return _EvalContext(
         step_path=child_path,
         scope_path_stack=child_scopes,
         active_error=parent_ctx.active_error,
         pipe=pipe_override,
+        repeat_loop_path=parent_ctx.repeat_loop_path,
+        pipe_overridden=True,
     )
 
 

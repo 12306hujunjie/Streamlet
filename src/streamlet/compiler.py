@@ -481,7 +481,7 @@ _helpers.assert_all_step_types_covered(
 # --- Bottom Helpers: Parameter-Count Checking, Path Normalization & Loop Recheck ---
 
 
-_POSITIONAL_KINDS: Final[tuple[inspect._ParameterKind, ...]] = (
+_POSITIONAL_KINDS: Final[tuple[object, ...]] = (
     inspect.Parameter.POSITIONAL_ONLY,
     inspect.Parameter.POSITIONAL_OR_KEYWORD,
 )

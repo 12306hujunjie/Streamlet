@@ -8,6 +8,7 @@ import importlib
 import inspect
 import secrets
 import sys
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, fields
 from typing import Any, Final, Literal, TypeAlias, cast
@@ -504,14 +505,27 @@ def default_flow_name(step: FlowStep) -> str:
     return "flow"
 
 
+class _FlowBase(ABC):
+    """Minimal internal base class inherited by :class:`~streamlet.flow.Flow`."""
+
+    __slots__ = ()
+
+    @property
+    @abstractmethod
+    def step(self) -> FlowStep:
+        """Return the underlying immutable workflow step."""
+
+    @abstractmethod
+    def compile(self) -> Any:
+        """Compile this flow into a compiled workflow artifact."""
+
+
 def extract_subflow_step(value: Any) -> FlowStep | None:
     """Return the underlying :data:`FlowStep` if ``value`` is a ``Flow`` or step."""
     if isinstance(value, STEP_TYPES):
         return cast(FlowStep, value)
-    if getattr(type(value), "_is_streamlet_flow", False) is True:
-        inner = getattr(value, "step", None)
-        if isinstance(inner, STEP_TYPES):
-            return cast(FlowStep, inner)
+    if isinstance(value, _FlowBase):
+        return value.step
     return None
 
 
@@ -570,7 +584,6 @@ def _importable_node_ref(fn: Callable[..., Any]) -> tuple[str, str] | None:
         or module == "__main__"
         or not isinstance(qualname, str)
         or not qualname
-        or "<locals>" in qualname
     ):
         return None
     mod = sys.modules.get(module)

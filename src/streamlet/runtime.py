@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar, Token
 from dataclasses import replace
 from types import EllipsisType, TracebackType
-from typing import Any, Protocol, TypeAlias, TypeVar, cast, overload
+from typing import Any, Protocol, TypeAlias, TypeVar, overload
 
 import anyio
 
@@ -424,15 +424,12 @@ _ACTIVE_RUNTIME_STACK: ContextVar[tuple[tuple[Runtime, Token[Runtime | None]], .
 _DEFAULT_RUNTIME: Runtime | None = None
 
 
-class _CompilableFlow(Protocol):
-    def compile(self) -> CompiledFlow: ...
-
-
 def _ensure_compiled(flow: Any) -> CompiledFlow:
     if isinstance(flow, CompiledFlow):
         return flow
-    if getattr(type(flow), "_is_streamlet_flow", False) is True:
-        return cast(_CompilableFlow, flow).compile()
+    if isinstance(flow, steps._FlowBase):
+        compiled: CompiledFlow = flow.compile()
+        return compiled
     step = steps.extract_subflow_step(flow)
     if step is None:
         if callable(flow):

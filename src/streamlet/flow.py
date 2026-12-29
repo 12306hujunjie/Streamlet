@@ -7,7 +7,6 @@ import inspect
 from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
 from typing import (
     Any,
-    Final,
     Generic,
     Literal,
     ParamSpec,
@@ -43,13 +42,12 @@ _T6 = TypeVar("_T6")
 # --- Public Flow & Node Wrappers ---
 
 
-class Flow(Generic[OutT_co]):
+class Flow(steps._FlowBase, Generic[OutT_co]):
     """Immutable declarative workflow wrapper around a :data:`FlowStep`."""
 
     __slots__ = ("_step", "_compiled")
     _step: FlowStep
     _compiled: CompiledFlow | None
-    _is_streamlet_flow: Final[bool] = True
 
     def __init__(self, step: FlowStep) -> None:
         if not isinstance(step, steps.STEP_TYPES):

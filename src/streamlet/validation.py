@@ -2,41 +2,18 @@
 
 from __future__ import annotations
 
-import dataclasses
-import functools
 import inspect
-import operator
 import sys
 import threading
-import types
-import typing
 import warnings
 import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from functools import lru_cache
-from typing import (
-    Annotated,
-    Any,
-    Final,
-    ForwardRef,
-    Protocol,
-    TypeAlias,
-    get_args,
-    get_origin,
-    get_type_hints,
-    is_typeddict,
-)
+from typing import Any, Final, ForwardRef, TypeAlias, get_type_hints
 
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    PydanticSchemaGenerationError,
-    TypeAdapter,
-    ValidationError,
-)
-from pydantic_core import InitErrorDetails, PydanticCustomError
+from pydantic import ConfigDict, PydanticUserError, TypeAdapter, ValidationError
 
 from streamlet import _helpers
 from streamlet.exceptions import InputValidationError, OutputValidationError
@@ -117,14 +94,14 @@ def validate_value(
     step_path: str | None = None,
 ) -> Any:
     """Validate and coerce ``value`` against ``annotation`` using Pydantic v2."""
-    validator = _get_validator(annotation)
-    if validator is None:
+    adapter = _get_adapter(annotation)
+    if adapter is None:
         return value
     error_cls: type[InputValidationError | OutputValidationError] = (
         OutputValidationError if is_output else InputValidationError
     )
     return _run_validator(
-        validator,
+        adapter,
         value,
         error_cls=error_cls,
         context=context,
@@ -134,15 +111,8 @@ def validate_value(
 
 
 def get_type_adapter(annotation: Any) -> TypeAdapter[Any] | None:
-    """Return a cached Pydantic :class:`TypeAdapter` for ``annotation``, or ``None``.
-
-    Plain ``TypedDict`` and ``dataclass`` types containing custom arbitrary-type
-    fields are validated via an internal tuple-proxy validator, so this helper
-    returns ``None`` for them; use :func:`validate_value` as the authoritative
-    validation entry point.
-    """
-    validator = _get_validator(annotation)
-    return validator if isinstance(validator, TypeAdapter) else None
+    """Return a cached Pydantic :class:`TypeAdapter` for ``annotation``, or ``None``."""
+    return _get_adapter(annotation)
 
 
 def clear_validation_cache() -> None:
@@ -160,15 +130,15 @@ def clear_validation_cache() -> None:
 @dataclass(frozen=True, slots=True)
 class _ValidationPlan:
     signature: inspect.Signature
-    param_validators: Mapping[str, _ValidatorLike]
-    return_validator: _ValidatorLike | None
-    pos_validators: tuple[tuple[str, _ValidatorLike | None], ...] | None
+    param_validators: Mapping[str, TypeAdapter[Any]]
+    return_validator: TypeAdapter[Any] | None
+    pos_validators: tuple[tuple[str, TypeAdapter[Any] | None], ...] | None
     min_pos: int
     max_pos: int
 
 
 def _run_validator(
-    validator: _ValidatorLike,
+    adapter: TypeAdapter[Any],
     value: Any,
     *,
     error_cls: type[InputValidationError | OutputValidationError],
@@ -177,14 +147,11 @@ def _run_validator(
     step_path: str | None = None,
 ) -> Any:
     try:
-        validated = validator.validate_python(value)
+        validated = adapter.validate_python(value)
     except ValidationError as exc:
         message = f"{context}: {exc}" if context else str(exc)
         raise error_cls(message, node_name=node_name, step_path=step_path) from exc
-    validated_type = type(validated)
-    if validated_type.__name__ == "ValidatorIterator" and (
-        validated_type.__module__.startswith("pydantic_core")
-    ):
+    if validated is not value and isinstance(validated, Iterator):
         return _ValidatingIterator(
             validated,
             error_cls=error_cls,
@@ -196,7 +163,7 @@ def _run_validator(
 
 
 def _validate_positional_fast(
-    pos_validators: tuple[tuple[str, _ValidatorLike | None], ...],
+    pos_validators: tuple[tuple[str, TypeAdapter[Any] | None], ...],
     args: tuple[Any, ...],
     *,
     node_name: str,
@@ -204,13 +171,13 @@ def _validate_positional_fast(
 ) -> tuple[Any, ...]:
     new_args: list[Any] | None = None
     for index, raw in enumerate(args):
-        param_name, validator = pos_validators[index]
-        if validator is None:
+        param_name, adapter = pos_validators[index]
+        if adapter is None:
             if new_args is not None:
                 new_args.append(raw)
             continue
         validated = _run_validator(
-            validator,
+            adapter,
             raw,
             error_cls=InputValidationError,
             context=f"{node_name}({param_name})",
@@ -245,12 +212,12 @@ def _validate_inputs(
         ) from exc
     changed = False
     for name, raw_value in list(bound.arguments.items()):
-        validator = plan.param_validators.get(name)
-        if validator is None:
+        adapter = plan.param_validators.get(name)
+        if adapter is None:
             continue
         param = signature.parameters[name]
         validated, item_changed = _validate_bound_param(
-            validator, param, raw_value, node_name=node_name, step_path=step_path
+            adapter, param, raw_value, node_name=node_name, step_path=step_path
         )
         if item_changed:
             bound.arguments[name] = validated
@@ -261,7 +228,7 @@ def _validate_inputs(
 
 
 def _validate_bound_param(
-    validator: _ValidatorLike,
+    adapter: TypeAdapter[Any],
     param: inspect.Parameter,
     raw_value: Any,
     *,
@@ -271,7 +238,7 @@ def _validate_bound_param(
     if param.kind is inspect.Parameter.VAR_POSITIONAL:
         validated_items = tuple(
             _run_validator(
-                validator,
+                adapter,
                 item,
                 error_cls=InputValidationError,
                 context=f"{node_name}(*{param.name}[{index}])",
@@ -290,7 +257,7 @@ def _validate_bound_param(
         changed = False
         for key, val in raw_value.items():
             coerced = _run_validator(
-                validator,
+                adapter,
                 val,
                 error_cls=InputValidationError,
                 context=f"{node_name}(**{param.name}[{key!r}])",
@@ -302,7 +269,7 @@ def _validate_bound_param(
             validated_dict[key] = coerced
         return validated_dict, changed
     coerced = _run_validator(
-        validator,
+        adapter,
         raw_value,
         error_cls=InputValidationError,
         context=f"{node_name}({param.name})",
@@ -318,13 +285,12 @@ def _validate_bound_param(
 _ADAPTER_CACHE_SIZE: Final[int] = 1024
 _REFLECTION_CACHE_SIZE: Final[int] = _ADAPTER_CACHE_SIZE
 _DEFAULT_ADAPTER_CONFIG: Final[ConfigDict] = ConfigDict(arbitrary_types_allowed=True)
-_TYPING_SELF: Final[Any] = getattr(typing, "Self", None)
 _WARNED_UNRESOLVED: OrderedDict[tuple[str, str], None] = OrderedDict()
 _WARNED_LOCK: Final = threading.RLock()
 _ReflectionEntry: TypeAlias = tuple[weakref.ref[Any], _ValidationPlan]
 _REFLECTION_CACHE: OrderedDict[int, _ReflectionEntry] = OrderedDict()
 _REFLECTION_LOCK: Final = threading.RLock()
-_SIMPLE_POSITIONAL_KINDS: Final[tuple[inspect._ParameterKind, ...]] = (
+_SIMPLE_POSITIONAL_KINDS: Final[tuple[object, ...]] = (
     inspect.Parameter.POSITIONAL_ONLY,
     inspect.Parameter.POSITIONAL_OR_KEYWORD,
 )
@@ -346,20 +312,20 @@ class _AnnotationHolder:
 def _build_validation_plan(
     signature: inspect.Signature, hints: Mapping[str, Any]
 ) -> _ValidationPlan:
-    param_validators: dict[str, _ValidatorLike] = {}
+    param_validators: dict[str, TypeAdapter[Any]] = {}
     for name in signature.parameters:
         if name in hints:
-            validator = _get_validator(hints[name])
-            if validator is not None:
-                param_validators[name] = validator
+            adapter = _get_adapter(hints[name])
+            if adapter is not None:
+                param_validators[name] = adapter
     return_validator = (
         None
         if signature.return_annotation is inspect.Parameter.empty
-        else _get_validator(hints.get("return", inspect.Parameter.empty))
+        else _get_adapter(hints.get("return", inspect.Parameter.empty))
     )
     params = tuple(signature.parameters.values())
     if all(param.kind in _SIMPLE_POSITIONAL_KINDS for param in params):
-        pos_validators: tuple[tuple[str, _ValidatorLike | None], ...] | None = tuple(
+        pos_validators: tuple[tuple[str, TypeAdapter[Any] | None], ...] | None = tuple(
             (param.name, param_validators.get(param.name)) for param in params
         )
         min_pos = sum(1 for param in params if param.default is inspect.Parameter.empty)
@@ -409,32 +375,21 @@ def _get_validation_plan(fn: Callable[..., Any], *, node_name: str) -> _Validati
     return plan
 
 
-def _is_default_pydantic_model(obj: Any) -> bool:
-    return (
-        isinstance(obj, type)
-        and issubclass(obj, BaseModel)
-        and getattr(obj, "__init__", None) is BaseModel.__init__
-    )
-
-
 def _resolve_hints(
     fn: Callable[..., Any],
     signature: inspect.Signature,
     *,
     node_name: str,
 ) -> dict[str, Any]:
-    unwrapped = _unwrap_callable(fn)
+    unwrapped = inspect.unwrap(fn)
     target = _find_annotation_source(unwrapped)
-    if target is None:
-        return {}
-    owner_cls = _find_owner_class(target, unwrapped, fn)
-    localns = _extract_type_params(target, owner_cls)
-    raw_hints: Mapping[str, Any] = {}
-    if not (_has_explicit_signature(target) and not _is_default_pydantic_model(target)):
-        try:
-            raw_hints = get_type_hints(target, localns=localns, include_extras=True)
-        except Exception:
-            raw_hints = {}
+    localns = _extract_type_params(target)
+    try:
+        raw_hints: Mapping[str, Any] = get_type_hints(
+            target, localns=localns, include_extras=True
+        )
+    except Exception:
+        raw_hints = {}
     globalns = _extract_globals(target)
     resolved: dict[str, Any] = {}
     for name, param in signature.parameters.items():
@@ -444,65 +399,22 @@ def _resolve_hints(
             resolved[name] = _resolve_single_annotation(
                 param.annotation, globalns, localns, node_name
             )
-    if "return" in raw_hints:
-        resolved["return"] = raw_hints["return"]
-    elif signature.return_annotation is not inspect.Parameter.empty:
-        resolved["return"] = _resolve_single_annotation(
-            signature.return_annotation, globalns, localns, node_name
-        )
-    if (
-        isinstance(unwrapped, type)
-        and (issubclass(unwrapped, BaseModel) or not _has_explicit_signature(unwrapped))
-        and getattr(unwrapped, "__init__", None) is not object.__init__
-    ):
-        resolved.pop("return", None)
-    if owner_cls is not None:
-        resolved = {
-            name: _replace_self_annotation(annotation, owner_cls)
-            for name, annotation in resolved.items()
-        }
+    if not isinstance(unwrapped, type):
+        if "return" in raw_hints:
+            resolved["return"] = raw_hints["return"]
+        elif signature.return_annotation is not inspect.Parameter.empty:
+            resolved["return"] = _resolve_single_annotation(
+                signature.return_annotation, globalns, localns, node_name
+            )
     return resolved
-
-
-def _has_explicit_signature(obj: Any) -> bool:
-    if "__signature__" in getattr(obj, "__dict__", ()):
-        return True
-    func = getattr(obj, "__func__", None)
-    return func is not None and "__signature__" in getattr(func, "__dict__", ())
-
-
-def _unwrap_callable(fn: Any) -> Any:
-    target = fn
-    while True:
-        if _has_explicit_signature(target):
-            return target
-        if isinstance(target, functools.partial):
-            target = target.func
-        elif isinstance(target, staticmethod):
-            target = target.__func__
-        elif hasattr(target, "__wrapped__"):
-            unwrapped = inspect.unwrap(target, stop=_has_explicit_signature)
-            if unwrapped is target:
-                return target
-            target = unwrapped
-        else:
-            return target
 
 
 def _find_annotation_source(unwrapped: Any) -> Any:
     if isinstance(unwrapped, type):
-        if _is_default_pydantic_model(unwrapped) or (
-            not issubclass(unwrapped, BaseModel) and _has_explicit_signature(unwrapped)
-        ):
-            return unwrapped
-        init_fn: Any = getattr(unwrapped, "__init__", None)
-        if init_fn is object.__init__:
-            new_fn: Any = getattr(unwrapped, "__new__", None)
-            return _unwrap_callable(new_fn) if new_fn is not object.__new__ else None
-        return _unwrap_callable(init_fn)
-    if _has_explicit_signature(unwrapped) or inspect.isroutine(unwrapped):
+        return inspect.unwrap(getattr(unwrapped, "__init__", object.__init__))
+    if inspect.isroutine(unwrapped):
         return unwrapped
-    return _unwrap_callable(unwrapped.__call__) if callable(unwrapped) else None
+    return inspect.unwrap(unwrapped.__call__)
 
 
 def _extract_globals(target: Any) -> dict[str, Any] | None:
@@ -518,76 +430,10 @@ def _extract_globals(target: Any) -> dict[str, Any] | None:
     return None
 
 
-def _find_owner_class(target: Any, unwrapped: Any, fn: Any) -> type[Any] | None:
-    for candidate in (target, unwrapped, fn):
-        bound_self = getattr(candidate, "__self__", None)
-        if bound_self is not None:
-            return bound_self if isinstance(bound_self, type) else type(bound_self)
-        if isinstance(candidate, type):
-            return candidate
-        if not inspect.isroutine(candidate) and not isinstance(
-            candidate, (functools.partial, staticmethod, classmethod)
-        ):
-            return type(candidate)
-    return None
-
-
-def _find_outer_classes(raw_fn: Any, owner: type[Any] | None) -> tuple[type[Any], ...]:
-    qualname = getattr(raw_fn, "__qualname__", None)
-    if isinstance(qualname, str):
-        parts = qualname.split(".")[:-1]
-        if not parts:
-            return ()
-        if "<locals>" not in parts:
-            namespace = _extract_globals(raw_fn)
-            if namespace is not None:
-                current: Any = namespace
-                classes: list[type[Any]] = []
-                for name in parts:
-                    current = (
-                        current.get(name)
-                        if current is namespace
-                        else getattr(current, name, None)
-                    )
-                    if not isinstance(current, type):
-                        classes.clear()
-                        break
-                    classes.append(current)
-                if classes:
-                    return tuple(classes)
-    if owner is None:
-        return ()
-    matched = [cls for cls in owner.__mro__ if _is_defined_inside_class(raw_fn, cls)]
-    matched.sort(key=lambda cls: len(cls.__qualname__))
-    return tuple(matched)
-
-
-def _is_defined_inside_class(raw_fn: Any, cls: type[Any]) -> bool:
-    raw_mod = getattr(raw_fn, "__module__", None)
-    if cls.__module__ != raw_mod and not (
-        raw_mod is None and cls.__module__ == "builtins"
-    ):
-        return False
-    if cls is raw_fn:
-        return True
-    raw_qualname = getattr(raw_fn, "__qualname__", None)
-    cls_qualname = getattr(cls, "__qualname__", None)
-    return (
-        isinstance(raw_qualname, str)
-        and isinstance(cls_qualname, str)
-        and raw_qualname.startswith(f"{cls_qualname}.")
-    )
-
-
-def _extract_type_params(target: Any, owner: type[Any] | None) -> dict[str, Any] | None:
+def _extract_type_params(target: Any) -> dict[str, Any] | None:
     raw_fn = getattr(target, "__func__", target)
-    params: dict[str, Any] = {}
-    for cls in _find_outer_classes(raw_fn, owner):
-        for type_param in getattr(cls, "__type_params__", ()):
-            params[type_param.__name__] = type_param
-    for type_param in getattr(raw_fn, "__type_params__", ()):
-        params[type_param.__name__] = type_param
-    return params or None
+    type_params = getattr(raw_fn, "__type_params__", ())
+    return {param.__name__: param for param in type_params} or None
 
 
 def _resolve_single_annotation(
@@ -596,9 +442,7 @@ def _resolve_single_annotation(
     localns: dict[str, Any] | None,
     fn_name: str,
 ) -> Any:
-    if isinstance(raw, ForwardRef) or (
-        type(raw).__name__ == "ForwardRef" and hasattr(raw, "__forward_arg__")
-    ):
+    if isinstance(raw, ForwardRef):
         raw_str: Any = raw.__forward_arg__
     elif isinstance(raw, str):
         raw_str = raw
@@ -629,67 +473,10 @@ def _resolve_single_annotation(
         return _UNRESOLVED_ANNOTATION
 
 
-def _replace_self_annotation(annotation: Any, owner_cls: type[Any]) -> Any:
-    typing_ext = sys.modules.get("typing_extensions")
-    is_self = (_TYPING_SELF is not None and annotation is _TYPING_SELF) or (
-        typing_ext is not None
-        and annotation is getattr(typing_ext, "Self", _UNRESOLVED_ANNOTATION)
-    )
-    if is_self:
-        return owner_cls
-    origin = get_origin(annotation)
-    args = get_args(annotation) if origin is not None else ()
-    if origin is None or not args:
-        return annotation
-    if origin is Annotated:
-        inner = _replace_self_annotation(args[0], owner_cls)
-        return (
-            annotation
-            if inner is args[0]
-            else operator.getitem(Annotated, (inner, *args[1:]))
-        )
-    if origin is Callable:
-        return _replace_callable_self_annotation(annotation, origin, args, owner_cls)
-    new_args = tuple(_replace_self_annotation(arg, owner_cls) for arg in args)
-    if all(new is old for new, old in zip(new_args, args, strict=True)):
-        return annotation
-    if origin is types.UnionType or origin is typing.Union:
-        return (
-            new_args[0]
-            if len(new_args) == 1
-            else operator.getitem(typing.Union, new_args)
-        )
-    return operator.getitem(origin, new_args[0] if len(new_args) == 1 else new_args)
-
-
-def _replace_callable_self_annotation(
-    annotation: Any, origin: Any, args: tuple[Any, ...], owner_cls: type[Any]
-) -> Any:
-    if len(args) != 2:
-        return annotation
-    params, return_type = args
-    if isinstance(params, list):
-        new_params: Any = [_replace_self_annotation(item, owner_cls) for item in params]
-        params_same = all(
-            new is old for new, old in zip(new_params, params, strict=True)
-        )
-    else:
-        new_params = _replace_self_annotation(params, owner_cls)
-        params_same = new_params is params
-    new_return = _replace_self_annotation(return_type, owner_cls)
-    if params_same and new_return is return_type:
-        return annotation
-    return operator.getitem(origin, (new_params, new_return))
-
-
 # --- Adapter Construction & Lazy Iterators ---
 
 
-class _ValidatorLike(Protocol):
-    def validate_python(self, value: Any, /) -> Any: ...
-
-
-def _get_validator(annotation: Any) -> _ValidatorLike | None:
+def _get_adapter(annotation: Any) -> TypeAdapter[Any] | None:
     try:
         return _cached_adapter(annotation)
     except TypeError:
@@ -697,105 +484,29 @@ def _get_validator(annotation: Any) -> _ValidatorLike | None:
 
 
 @lru_cache(maxsize=_ADAPTER_CACHE_SIZE)
-def _cached_adapter(annotation: Any) -> _ValidatorLike | None:
+def _cached_adapter(annotation: Any) -> TypeAdapter[Any] | None:
     return _build_adapter(annotation)
 
 
-def _build_adapter(annotation: Any) -> _ValidatorLike | None:
+def _build_adapter(annotation: Any) -> TypeAdapter[Any] | None:
     if annotation in (inspect.Parameter.empty, Any, object, _UNRESOLVED_ANNOTATION):
         return None
-    base = annotation
-    while get_origin(base) is Annotated:
-        base = get_args(base)[0]
-    is_model = isinstance(base, type) and issubclass(base, BaseModel)
-    typing_ext = sys.modules.get("typing_extensions")
-    ext_is_typeddict = getattr(typing_ext, "is_typeddict", None)
-    is_typed_dict = is_typeddict(base) or (
-        callable(ext_is_typeddict) and bool(ext_is_typeddict(base))
-    )
-    is_struct = not is_model and (is_typed_dict or dataclasses.is_dataclass(base))
     try:
-        if is_model or is_struct:
-            adapter: TypeAdapter[Any] = TypeAdapter(annotation)
-        else:
-            adapter = TypeAdapter(annotation, config=_DEFAULT_ADAPTER_CONFIG)
-    except PydanticSchemaGenerationError:
-        if is_struct and getattr(base, "__pydantic_config__", None) is None:
-            return _build_struct_validator_proxy(annotation, base)
-        return None
-    except Exception:
-        return None
-    return adapter if getattr(adapter, "pydantic_complete", True) else None
-
-
-def _build_struct_validator_proxy(
-    annotation: Any, base: Any
-) -> _ArbitraryTypeStructValidator | None:
-    try:
-        wrapped: Any = types.GenericAlias(tuple, (annotation,))
-        adapter: TypeAdapter[Any] = TypeAdapter(wrapped, config=_DEFAULT_ADAPTER_CONFIG)
-    except Exception:
-        return None
-    if not getattr(adapter, "pydantic_complete", True):
-        return None
-    title = getattr(base, "__name__", str(annotation))
-    return _ArbitraryTypeStructValidator(adapter, title)
-
-
-class _ArbitraryTypeStructValidator:
-    """Single-element tuple proxy enabling arbitrary_types_allowed on std structs.
-
-    Pydantic v2 rejects ``config=ConfigDict(arbitrary_types_allowed=True)`` on a
-    top-level stdlib ``dataclass``/``TypedDict`` ``TypeAdapter`` unless the class
-    itself defines ``__pydantic_config__``. Wrapping the type as ``tuple[T]``
-    applies the config without mutating the user's class, and stripping the
-    leading ``0`` from validation error locations keeps error paths identical.
-    """
-
-    __slots__ = ("_adapter", "_title")
-
-    def __init__(self, adapter: TypeAdapter[Any], title: str) -> None:
-        self._adapter = adapter
-        self._title = title
-
-    def validate_python(self, value: Any, /) -> Any:
+        adapter: TypeAdapter[Any] = TypeAdapter(
+            annotation, config=_DEFAULT_ADAPTER_CONFIG
+        )
+    except PydanticUserError:
         try:
-            return self._adapter.validate_python((value,))[0]
-        except ValidationError as exc:
-            raise _unwrap_tuple_validation_error(exc, self._title) from None
-
-
-def _unwrap_tuple_validation_error(exc: ValidationError, title: str) -> ValidationError:
-    raw_errors = exc.errors(include_url=False)
-    standard: list[InitErrorDetails] = []
-    for err in raw_errors:
-        loc = err["loc"]
-        detail: InitErrorDetails = {
-            "type": err["type"],
-            "loc": loc[1:] if loc and loc[0] == 0 else loc,
-            "input": err["input"],
-        }
-        if "ctx" in err:
-            detail["ctx"] = err["ctx"]
-        standard.append(detail)
-    try:
-        return ValidationError.from_exception_data(title, standard)
-    except KeyError:
-        custom: list[InitErrorDetails] = [
-            {
-                "type": PydanticCustomError(err["type"], "{msg}", {"msg": err["msg"]}),
-                "loc": (
-                    err["loc"][1:] if err["loc"] and err["loc"][0] == 0 else err["loc"]
-                ),
-                "input": err["input"],
-            }
-            for err in raw_errors
-        ]
-        return ValidationError.from_exception_data(title, custom)
+            adapter = TypeAdapter(annotation)
+        except Exception:
+            return None
+    except Exception:
+        return None
+    return adapter if adapter.pydantic_complete else None
 
 
 class _ValidatingIterator(Iterator[Any]):
-    """Lazy proxy translating Pydantic ValidatorIterator errors during consumption."""
+    """Lazy proxy translating Pydantic validation errors during iteration."""
 
     __slots__ = ("_inner", "_error_cls", "_context", "_node_name", "_step_path")
 

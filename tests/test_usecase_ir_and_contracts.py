@@ -36,8 +36,14 @@ import streamlet.plugins.retry as plugins_retry_mod
 import streamlet.plugins.timeout as plugins_timeout_mod
 import streamlet.plugins.tracker as plugins_tracker_mod
 import streamlet.plugins.validation as plugins_validation_mod
-import streamlet.runner as runner_mod
+import streamlet.runners as runners_mod
+import streamlet.runners.local as runners_local_mod
+import streamlet.runners.protocol as runners_protocol_mod
 import streamlet.runtime as runtime_mod
+import streamlet.serializers as serializers_mod
+import streamlet.serializers.cloudpickle as serializers_cloudpickle_mod
+import streamlet.serializers.json as serializers_json_mod
+import streamlet.serializers.protocol as serializers_protocol_mod
 import streamlet.spec as spec_mod
 import streamlet.storage as storage_mod
 import streamlet.storage.memory as storage_memory_mod
@@ -498,17 +504,29 @@ def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
     assert len(nodes_mod.__all__) == 35
     assert len(flow_mod.__all__) == 10
     assert len(compiler_mod.__all__) == 5
+    assert serializers_mod.__all__ == [
+        "CloudPickleSerializer",
+        "JsonSerializer",
+        "Serializer",
+        "dumps",
+        "loads",
+    ]
+    assert serializers_protocol_mod.__all__ == ["Serializer"]
+    assert serializers_cloudpickle_mod.__all__ == ["CloudPickleSerializer"]
+    assert serializers_json_mod.__all__ == ["JsonSerializer"]
+    assert plugins_mod.dumps is serializers_mod.dumps
+    assert plugins_mod.loads is serializers_mod.loads
     assert executors_mod.__all__ == ["LocalExecutor", "NodeExecutor"]
     assert executors_protocol_mod.__all__ == ["NodeExecutor"]
     assert executors_local_mod.__all__ == ["LocalExecutor"]
     assert plugins_mod.NodeExecutor is executors_mod.NodeExecutor
     assert plugins_protocols_mod.NodeExecutor is executors_mod.NodeExecutor
-    assert runner_mod.LocalExecutor is executors_mod.LocalExecutor
     assert storage_mod.__all__ == ["MemoryStore", "StateStore"]
     assert storage_protocol_mod.__all__ == ["StateStore"]
     assert storage_memory_mod.__all__ == ["MemoryStore"]
-    assert len(plugins_mod.__all__) == 28
-    assert len(plugins_protocols_mod.__all__) == 8
+    assert len(plugins_mod.__all__) == 27
+    assert "FlowRunner" not in plugins_mod.__all__
+    assert len(plugins_protocols_mod.__all__) == 7
     assert len(plugins_validation_mod.__all__) == 4
     assert plugins_timeout_mod.__all__ == ["TimeoutMiddleware"]
     assert plugins_retry_mod.__all__ == ["RetryMiddleware"]
@@ -519,10 +537,12 @@ def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
         "RunTrackerMiddleware",
     ]
     assert plugins_checkpoint_mod.__all__ == ["CheckpointMiddleware"]
-    assert len(runner_mod.__all__) == 6
-    assert len(runtime_mod.__all__) == 2
+    assert runners_mod.__all__ == ["FlowRunner", "LocalRunner"]
+    assert runners_protocol_mod.__all__ == ["FlowRunner"]
+    assert runners_local_mod.__all__ == ["LocalRunner"]
+    assert runtime_mod.__all__ == ["Runtime", "current_runtime", "default_middlewares"]
 
-    assert not hasattr(runner_mod, "toggle_validation_middleware")
+    assert not hasattr(runners_mod, "toggle_validation_middleware")
     assert "freeze_mapping" not in nodes_mod.__all__
     assert "EMPTY_MAPPING" in plugins_mod.__all__
     assert "ChildEvaluator" in plugins_mod.__all__
@@ -742,7 +762,7 @@ def _inspect_module_purity(py_file: Path, mod: str, actual_mods: set[str]) -> se
     return deps
 
 
-def test_architecture_28_file_dag_layers_and_purity() -> None:
+def test_architecture_34_file_dag_layers_dip_and_purity() -> None:
     pkg_dir = Path(__file__).resolve().parents[1] / "src" / "streamlet"
     py_files = sorted(pkg_dir.rglob("*.py"))
     layers: dict[str, tuple[int, int]] = {
@@ -752,7 +772,11 @@ def test_architecture_28_file_dag_layers_and_purity() -> None:
         "streamlet._node_path": (1, 1),
         "streamlet.spec": (1, 2),
         "streamlet._results": (2, 0),
+        "streamlet.serializers.protocol": (2, 0),
+        "streamlet.serializers.cloudpickle": (2, 0),
+        "streamlet.serializers.json": (2, 0),
         "streamlet._context": (2, 1),
+        "streamlet.serializers": (2, 1),
         "streamlet._concurrency": (3, 0),
         "streamlet.nodes": (4, 0),
         "streamlet.flow": (4, 1),
@@ -771,29 +795,47 @@ def test_architecture_28_file_dag_layers_and_purity() -> None:
         "streamlet.plugins.tracker": (6, 0),
         "streamlet.plugins.checkpoint": (6, 0),
         "streamlet.plugins": (6, 1),
-        "streamlet.runner": (7, 0),
+        "streamlet.runners.protocol": (7, 0),
+        "streamlet.runners.local": (7, 1),
+        "streamlet.runners": (7, 2),
         "streamlet.runtime": (8, 0),
         "streamlet": (9, 0),
     }
     actual_mods = {_dotted_module_name(pkg_dir, p) for p in py_files}
     assert actual_mods == set(layers)
-    assert len(py_files) == 28
+    assert len(py_files) == 34
     assert (pkg_dir / "py.typed").is_file()
 
+    deps_by_mod: dict[str, set[str]] = {}
     for py_file in py_files:
         mod = _dotted_module_name(pkg_dir, py_file)
         deps = _inspect_module_purity(py_file, mod, actual_mods)
+        deps_by_mod[mod] = deps
         for dep in deps:
             assert layers[dep] < layers[mod], (
                 f"Layer violation: {mod} (L{layers[mod]}) imports "
                 f"{dep} (L{layers[dep]})"
             )
 
+    # Pure DIP guards: LocalRunner imports zero concrete middleware modules
+    concrete_mws = {
+        "streamlet.plugins",
+        "streamlet.plugins.timeout",
+        "streamlet.plugins.retry",
+        "streamlet.plugins.logging",
+        "streamlet.plugins.validation",
+        "streamlet.plugins.tracker",
+        "streamlet.plugins.checkpoint",
+    }
+    assert deps_by_mod["streamlet.runners.local"].isdisjoint(concrete_mws)
+    assert "streamlet.storage" in deps_by_mod["streamlet.plugins.tracker"]
+    assert "streamlet.storage" in deps_by_mod["streamlet.plugins.checkpoint"]
 
-def test_all_28_modules_cold_import_cleanly() -> None:
+
+def test_all_34_modules_cold_import_cleanly() -> None:
     pkg_dir = Path(__file__).resolve().parents[1] / "src" / "streamlet"
     mods = sorted(_dotted_module_name(pkg_dir, p) for p in pkg_dir.rglob("*.py"))
-    assert len(mods) == 28
+    assert len(mods) == 34
     for mod in mods:
         proc = subprocess.run(
             [sys.executable, "-W", "error", "-c", f"import {mod}"],

@@ -3,7 +3,7 @@
 本手册面向日常使用 Streamlet 编写业务的开发者，按**功能维度**完整列出全部顶层接口、常用参数、异常行为与可直接运行的示例。
 
 > 需要编写追踪/缓存中间件、对接外部存储、多进程/GPU 执行器、整图运行器或自定义扩展节点？请移步 **[插件开发指南](插件开发指南.md)**。
-> 想了解内部 28 文件（L0–L9 无环反转分层、专门 `executors/`、`storage/` 与 `plugins/` 包）与统一 `Flow + Node` 实现机制？请查阅 **[核心架构设计文档](核心架构设计文档.md)**。
+> 想了解内部 34 文件（L0–L9 无环反转分层、5 个对称扩展包 `serializers/` + `storage/` + `executors/` + `plugins/` + `runners/` 与纯 DIP 装配）与统一 `Flow + Node` 实现机制？请查阅 **[核心架构设计文档](核心架构设计文档.md)**。
 
 ---
 
@@ -727,7 +727,7 @@ class RetryPolicy:
 
 `(*before_retry, RetryMiddleware(), *per_attempt, [PydanticValidationMiddleware()], TimeoutMiddleware())`
 
-| 内置组件（导入自 `streamlet.plugins` / `streamlet.runner`） | 默认启用？ | 作用 |
+| 内置组件（导入自 `streamlet.plugins` / `streamlet.runtime`） | 默认启用？ | 作用 |
 |---|---|---|
 | `default_middlewares(before_retry=(), per_attempt=(), *, validate=True)` | — | 构建默认中间件列表，方便把自定义或按需插件插在重试外层（`before_retry`，整节点只进出一次）或单次尝试内层（`per_attempt`，每次重试都会执行，覆盖入参校验、函数执行、超时与出参校验）。 |
 | `RetryMiddleware()` | 是 | 执行节点的 `RetryPolicy`，管理重试次数、等待时间、总耗时预算与整条流程超时预算。 |
@@ -746,7 +746,8 @@ from typing import Any
 from pydantic import BaseModel
 
 from streamlet import OutputValidationError, RetryPolicy, Runtime, current_context, node
-from streamlet.runner import LoggingMiddleware, default_middlewares
+from streamlet.plugins import LoggingMiddleware
+from streamlet.runtime import default_middlewares
 
 
 class Answer(BaseModel):
@@ -854,11 +855,12 @@ else:
 | `streamlet.nodes` | `Flow`、`Node`、`Bound`、`Sequence`、`Parallel`、`Each`、`Route`、`Loop`、`Safe`、`Catch`、`Alias`、`Extension`、`AnyNode`、`NODE_TYPES`、`OutputRef`、`EvalContext`、`RunSession`、`SavedOutputs`、`CompiledFlow`、`PipeMode`、`ResolvedRef`、`walk_nodes`、`iter_children_with_segments`、`flatten_sequence`、`structure_hash`、`default_flow_name`、`format_node_path`、`parse_node_path`、`register_hooks`（并重导出 `NodeSpec`、`RetryPolicy`、`CAUGHT_ERROR`、`ErrorSentinel`、`EMPTY_MAPPING`、`NodePath`） | 遍历统一节点树、做穷尽 `match` 分析、计算结构哈希与路径 |
 | `streamlet.spec` | `NodeSpec`、`RetryPolicy`、`CAUGHT_ERROR`、`ErrorSentinel`、`EMPTY_MAPPING`、`NodePath` | 纯值节点配置规格与哨兵定义 |
 | `streamlet.compiler` | `CompiledFlow`（含 `.root` 与 `.extension_kinds`）、`PipeMode`（`NONE`/`SINGLE`/`UNPACK_PARALLEL`/`DISCARD`）、`ResolvedRef`（含 `relative_path`）、`compile_flow`、`to_static_path` | 编写整图运行器或静态分析工具 |
-| `streamlet.executors` | 专门的执行器包（精确 2 导出）：`NodeExecutor`（零继承 `@runtime_checkable Protocol`：`tags` + `execute`）、`LocalExecutor`（基于 `anyio` 的默认进程内执行器） | 编写或选用按 `tags` 路由的节点执行器（亦在 `streamlet.plugins` / `streamlet.runner` 平滑重导出） |
+| `streamlet.serializers` | 专门的序列化包（精确 5 导出）：`Serializer`（零继承 2 方法 `@runtime_checkable Protocol`：`dumps`/`loads`）、`CloudPickleSerializer`（默认，支持闭包/`lambda`/`@node`）、`JsonSerializer`（纯 stdlib 安全可读 UTF-8 JSON，默认拒 `NaN`），以及便捷函数 `dumps`/`loads` | 跨进程传输或持久化存储时灵活切换 `cloudpickle` 与安全 JSON 序列化 |
 | `streamlet.storage` | 专门的存储包（精确 2 导出）：`StateStore`（零继承 5 方法异步 `@runtime_checkable Protocol`：`get`/`set`/`delete`/`list_items`/`clear_namespace`）、`MemoryStore`（线程安全有界 LRU 默认实现） | 为追踪、断点等有状态插件提供统一可插拔存储后端 |
-| `streamlet.plugins` | 专门的插件包（精确 28 导出）：4 个核心扩展协议（`FlowRunner`、`NodeExecutor`、`Middleware`、`ExtensionHandler`）、`ChildEvaluator`、`NextCall`、`NodeCall`（含 `.node_path`）、`ExtensionContext`（含 `.node` 与 `.node_path`）、`FlowContext`、`NodeContext`（含 `.path`）、`Result`、`ErrorRecord`（含 `.node_path`）、`NO_PIPE`、`EMPTY_MAPPING`、`current_context`、`use_flow_context`、`dumps`、`loads`、`run_node_callable`、`run_node_callable_sync`，4 个核心内置中间件（`PydanticValidationMiddleware`、`TimeoutMiddleware`、`RetryMiddleware`、`LoggingMiddleware`），以及 2 个默认不加载、按需挂载的有状态插件（`RunTrackerMiddleware`、`NodeState`、`NodeStatus`、`CheckpointMiddleware`）；校验工具函数（`validate_value`、`get_type_adapter`、`clear_validation_cache`）位于 `streamlet.plugins.validation` | 编写各类插件、按需启用追踪/断点中间件与跨进程序列化 |
-| `streamlet.runner` | `LocalRunner`、`LocalExecutor`、`default_middlewares`（并重导出 `RetryMiddleware`、`TimeoutMiddleware`、`LoggingMiddleware`） | 定制本地运行器、拼装中间件列表 |
-| `streamlet.runtime` | `Runtime`、`current_runtime` | 读取或管理当前活跃运行时 |
+| `streamlet.executors` | 专门的执行器包（精确 2 导出）：`NodeExecutor`（零继承 `@runtime_checkable Protocol`：`tags` + `execute`）、`LocalExecutor`（基于 `anyio` 的默认进程内执行器） | 编写或选用按 `tags` 路由的节点执行器（`NodeExecutor` 亦在 `streamlet.plugins` 重导出） |
+| `streamlet.plugins` | 专门的插件包（精确 27 导出）：插件协议与回调（`NodeExecutor`、`Middleware`、`ExtensionHandler`、`ChildEvaluator`、`NextCall`）、`NodeCall`（含 `.node_path`）、`ExtensionContext`（含 `.node` 与 `.node_path`）、`FlowContext`、`NodeContext`（含 `.path`）、`Result`、`ErrorRecord`（含 `.node_path`）、`NO_PIPE`、`EMPTY_MAPPING`、`current_context`、`use_flow_context`、`dumps`、`loads`、`run_node_callable`、`run_node_callable_sync`，4 个核心内置中间件（`PydanticValidationMiddleware`、`TimeoutMiddleware`、`RetryMiddleware`、`LoggingMiddleware`），以及 2 个默认不加载、按需挂载的有状态插件（`RunTrackerMiddleware`、`NodeState`、`NodeStatus`、`CheckpointMiddleware`）；校验工具函数（`validate_value`、`get_type_adapter`、`clear_validation_cache`）位于 `streamlet.plugins.validation` | 编写各类插件、按需启用追踪/断点中间件与跨进程序列化 |
+| `streamlet.runners` | 专门的运行器包（精确 2 导出）：`FlowRunner`（零继承 `@runtime_checkable Protocol`）、`LocalRunner`（遵循纯依赖倒置，零导入具体中间件） | 编写整图运行器或组合包装本地运行器 |
+| `streamlet.runtime` | 唯一装配总入口（精确 3 导出）：`Runtime`、`current_runtime`、`default_middlewares` | 读取或管理当前活跃运行时、拼装默认核心中间件栈 |
 | `streamlet.exceptions` | 全部 9 个框架异常 + `FlowControlSignal` | 精确捕获异常或编写暂停挂起类插件 |
 
-> **`streamlet.executors`、`streamlet.storage` 与 `streamlet.plugins` 统一入口**：4 个核心扩展协议与 `StateStore` 均为 `@runtime_checkable Protocol`（**无需继承基类**）；`streamlet.executors` 与 `streamlet.storage` 对称承载执行器与存储后端（各 2 导出），`streamlet.plugins` 统一重导出全部 28 个插件公开符号（7 个 L6a 子模块彼此零互引），但默认 `Runtime()` / `default_middlewares()` 严格只启用核心中间件，不默认加载 `RunTrackerMiddleware` 或 `CheckpointMiddleware`。
+> **5 大对称扩展包统一约定**：`Serializer`、`StateStore`、`NodeExecutor`、`Middleware`、`ExtensionHandler`、`FlowRunner` 全部为 `@runtime_checkable Protocol`（**无需继承基类**）；`Runtime`（`streamlet.runtime`）是全库唯一装配默认实现的总入口，`default_middlewares()` 严格只启用核心中间件，不默认加载 `RunTrackerMiddleware` 或 `CheckpointMiddleware`。

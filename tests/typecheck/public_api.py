@@ -31,12 +31,7 @@ from streamlet import (
 )
 from streamlet.compiler import CompiledFlow, PipeMode, ResolvedRef, compile_flow
 from streamlet.exceptions import RetryExhaustedError
-from streamlet.executors import (
-    LocalExecutor as PkgLocalExecutor,
-)
-from streamlet.executors import (
-    NodeExecutor as PkgNodeExecutor,
-)
+from streamlet.executors import LocalExecutor, NodeExecutor
 from streamlet.flow import extension
 from streamlet.nodes import (
     Alias,
@@ -58,12 +53,10 @@ from streamlet.plugins import (
     ChildEvaluator,
     ExtensionContext,
     ExtensionHandler,
-    FlowRunner,
     LoggingMiddleware,
     Middleware,
     NextCall,
     NodeCall,
-    NodeExecutor,
     NodeState,
     NodeStatus,
     PydanticValidationMiddleware,
@@ -71,10 +64,14 @@ from streamlet.plugins import (
     RunTrackerMiddleware,
     TimeoutMiddleware,
 )
-from streamlet.runner import (
-    LocalExecutor,
-    LocalRunner,
-    default_middlewares,
+from streamlet.runners import FlowRunner, LocalRunner
+from streamlet.runtime import default_middlewares
+from streamlet.serializers import (
+    CloudPickleSerializer,
+    JsonSerializer,
+    Serializer,
+    dumps,
+    loads,
 )
 from streamlet.storage import MemoryStore, StateStore
 
@@ -372,7 +369,26 @@ class _ZeroInheritStore:
         self._data.pop(namespace, None)
 
 
-async def check_storage_and_stateful_plugins() -> None:
+class _ZeroInheritSerializer:
+    def dumps(self, value: Any) -> bytes:
+        return dumps(value)
+
+    def loads(self, data: bytes) -> Any:
+        return loads(data)
+
+
+async def check_storage_serializers_and_stateful_plugins() -> None:
+    cp_ser: Serializer = CloudPickleSerializer()
+    json_ser: Serializer = JsonSerializer(ensure_ascii=False, allow_nan=False)
+    custom_ser: Serializer = _ZeroInheritSerializer()
+    assert isinstance(cp_ser, Serializer)
+    assert isinstance(json_ser, Serializer)
+    assert isinstance(custom_ser, Serializer)
+    assert_type(cp_ser.dumps({"a": 1}), bytes)
+    assert_type(json_ser.dumps({"a": 1}), bytes)
+    assert_type(dumps({"a": 1}), bytes)
+    assert_type(loads(b""), Any)
+
     mem_store: StateStore = MemoryStore(max_namespaces=128)
     custom_store: StateStore = _ZeroInheritStore()
     assert isinstance(mem_store, StateStore)
@@ -395,8 +411,7 @@ async def check_storage_and_stateful_plugins() -> None:
 
 def check_plugin_conformance() -> None:
     exec_: NodeExecutor = LocalExecutor(tags="cpu")
-    pkg_exec: PkgNodeExecutor = PkgLocalExecutor(tags={"gpu"})
-    exec_from_pkg: NodeExecutor = pkg_exec
+    exec_gpu: NodeExecutor = LocalExecutor(tags={"gpu"})
     mw: Middleware = _MyMiddleware()
     log_mw: Middleware = LoggingMiddleware()
     retry_mw: Middleware = RetryMiddleware()
@@ -406,7 +421,7 @@ def check_plugin_conformance() -> None:
 
     local = LocalRunner(
         default_executor=LocalExecutor(),
-        executors=(exec_, exec_from_pkg),
+        executors=(exec_, exec_gpu),
         middlewares=default_middlewares(before_retry=[log_mw, mw]),
         extensions={"custom": ext_h},
     )

@@ -21,7 +21,14 @@ from streamlet.plugins import (
     NodeState,
     RunTrackerMiddleware,
 )
-from streamlet.runner import default_middlewares
+from streamlet.runtime import default_middlewares
+from streamlet.serializers import (
+    CloudPickleSerializer,
+    JsonSerializer,
+    Serializer,
+)
+from streamlet.serializers import dumps as ser_dumps
+from streamlet.serializers import loads as ser_loads
 from streamlet.storage import MemoryStore, StateStore
 
 
@@ -320,3 +327,91 @@ async def test_checkpoint_none_value_custom_key_clear_and_default_opt_in() -> No
     assert await default_rt.arun_with(count_plain, args=(10,), run_id="same-id") == 11
     assert await default_rt.arun_with(count_plain, args=(10,), run_id="same-id") == 12
     assert plain_calls == 2
+
+
+async def test_serializers_cloudpickle_json_protocol_and_store_composition() -> None:
+    # 1. CloudPickleSerializer handles closures, lambdas, and @node specs
+    cp_ser = CloudPickleSerializer()
+    assert isinstance(cp_ser, Serializer)
+    factor = 7
+    fn_roundtrip = cp_ser.loads(cp_ser.dumps(lambda x: x * factor))
+    assert fn_roundtrip(6) == 42
+    assert ser_loads(ser_dumps({"k": [1, 2, 3]})) == {"k": [1, 2, 3]}
+    with pytest.raises(TypeError, match="bytes"):
+        cp_ser.loads("not-bytes")  # type: ignore[arg-type]
+
+    # 2. JsonSerializer: UTF-8, nested structures, NaN guard, validation
+    json_ser = JsonSerializer()
+    assert isinstance(json_ser, Serializer)
+    payload = {"user": "张伟", "scores": [1, 2.5, True, None]}
+    raw = json_ser.dumps(payload)
+    assert isinstance(raw, bytes) and "张伟".encode() in raw
+    assert json_ser.loads(raw) == payload
+
+    ascii_ser = JsonSerializer(ensure_ascii=True)
+    assert b"\\u5f20" in ascii_ser.dumps({"user": "张伟"})
+
+    with pytest.raises(ValueError):
+        json_ser.dumps({"bad": float("nan")})
+    nan_ser = JsonSerializer(allow_nan=True)
+    assert nan_ser.loads(nan_ser.dumps({"ok": float("inf")})) == {"ok": float("inf")}
+
+    with pytest.raises(TypeError):
+        json_ser.dumps({"bad": {1, 2}})
+    with pytest.raises(TypeError, match="bytes"):
+        json_ser.loads("not-bytes")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="ensure_ascii"):
+        JsonSerializer(ensure_ascii="no")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="encoding"):
+        JsonSerializer(encoding="  ")
+    with pytest.raises(LookupError):
+        JsonSerializer(encoding="no-such-codec-xyz")
+
+    # 3. Zero-inheritance custom Serializer + StateStore composition
+    class _PrefixJsonSerializer:
+        def dumps(self, value: Any) -> bytes:
+            return b"J:" + json_ser.dumps(value)
+
+        def loads(self, data: bytes) -> Any:
+            assert data.startswith(b"J:")
+            return json_ser.loads(data[2:])
+
+    custom_ser = _PrefixJsonSerializer()
+    assert isinstance(custom_ser, Serializer)
+
+    class _EncodedStore:
+        def __init__(self, inner: StateStore, serializer: Serializer) -> None:
+            self._inner = inner
+            self._ser = serializer
+
+        async def get(self, namespace: str, key: str) -> tuple[bool, Any]:
+            found, blob = await self._inner.get(namespace, key)
+            return (True, self._ser.loads(blob)) if found else (False, None)
+
+        async def set(self, namespace: str, key: str, value: Any) -> None:
+            await self._inner.set(namespace, key, self._ser.dumps(value))
+
+        async def delete(self, namespace: str, key: str) -> None:
+            await self._inner.delete(namespace, key)
+
+        async def list_items(self, namespace: str) -> Mapping[str, Any]:
+            items = await self._inner.list_items(namespace)
+            return MappingProxyType({k: self._ser.loads(v) for k, v in items.items()})
+
+        async def clear_namespace(self, namespace: str) -> None:
+            await self._inner.clear_namespace(namespace)
+
+    enc_store = _EncodedStore(MemoryStore(), custom_ser)
+    cp = CheckpointMiddleware(enc_store)
+    calls = 0
+
+    @node
+    def compute(x: int) -> dict[str, int]:
+        nonlocal calls
+        calls += 1
+        return {"ans": x * 3}
+
+    rt = Runtime(middlewares=default_middlewares(before_retry=[cp]))
+    assert await rt.arun_with(compute, args=(4,), run_id="ser-1") == {"ans": 12}
+    assert await rt.arun_with(compute, args=(4,), run_id="ser-1") == {"ans": 12}
+    assert calls == 1

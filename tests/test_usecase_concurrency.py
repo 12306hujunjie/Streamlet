@@ -32,21 +32,18 @@ from streamlet.exceptions import (
     NodeTimeoutError,
     RetryExhaustedError,
 )
+from streamlet.executors import LocalExecutor
 from streamlet.plugins import (
     NextCall,
     NodeCall,
     PydanticValidationMiddleware,
+    RetryMiddleware,
+    TimeoutMiddleware,
     dumps,
     loads,
 )
-from streamlet.runner import (
-    LocalExecutor,
-    LocalRunner,
-    RetryMiddleware,
-    TimeoutMiddleware,
-    default_middlewares,
-)
-from streamlet.runtime import current_runtime
+from streamlet.runners import LocalRunner
+from streamlet.runtime import current_runtime, default_middlewares
 from streamlet.spec import EMPTY_MAPPING
 from tests.conftest import BaseExcGroup, ExcGroup, TaggedFuncExecutor
 

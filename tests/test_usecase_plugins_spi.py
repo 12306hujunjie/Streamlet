@@ -52,27 +52,24 @@ from streamlet.exceptions import (
     RetryExhaustedError,
     RoutingError,
 )
+from streamlet.executors import LocalExecutor, NodeExecutor
 from streamlet.flow import extension
 from streamlet.nodes import EMPTY_MAPPING, format_node_path, parse_node_path
 from streamlet.plugins import (
     ExtensionContext,
+    LoggingMiddleware,
     NextCall,
     NodeCall,
-    NodeExecutor,
     PydanticValidationMiddleware,
+    RetryMiddleware,
+    TimeoutMiddleware,
     dumps,
     loads,
     run_node_callable,
     run_node_callable_sync,
 )
-from streamlet.runner import (
-    LocalExecutor,
-    LocalRunner,
-    LoggingMiddleware,
-    RetryMiddleware,
-    TimeoutMiddleware,
-    default_middlewares,
-)
+from streamlet.runners import LocalRunner
+from streamlet.runtime import default_middlewares
 from tests import _worker_fixtures as wf
 from tests.conftest import ItemModel, TaggedFuncExecutor
 
@@ -1109,15 +1106,14 @@ async def test_tier1_flow_runner_composition_tracing_and_isolation_guards() -> N
     def suspend_step() -> int:
         raise FlowControlSignal("pause")
 
-    wrapped = TracingFlowRunner(LocalRunner(resources={"offset": 100}, concurrency=2))
+    inner_lr = LocalRunner(
+        resources={"offset": 100}, concurrency=2, middlewares=default_middlewares()
+    )
+    wrapped = TracingFlowRunner(inner_lr)
     rt = Runtime(runner=wrapped)
-    assert rt.default_executor is None
-    assert rt.middlewares == ()
-    assert rt.resources == EMPTY_MAPPING
-    assert rt.extensions == EMPTY_MAPPING
-    assert rt.executors == ()
-    assert rt.concurrency is None
-    assert rt.strict_tags is False
+    assert rt.default_executor is None and rt.middlewares == ()
+    assert rt.resources == EMPTY_MAPPING and rt.extensions == EMPTY_MAPPING
+    assert rt.executors == () and rt.concurrency is None and rt.strict_tags is False
 
     assert await rt.arun(add_offset, "5") == 105
     assert wrapped.runs == 1

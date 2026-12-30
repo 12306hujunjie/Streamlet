@@ -291,7 +291,7 @@ from typing import Any
 
 from streamlet import Runtime, current_context, node
 from streamlet.plugins import NextCall, NodeCall
-from streamlet.runner import default_middlewares
+from streamlet.runtime import default_middlewares
 
 trace: list[str] = []
 
@@ -430,8 +430,8 @@ assert rt.run(
 ## 文档导航
 
 - **[API 参考手册](docs/API参考.md)**：全部 20 个顶层导出与日常接口速查——`@node`、流程编排、`Runtime` 与上下文、重试/超时/校验、完整异常表。
-- **[插件开发指南](docs/插件开发指南.md)**：手把手编写中间件（含内置 `RunTrackerMiddleware`/`CheckpointMiddleware` 与可插拔 `StateStore` 存储后端）、自定义执行器（多进程/GPU 标签路由）、整图运行器与自定义流程扩展节点。
-- **[核心架构设计文档](docs/核心架构设计文档.md)**：28 文件（L0–L9 无环反转分层、含对称的 `executors/`、`storage/` 与 `plugins/` 专门子包）统一 `Flow + Node` 节点树设计、代码阅读顺序规范、统一领域语言与并发/超时内部机制（供维护者与深度定制者查阅）。
+- **[插件开发指南](docs/插件开发指南.md)**：手把手编写中间件（含内置 `RunTrackerMiddleware`/`CheckpointMiddleware` 与可插拔 `StateStore`/`Serializer`）、自定义执行器（多进程/GPU 标签路由）、整图运行器与自定义流程扩展节点。
+- **[核心架构设计文档](docs/核心架构设计文档.md)**：34 文件（L0–L9 无环反转分层、5 个对称扩展包 `serializers/` + `storage/` + `executors/` + `plugins/` + `runners/` 与纯 DIP 装配）统一 `Flow + Node` 节点树设计、代码阅读顺序规范、统一领域语言与并发/超时内部机制（供维护者与深度定制者查阅）。
 
 ## 本地开发与测试
 

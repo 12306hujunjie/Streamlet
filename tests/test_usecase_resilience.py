@@ -49,18 +49,16 @@ from streamlet.exceptions import (
 from streamlet.flow import extension
 from streamlet.plugins import (
     ExtensionContext,
+    LoggingMiddleware,
     NextCall,
     NodeCall,
     NodeContext,
+    RetryMiddleware,
+    TimeoutMiddleware,
     dumps,
     loads,
 )
-from streamlet.runner import (
-    LoggingMiddleware,
-    RetryMiddleware,
-    TimeoutMiddleware,
-    default_middlewares,
-)
+from streamlet.runtime import default_middlewares
 from tests.conftest import ExcGroup
 
 

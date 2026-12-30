@@ -86,6 +86,10 @@ jobs:
             "streamlet",
             "streamlet.exceptions",
             "streamlet.spec",
+            "streamlet.serializers",
+            "streamlet.serializers.protocol",
+            "streamlet.serializers.cloudpickle",
+            "streamlet.serializers.json",
             "streamlet.nodes",
             "streamlet.flow",
             "streamlet.compiler",
@@ -103,17 +107,23 @@ jobs:
             "streamlet.plugins.logging",
             "streamlet.plugins.tracker",
             "streamlet.plugins.checkpoint",
-            "streamlet.runner",
+            "streamlet.runners",
+            "streamlet.runners.protocol",
+            "streamlet.runners.local",
             "streamlet.runtime",
         ):
             __import__(mod)
         import streamlet.executors as _executors
         import streamlet.plugins as _plugins
+        import streamlet.runners as _runners
+        import streamlet.serializers as _serializers
         import streamlet.storage as _storage
-        from streamlet.runner import default_middlewares
+        from streamlet.runtime import default_middlewares
+        assert len(_serializers.__all__) == 5
         assert len(_executors.__all__) == 2
         assert len(_storage.__all__) == 2
-        assert len(_plugins.__all__) == 28
+        assert len(_plugins.__all__) == 27
+        assert len(_runners.__all__) == 2
         assert not any(
             isinstance(mw, (_plugins.RunTrackerMiddleware, _plugins.CheckpointMiddleware))
             for mw in default_middlewares()

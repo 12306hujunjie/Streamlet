@@ -175,11 +175,13 @@ jobs:
 
         @node
         def fmt_high() -> str:
-            return f"H:{current_context().state.get_sync(\"score\")}"
+            score = current_context().state.get_sync("score")
+            return f"H:{score}"
 
         @node
         def fmt_low() -> str:
-            return f"L:{current_context().state.get_sync(\"score\")}"
+            score = current_context().state.get_sync("score")
+            return f"L:{score}"
 
         def recover_err(err: ErrorRecord) -> str:
             return f"{err.type_name}:{err.attempts}"

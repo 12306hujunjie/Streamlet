@@ -1,12 +1,15 @@
-"""Layer 7: Default AnyIO local runner, local executor, and run-session engine.
+"""Layer 7b: Pure-DIP default AnyIO LocalRunner and per-run session engine.
 
 Execution flows through three explicit layers:
 
-1. :class:`~streamlet.runtime.Runtime` — immutable facade holding the active
-   runner, compiling and caching flows via ``_WeakFlowCache``.
-2. :class:`LocalRunner` — builds the middleware chain, selects tag-matched
-   :class:`~streamlet.plugins.NodeExecutor` instances, and spawns one
-   ``_LocalRunSession`` per run.
+1. :class:`~streamlet.runtime.Runtime` — composition root holding the active
+   :class:`~streamlet.runners.FlowRunner`, assembling default middlewares, and
+   caching compiled flows via ``_WeakFlowCache``.
+2. :class:`LocalRunner` — pure-DIP runner depending only on protocols
+   (:class:`~streamlet.executors.NodeExecutor`,
+   :class:`~streamlet.plugins.Middleware`,
+   :class:`~streamlet.plugins.ExtensionHandler`) with zero imports of concrete
+   middlewares.
 3. ``_LocalRunSession`` — implements :class:`~streamlet.nodes.RunSession`
    (6 methods + 1 property), owning ``flow_timeout`` cancellation, weak-ref
    ``error_origins`` attribution, dynamic subflow compilation, and extension
@@ -27,8 +30,8 @@ from typing import Any, Final, TypeAlias
 import anyio
 import anyio.lowlevel
 
-from streamlet import _concurrency, _helpers, _node_path, nodes, plugins
-from streamlet._context import NO_PIPE
+from streamlet import _concurrency, _helpers, _node_path, nodes
+from streamlet._context import NO_PIPE, NextCall, NodeCall
 from streamlet._helpers import EMPTY_MAPPING
 from streamlet._results import ErrorRecord, _error_record_from_exception
 from streamlet.compiler import CompiledFlow, PipeMode, compile_flow
@@ -37,19 +40,12 @@ from streamlet.exceptions import (
     FlowTimeoutError,
     RetryExhaustedError,
 )
-from streamlet.executors import LocalExecutor as LocalExecutor
+from streamlet.executors import LocalExecutor, NodeExecutor
 from streamlet.nodes import AnyNode, EvalContext, Extension, Flow, SavedOutputs
-from streamlet.plugins import (
-    LoggingMiddleware as LoggingMiddleware,
-)
-from streamlet.plugins import (
-    PydanticValidationMiddleware,
-)
-from streamlet.plugins import (
-    RetryMiddleware as RetryMiddleware,
-)
-from streamlet.plugins import (
-    TimeoutMiddleware as TimeoutMiddleware,
+from streamlet.plugins.protocols import (
+    ExtensionContext,
+    ExtensionHandler,
+    Middleware,
 )
 from streamlet.spec import CAUGHT_ERROR, NodePath, NodeSpec
 
@@ -58,75 +54,32 @@ _ErrorOriginRef: TypeAlias = "weakref.ref[BaseException] | BaseException"
 _ErrorOriginEntry: TypeAlias = "tuple[_ErrorOriginRef, tuple[str | None, str]]"
 
 
-# --- Default Middleware Stack ---
-
-
-def default_middlewares(
-    before_retry: Sequence[plugins.Middleware] = (),
-    per_attempt: Sequence[plugins.Middleware] = (),
-    *,
-    validate: bool = True,
-) -> tuple[plugins.Middleware, ...]:
-    """Build the default explicit layered middleware stack in outer-to-inner order.
-
-    Default order:
-    ``(*before_retry, RetryMiddleware(), *per_attempt,
-    [PydanticValidationMiddleware()], TimeoutMiddleware())``.
-    """
-    stack: list[plugins.Middleware] = [*before_retry, RetryMiddleware(), *per_attempt]
-    if _helpers.validate_bool("validate", validate):
-        stack.append(PydanticValidationMiddleware())
-    stack.append(TimeoutMiddleware())
-    return tuple(stack)
-
-
-def _toggle_validation_middleware(
-    current: tuple[plugins.Middleware, ...], validate: bool
-) -> tuple[plugins.Middleware, ...]:
-    if not _helpers.validate_bool("validate", validate):
-        return tuple(
-            mw for mw in current if not isinstance(mw, PydanticValidationMiddleware)
-        )
-    if any(isinstance(mw, PydanticValidationMiddleware) for mw in current):
-        return current
-    items = list(current)
-    timeout_indices = [
-        idx for idx, mw in enumerate(items) if isinstance(mw, TimeoutMiddleware)
-    ]
-    if timeout_indices:
-        items.insert(timeout_indices[0], PydanticValidationMiddleware())
-        return tuple(items)
-    items.append(PydanticValidationMiddleware())
-    return tuple(items)
-
-
 # --- Public Local Runner ---
 
 
 @dataclass(frozen=True, slots=True)
 class LocalRunner:
-    """Default :class:`~streamlet.plugins.FlowRunner` executing flows via ``anyio``."""
+    """Default :class:`~streamlet.runners.FlowRunner` executing flows via ``anyio``.
 
-    default_executor: plugins.NodeExecutor = field(
-        default_factory=lambda: LocalExecutor()
-    )
-    executors: tuple[plugins.NodeExecutor, ...] = ()
-    middlewares: tuple[plugins.Middleware, ...] = field(
-        default_factory=default_middlewares
-    )
+    Follows strict Dependency Inversion: imports no concrete middleware classes.
+    Default middlewares are assembled and injected by
+    :class:`~streamlet.runtime.Runtime`; direct ``LocalRunner()`` instantiation
+    runs with ``middlewares=()`` unless provided explicitly.
+    """
+
+    default_executor: NodeExecutor = field(default_factory=LocalExecutor)
+    executors: tuple[NodeExecutor, ...] = ()
+    middlewares: tuple[Middleware, ...] = ()
     resources: Mapping[str, Any] = EMPTY_MAPPING
-    extensions: Mapping[str, plugins.ExtensionHandler] = EMPTY_MAPPING
+    extensions: Mapping[str, ExtensionHandler] = EMPTY_MAPPING
     concurrency: int | None = None
     strict_tags: bool = False
 
     def __post_init__(self) -> None:
-        _ensure_protocol(
-            self.default_executor, plugins.NodeExecutor, "default_executor"
-        )
+        _ensure_protocol(self.default_executor, NodeExecutor, "default_executor")
         normalized_executors = _normalize_executors(self.executors)
         normalized_middlewares = tuple(
-            _ensure_protocol(mw, plugins.Middleware, "middleware")
-            for mw in self.middlewares
+            _ensure_protocol(mw, Middleware, "middleware") for mw in self.middlewares
         )
         normalized_resources = _helpers.freeze_mapping(self.resources, recursive=False)
         normalized_extensions = _normalize_extensions(self.extensions)
@@ -195,10 +148,10 @@ class LocalRunner:
         ):
             return await session.eval_root(compiled.root, root_ctx)
 
-    def _select_executor(self, spec: NodeSpec) -> plugins.NodeExecutor:
+    def _select_executor(self, spec: NodeSpec) -> NodeExecutor:
         if not spec.tags:
             return self.default_executor
-        best_executor: plugins.NodeExecutor | None = None
+        best_executor: NodeExecutor | None = None
         min_extra_tags = -1
         for executor in self.executors:
             exec_tags = executor.tags
@@ -218,8 +171,8 @@ class LocalRunner:
             )
         return self.default_executor
 
-    def _build_chain(self, limiter: anyio.CapacityLimiter | None) -> plugins.NextCall:
-        async def _dispatch_to_executor(call: plugins.NodeCall) -> Any:
+    def _build_chain(self, limiter: anyio.CapacityLimiter | None) -> NextCall:
+        async def _dispatch_to_executor(call: NodeCall) -> Any:
             executor = self._select_executor(call.spec)
             if limiter is None:
                 return await _execute_with_cancel(executor, call)
@@ -249,11 +202,11 @@ class _LocalRunSession:
     structure_hash: str
     metadata: Mapping[str, Any]
     resources: Mapping[str, Any]
-    extensions: Mapping[str, plugins.ExtensionHandler]
+    extensions: Mapping[str, ExtensionHandler]
     concurrency: int | None
     flow_deadline_mono: float | None
     flow_timeout_seconds: float | None
-    middleware_chain: plugins.NextCall
+    middleware_chain: NextCall
     subflow_depth: int = 0
     error_origins: dict[int, _ErrorOriginEntry] = field(default_factory=dict)
 
@@ -321,7 +274,7 @@ class _LocalRunSession:
             scopes=_concurrency._ACTIVE_CANCEL_SCOPES.get(),
             deadline_mono=self.flow_deadline_mono,
         )
-        call = plugins.NodeCall(
+        call = NodeCall(
             run_id=self.run_id,
             flow_name=self.flow_name,
             node_path=rendered_path,
@@ -434,7 +387,7 @@ class _LocalRunSession:
             deadline_mono=flow_deadline,
             is_attempt_scoped=True,
         )
-        ext_context = plugins.ExtensionContext(
+        ext_context = ExtensionContext(
             node=node,
             node_path=rendered_path,
             run_id=self.run_id,
@@ -591,7 +544,7 @@ class _LocalRunSession:
 
 
 def _check_extensions(
-    compiled: CompiledFlow, extensions: Mapping[str, plugins.ExtensionHandler]
+    compiled: CompiledFlow, extensions: Mapping[str, ExtensionHandler]
 ) -> None:
     missing = sorted(
         kind for kind in compiled.extension_kinds if kind not in extensions
@@ -607,11 +560,11 @@ def _ensure_protocol(obj: Any, proto: type[Any], label: str) -> Any:
 
 
 def _normalize_executors(
-    executors: Sequence[plugins.NodeExecutor],
-) -> tuple[plugins.NodeExecutor, ...]:
-    normalized: list[plugins.NodeExecutor] = []
+    executors: Sequence[NodeExecutor],
+) -> tuple[NodeExecutor, ...]:
+    normalized: list[NodeExecutor] = []
     for executor in executors:
-        _ensure_protocol(executor, plugins.NodeExecutor, "executor")
+        _ensure_protocol(executor, NodeExecutor, "executor")
         raw_tags = executor.tags
         if not isinstance(raw_tags, (frozenset, set)):
             raise TypeError(
@@ -625,22 +578,20 @@ def _normalize_executors(
 
 
 def _normalize_extensions(
-    extensions: Mapping[str, plugins.ExtensionHandler] | None,
-) -> Mapping[str, plugins.ExtensionHandler]:
+    extensions: Mapping[str, ExtensionHandler] | None,
+) -> Mapping[str, ExtensionHandler]:
     frozen = _helpers.freeze_mapping(extensions, recursive=False)
     if not frozen:
         return EMPTY_MAPPING
-    validated: dict[str, plugins.ExtensionHandler] = {}
+    validated: dict[str, ExtensionHandler] = {}
     for kind, handler in frozen.items():
         if not isinstance(kind, str) or not kind.strip():
             raise ValueError("Extension kind must be a non-empty string")
-        validated[kind] = _ensure_protocol(handler, plugins.ExtensionHandler, "handler")
+        validated[kind] = _ensure_protocol(handler, ExtensionHandler, "handler")
     return _helpers.freeze_mapping(validated, recursive=False)
 
 
-async def _execute_with_cancel(
-    executor: plugins.NodeExecutor, call: plugins.NodeCall
-) -> Any:
+async def _execute_with_cancel(executor: NodeExecutor, call: NodeCall) -> Any:
     active_scopes = _concurrency._ACTIVE_CANCEL_SCOPES.get()
     existing = call.cancel_event
     if (
@@ -656,8 +607,8 @@ async def _execute_with_cancel(
             raise
 
     cancel_event = _concurrency._ScopedCancelEvent(
-        parent=existing,
         scopes=active_scopes,
+        parent=existing,
         is_attempt_scoped=True,
     )
     await _concurrency._check_not_cancelled(call, cancel_event)
@@ -672,9 +623,9 @@ async def _execute_with_cancel(
 
 
 async def _invoke_middleware(
-    middleware: plugins.Middleware,
-    call_next: plugins.NextCall,
-    call: plugins.NodeCall,
+    middleware: Middleware,
+    call_next: NextCall,
+    call: NodeCall,
 ) -> Any:
     return await middleware(call, call_next)
 
@@ -855,11 +806,4 @@ def _no_pipe_to_none(value: Any) -> Any:
     return None if value is NO_PIPE else value
 
 
-__all__ = [
-    "LocalExecutor",
-    "LocalRunner",
-    "LoggingMiddleware",
-    "RetryMiddleware",
-    "TimeoutMiddleware",
-    "default_middlewares",
-]
+__all__ = ["LocalRunner"]

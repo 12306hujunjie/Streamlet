@@ -1,20 +1,25 @@
-"""Layer 6b: Plugin protocols, context/outcomes, and 4 built-in middlewares.
+"""Layer 6b: Plugin protocols, context/outcomes, and built-in middlewares.
 
-Four structural ``@runtime_checkable`` protocols are exposed; **no base class
-inheritance is required** (explicit inheritance is optional for static checks):
+Structural ``@runtime_checkable`` protocols require **no base class
+inheritance** (explicit inheritance is optional for static checks):
 
-- :class:`FlowRunner` (class) — run a whole flow via ``Runtime(runner=...)``
-- :class:`NodeExecutor` (class) — run tagged nodes via ``Runtime(executors=...)``
 - :class:`Middleware` (``async def`` fn or class) — intercept leaf execution
 - :class:`ExtensionHandler` (``async def`` fn or class) — run :class:`Extension`
+- :class:`NodeExecutor` (re-exported from :mod:`streamlet.executors`) — run
+  tagged nodes via ``Runtime(executors=...)``
+
+Companion protocol packages: :mod:`streamlet.runners` (:class:`FlowRunner`),
+:mod:`streamlet.storage` (:class:`StateStore`), and :mod:`streamlet.serializers`
+(:class:`Serializer`).
 
 Built-in middleware plugins shipped in ``streamlet.plugins``:
 
-- Default stack (4): :class:`PydanticValidationMiddleware`,
+- Core middlewares (4): :class:`PydanticValidationMiddleware`,
   :class:`TimeoutMiddleware`, :class:`RetryMiddleware`,
   :class:`LoggingMiddleware`
-- Opt-in stateful plugins (2, backed by :class:`~streamlet.storage.StateStore`):
-  :class:`RunTrackerMiddleware`, :class:`CheckpointMiddleware`
+- Opt-in stateful plugins (2, backed by :class:`~streamlet.storage.StateStore`,
+  never enabled by default): :class:`RunTrackerMiddleware`,
+  :class:`CheckpointMiddleware`
 """
 
 from __future__ import annotations
@@ -63,9 +68,6 @@ from streamlet.plugins.protocols import (
     ExtensionHandler as ExtensionHandler,
 )
 from streamlet.plugins.protocols import (
-    FlowRunner as FlowRunner,
-)
-from streamlet.plugins.protocols import (
     Middleware as Middleware,
 )
 from streamlet.plugins.protocols import (
@@ -93,8 +95,7 @@ from streamlet.plugins.validation import (
 )
 
 __all__ = [
-    # 4 core protocols & callback types (6)
-    "FlowRunner",
+    # Plugin protocols & callback types (5)
     "NodeExecutor",
     "Middleware",
     "ExtensionHandler",

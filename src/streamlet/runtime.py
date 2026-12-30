@@ -1,4 +1,14 @@
-"""Layer 8: Immutable Runtime facade, bounded identity weak cache, and active stack."""
+"""Layer 8: Composition Root — Runtime facade, default stack, and weak cache.
+
+:class:`Runtime` is the single Composition Root of Streamlet: it is the only
+module that wires concrete default implementations (:class:`LocalRunner`,
+:class:`LocalExecutor`, and core middlewares via :func:`default_middlewares`:
+:class:`RetryMiddleware`, :class:`PydanticValidationMiddleware`, and
+:class:`TimeoutMiddleware`, with :class:`LoggingMiddleware` available on
+demand). Opt-in stateful plugins (:class:`RunTrackerMiddleware` and
+:class:`CheckpointMiddleware`) are never loaded by default and must be mounted
+explicitly via ``middlewares=default_middlewares(before_retry=[...])``.
+"""
 
 from __future__ import annotations
 
@@ -15,27 +25,62 @@ from typing import Any, Final, TypeAlias, TypeVar, overload
 
 import anyio
 
-from streamlet import _helpers, compiler, nodes, plugins, runner
+from streamlet import _helpers, compiler, nodes
 from streamlet._helpers import EMPTY_MAPPING
 from streamlet.compiler import _CachedPlan
 from streamlet.exceptions import FlowDefinitionError
+from streamlet.executors import LocalExecutor, NodeExecutor
 from streamlet.nodes import AnyNode, CompiledFlow, Flow
-from streamlet.runner import LocalExecutor, LocalRunner, default_middlewares
+from streamlet.plugins import (
+    ExtensionHandler,
+    Middleware,
+    PydanticValidationMiddleware,
+    RetryMiddleware,
+    TimeoutMiddleware,
+)
+from streamlet.runners import FlowRunner, LocalRunner
 
 OutT_co = TypeVar("OutT_co", covariant=True)
+
+
+# --- Default Middleware Stack (Composition Root) ---
+
+
+def default_middlewares(
+    before_retry: Sequence[Middleware] = (),
+    per_attempt: Sequence[Middleware] = (),
+    *,
+    validate: bool = True,
+) -> tuple[Middleware, ...]:
+    """Build the default explicit layered middleware stack in outer-to-inner order.
+
+    Default order:
+    ``(*before_retry, RetryMiddleware(), *per_attempt,
+    [PydanticValidationMiddleware()], TimeoutMiddleware())``.
+
+    Opt-in middlewares (:class:`~streamlet.plugins.LoggingMiddleware`,
+    :class:`~streamlet.plugins.RunTrackerMiddleware`,
+    :class:`~streamlet.plugins.CheckpointMiddleware`) are never enabled by
+    default; pass them via ``before_retry`` or ``per_attempt``.
+    """
+    stack: list[Middleware] = [*before_retry, RetryMiddleware(), *per_attempt]
+    if _helpers.validate_bool("validate", validate):
+        stack.append(PydanticValidationMiddleware())
+    stack.append(TimeoutMiddleware())
+    return tuple(stack)
 
 
 # --- Public Runtime Facade ---
 
 
 class Runtime:
-    """Immutable workflow runtime hosting a :class:`~streamlet.plugins.FlowRunner`."""
+    """Immutable workflow runtime hosting a :class:`~streamlet.runners.FlowRunner`."""
 
     __slots__ = ("_runner",)
-    _runner: plugins.FlowRunner
+    _runner: FlowRunner
 
     @overload
-    def __init__(self, runner: plugins.FlowRunner) -> None: ...
+    def __init__(self, runner: FlowRunner) -> None: ...
 
     @overload
     def __init__(
@@ -44,25 +89,25 @@ class Runtime:
         concurrency: int | None = None,
         resources: Mapping[str, Any] | None = None,
         validate: bool | None = None,
-        middlewares: Sequence[plugins.Middleware] | None = None,
-        executors: Sequence[plugins.NodeExecutor] = (),
-        default_executor: plugins.NodeExecutor | None = None,
+        middlewares: Sequence[Middleware] | None = None,
+        executors: Sequence[NodeExecutor] = (),
+        default_executor: NodeExecutor | None = None,
         strict_tags: bool = False,
-        extensions: Mapping[str, plugins.ExtensionHandler] | None = None,
+        extensions: Mapping[str, ExtensionHandler] | None = None,
     ) -> None: ...
 
     def __init__(
         self,
-        runner: plugins.FlowRunner | None = None,
+        runner: FlowRunner | None = None,
         *,
         concurrency: int | None = None,
         resources: Mapping[str, Any] | None = None,
         validate: bool | None = None,
-        middlewares: Sequence[plugins.Middleware] | None = None,
-        executors: Sequence[plugins.NodeExecutor] = (),
-        default_executor: plugins.NodeExecutor | None = None,
+        middlewares: Sequence[Middleware] | None = None,
+        executors: Sequence[NodeExecutor] = (),
+        default_executor: NodeExecutor | None = None,
         strict_tags: bool = False,
-        extensions: Mapping[str, plugins.ExtensionHandler] | None = None,
+        extensions: Mapping[str, ExtensionHandler] | None = None,
     ) -> None:
         validated_strict = _helpers.validate_bool("strict_tags", strict_tags)
         if runner is not None:
@@ -249,7 +294,7 @@ class Runtime:
         )
 
     @overload
-    def override(self, *, runner: plugins.FlowRunner) -> Runtime: ...
+    def override(self, *, runner: FlowRunner) -> Runtime: ...
 
     @overload
     def override(
@@ -258,25 +303,25 @@ class Runtime:
         concurrency: int | None | EllipsisType = ...,
         resources: Mapping[str, Any] | None | EllipsisType = ...,
         validate: bool | EllipsisType = ...,
-        middlewares: Sequence[plugins.Middleware] | EllipsisType = ...,
-        executors: Sequence[plugins.NodeExecutor] | EllipsisType = ...,
-        default_executor: plugins.NodeExecutor | None | EllipsisType = ...,
+        middlewares: Sequence[Middleware] | EllipsisType = ...,
+        executors: Sequence[NodeExecutor] | EllipsisType = ...,
+        default_executor: NodeExecutor | None | EllipsisType = ...,
         strict_tags: bool | EllipsisType = ...,
-        extensions: Mapping[str, plugins.ExtensionHandler] | None | EllipsisType = ...,
+        extensions: Mapping[str, ExtensionHandler] | None | EllipsisType = ...,
     ) -> Runtime: ...
 
     def override(
         self,
         *,
-        runner: plugins.FlowRunner | EllipsisType = ...,
+        runner: FlowRunner | EllipsisType = ...,
         concurrency: int | None | EllipsisType = ...,
         resources: Mapping[str, Any] | None | EllipsisType = ...,
         validate: bool | EllipsisType = ...,
-        middlewares: Sequence[plugins.Middleware] | EllipsisType = ...,
-        executors: Sequence[plugins.NodeExecutor] | EllipsisType = ...,
-        default_executor: plugins.NodeExecutor | None | EllipsisType = ...,
+        middlewares: Sequence[Middleware] | EllipsisType = ...,
+        executors: Sequence[NodeExecutor] | EllipsisType = ...,
+        default_executor: NodeExecutor | None | EllipsisType = ...,
         strict_tags: bool | EllipsisType = ...,
-        extensions: Mapping[str, plugins.ExtensionHandler] | None | EllipsisType = ...,
+        extensions: Mapping[str, ExtensionHandler] | None | EllipsisType = ...,
     ) -> Runtime:
         """Derive a new immutable :class:`Runtime` overriding selected options."""
         current_middlewares = (
@@ -310,26 +355,26 @@ class Runtime:
         return Runtime(runner=replace(self._runner, **updates))
 
     @property
-    def runner(self) -> plugins.FlowRunner:
-        """Active :class:`~streamlet.plugins.FlowRunner`."""
+    def runner(self) -> FlowRunner:
+        """Active :class:`~streamlet.runners.FlowRunner`."""
         return self._runner
 
     @property
-    def default_executor(self) -> plugins.NodeExecutor | None:
+    def default_executor(self) -> NodeExecutor | None:
         """Fallback executor when backed by :class:`LocalRunner`, else ``None``."""
         if isinstance(self._runner, LocalRunner):
             return self._runner.default_executor
         return None
 
     @property
-    def executors(self) -> tuple[plugins.NodeExecutor, ...]:
+    def executors(self) -> tuple[NodeExecutor, ...]:
         """Registered tag-routed executors when backed by :class:`LocalRunner`."""
         if isinstance(self._runner, LocalRunner):
             return self._runner.executors
         return ()
 
     @property
-    def middlewares(self) -> tuple[plugins.Middleware, ...]:
+    def middlewares(self) -> tuple[Middleware, ...]:
         """Explicit middleware stack when backed by :class:`LocalRunner`."""
         if isinstance(self._runner, LocalRunner):
             return self._runner.middlewares
@@ -343,7 +388,7 @@ class Runtime:
         return EMPTY_MAPPING
 
     @property
-    def extensions(self) -> Mapping[str, plugins.ExtensionHandler]:
+    def extensions(self) -> Mapping[str, ExtensionHandler]:
         """Read-only extension handler mapping when backed by :class:`LocalRunner`."""
         if isinstance(self._runner, LocalRunner):
             return self._runner.extensions
@@ -499,17 +544,37 @@ def _run_sync(func: Callable[[], Awaitable[Any]]) -> Any:
     return anyio.run(func)
 
 
-def _validate_runner(runner: Any) -> plugins.FlowRunner:
-    if not isinstance(runner, plugins.FlowRunner):
+def _validate_runner(runner: Any) -> FlowRunner:
+    if not isinstance(runner, FlowRunner):
         raise TypeError("runner must implement FlowRunner")
     return runner
 
 
+def _toggle_validation_middleware(
+    current: tuple[Middleware, ...], validate: bool
+) -> tuple[Middleware, ...]:
+    if not _helpers.validate_bool("validate", validate):
+        return tuple(
+            mw for mw in current if not isinstance(mw, PydanticValidationMiddleware)
+        )
+    if any(isinstance(mw, PydanticValidationMiddleware) for mw in current):
+        return current
+    items = list(current)
+    timeout_indices = [
+        idx for idx, mw in enumerate(items) if isinstance(mw, TimeoutMiddleware)
+    ]
+    if timeout_indices:
+        items.insert(timeout_indices[0], PydanticValidationMiddleware())
+        return tuple(items)
+    items.append(PydanticValidationMiddleware())
+    return tuple(items)
+
+
 def _resolve_middleware_override(
-    current: tuple[plugins.Middleware, ...],
-    middlewares: Sequence[plugins.Middleware] | EllipsisType,
+    current: tuple[Middleware, ...],
+    middlewares: Sequence[Middleware] | EllipsisType,
     validate: bool | EllipsisType,
-) -> tuple[plugins.Middleware, ...] | None:
+) -> tuple[Middleware, ...] | None:
     if not isinstance(middlewares, EllipsisType):
         if not isinstance(validate, EllipsisType):
             raise FlowDefinitionError(
@@ -517,15 +582,15 @@ def _resolve_middleware_override(
             )
         return tuple(middlewares)
     if not isinstance(validate, EllipsisType):
-        return runner._toggle_validation_middleware(
+        return _toggle_validation_middleware(
             current, _helpers.validate_bool("validate", validate)
         )
     return None
 
 
 def _build_local_updates(
-    current_middlewares: tuple[plugins.Middleware, ...],
-    middlewares: Sequence[plugins.Middleware] | EllipsisType,
+    current_middlewares: tuple[Middleware, ...],
+    middlewares: Sequence[Middleware] | EllipsisType,
     validate: bool | EllipsisType,
     raw_fields: Mapping[str, Any],
 ) -> dict[str, Any]:
@@ -555,4 +620,4 @@ nodes.register_hooks(
 )
 
 
-__all__ = ["Runtime", "current_runtime"]
+__all__ = ["Runtime", "current_runtime", "default_middlewares"]

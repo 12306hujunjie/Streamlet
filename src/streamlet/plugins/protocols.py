@@ -1,19 +1,18 @@
-"""Layer 6a: Four structural plugin protocols, ExtensionContext, and cloudpickle."""
+"""Layer 6a: Plugin protocols, ExtensionContext, and serializer re-exports."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Protocol, cast, runtime_checkable
-
-import cloudpickle
+from typing import Any, Protocol, runtime_checkable
 
 from streamlet import _helpers
 from streamlet._context import NO_PIPE, NextCall, NodeCall
-from streamlet._helpers import EMPTY_MAPPING
 from streamlet._results import ErrorRecord
 from streamlet.executors import NodeExecutor as NodeExecutor
-from streamlet.nodes import CompiledFlow, Extension
+from streamlet.nodes import Extension
+from streamlet.serializers import dumps as dumps
+from streamlet.serializers import loads as loads
 
 # --- Extension Context & Child Evaluator ---
 
@@ -76,40 +75,7 @@ class ExtensionContext:
         return self._is_cancelled()
 
 
-# --- Four Structural Plugin Protocols ---
-
-
-@runtime_checkable
-class FlowRunner(Protocol):
-    """Execute an entire compiled workflow.
-
-    Structural ``Protocol``: no base class inheritance is required (optional
-    explicit inheritance lets ``mypy``/IDEs verify signatures at definition
-    time). Implement as a class and register via ``Runtime(runner=...)``.
-
-    Required method:
-        ``async def arun(self, compiled, args=(), kwargs=EMPTY_MAPPING, *,
-        run_id=None, flow_name=None, metadata=EMPTY_MAPPING,
-        flow_timeout=None) -> Any``
-
-    Note:
-        ``@runtime_checkable`` only verifies attribute names at runtime; it
-        does not check ``async`` or parameter signatures. Run ``mypy --strict``
-        to validate conformance statically.
-    """
-
-    async def arun(
-        self,
-        compiled: CompiledFlow,
-        args: tuple[Any, ...] = (),
-        kwargs: Mapping[str, Any] = EMPTY_MAPPING,
-        *,
-        run_id: str | None = None,
-        flow_name: str | None = None,
-        metadata: Mapping[str, Any] = EMPTY_MAPPING,
-        flow_timeout: float | None = None,
-    ) -> Any:
-        """Execute ``compiled`` asynchronously and return its final value."""
+# --- Plugin Structural Protocols ---
 
 
 @runtime_checkable
@@ -155,24 +121,10 @@ class ExtensionHandler(Protocol):
         """Evaluate the extension node described by ``ctx``."""
 
 
-# --- Serialization Facade ---
-
-
-def dumps(obj: Any) -> bytes:
-    """Serialize ``obj`` (including closures, lambdas, and ``@node`` specs)."""
-    return cast(bytes, cloudpickle.dumps(obj))
-
-
-def loads(data: bytes) -> Any:
-    """Deserialize bytes produced by :func:`dumps`."""
-    return cloudpickle.loads(data)
-
-
 __all__ = [
     "ChildEvaluator",
     "ExtensionContext",
     "ExtensionHandler",
-    "FlowRunner",
     "Middleware",
     "NodeExecutor",
     "dumps",

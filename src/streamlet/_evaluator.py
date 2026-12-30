@@ -137,12 +137,18 @@ class _RunSession:
         return _no_input_to_none(raw)
 
     def _store_error_origin(
-        self, exc: BaseException, origin: tuple[str | None, str]
+        self,
+        exc: BaseException,
+        origin: tuple[str | None, str],
+        *,
+        overwrite: bool = False,
     ) -> None:
         key = id(exc)
         existing = self.error_origins.get(key)
         if existing is not None and _error_origin_matches(existing, exc):
-            return
+            if not overwrite:
+                return
+            self.error_origins.pop(key, None)
         origins = self.error_origins
 
         def _cleanup(ref: weakref.ref[BaseException]) -> None:
@@ -158,15 +164,22 @@ class _RunSession:
         origins[key] = (holder, origin)
 
     def _record_error_origin(
-        self, exc: BaseException, node_name: str | None, step_path: str
+        self,
+        exc: BaseException,
+        node_name: str | None,
+        step_path: str,
+        *,
+        overwrite: bool = False,
     ) -> None:
         origin = (node_name, step_path)
-        self._store_error_origin(exc, origin)
+        self._store_error_origin(exc, origin, overwrite=overwrite)
         if isinstance(exc, RetryExhaustedError) and exc.last_exception is not None:
-            self._record_error_origin(exc.last_exception, node_name, step_path)
+            self._record_error_origin(
+                exc.last_exception, node_name, step_path, overwrite=overwrite
+            )
         if _helpers.exception_group_children(exc) is not None:
             for leaf in _helpers.flatten_exception_group(exc):
-                self._store_error_origin(leaf, origin)
+                self._store_error_origin(leaf, origin, overwrite=overwrite)
 
     def _lookup_error_origin(self, exc: BaseException) -> tuple[str | None, str] | None:
         entry = self.error_origins.get(id(exc))
@@ -242,7 +255,7 @@ class _RunSession:
             node_cancel_event.set()
             raise
         except Exception as exc:
-            self._record_error_origin(exc, spec.name, rendered_path)
+            self._record_error_origin(exc, spec.name, rendered_path, overwrite=True)
             attempt = (
                 exc.attempts
                 if isinstance(exc, RetryExhaustedError) and exc.attempts is not None

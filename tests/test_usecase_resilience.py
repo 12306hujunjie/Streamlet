@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import gc
 import logging
 import math
@@ -43,10 +44,12 @@ from streamlet.exceptions import (
     UnexpectedAwaitableError,
 )
 from streamlet.plugins import (
+    FallbackMiddleware,
     LoggingMiddleware,
     NextCall,
     NodeCall,
     NodeContext,
+    TimeoutMiddleware,
     dumps,
     loads,
 )
@@ -302,6 +305,19 @@ async def test_node_fallback_retry_timeout_validation_and_partial_failure() -> N
     assert await rt.arun(slow_fb) == (True, None)
     assert await rt.arun(slow_fb.with_fallback(check_timeout_async_fb)) == (True, None)
 
+    # Outer TimeoutMiddleware + inner FallbackMiddleware preserves outer deadline
+    @node(timeout=2.0, fallback=check_timeout_sync_fb)
+    def instant_fail_timed() -> int:
+        raise ValueError("instant")
+
+    rt_outer_to = Runtime(middlewares=[TimeoutMiddleware(), FallbackMiddleware()])
+    matched_sync, rem_sync = await rt_outer_to.arun(instant_fail_timed)
+    assert matched_sync is False and rem_sync is not None and 0.0 < rem_sync <= 2.0
+    matched_async, rem_async = await rt_outer_to.arun(
+        instant_fail_timed.with_fallback(check_timeout_async_fb)
+    )
+    assert matched_async is False and rem_async is not None and 0.0 < rem_async <= 2.0
+
     # each() partial failure with fallback returning None or ErrorRecord
     @node
     def parse_pos(x: int) -> int:
@@ -389,6 +405,59 @@ async def test_node_fallback_non_blocking_state_propagation_and_cancel_safety() 
     with pytest.raises(FlowControlSignal, match="suspend"):
         await rt.arun(raise_signal)
     assert fb_called is False
+
+
+async def test_fallback_nested_staticmethod_and_partial_wrappers() -> None:
+    class AsyncCallableObj:
+        async def __call__(self, prefix: str, err: ErrorRecord) -> str:
+            await anyio.lowlevel.checkpoint()
+            return f"{prefix}:{err.node_name}:{err.message}"
+
+    class GenCallableObj:
+        def __call__(self, _err: ErrorRecord) -> Any:
+            yield 1
+
+    async def async_prefix(prefix: str, err: ErrorRecord) -> str:
+        await anyio.lowlevel.checkpoint()
+        return f"{prefix}:{err.node_name}:{err.message}"
+
+    async def async_plain(err: ErrorRecord) -> str:
+        await anyio.lowlevel.checkpoint()
+        return f"nested:{err.message}"
+
+    def gen_fn(_err: ErrorRecord) -> Any:
+        yield 1
+
+    @node
+    def boom() -> int:
+        raise ValueError("oops")
+
+    rt = Runtime()
+    assert (
+        await rt.arun(
+            boom.with_fallback(functools.partial(AsyncCallableObj(), "obj"))  # type: ignore[call-overload]
+        )
+        == "obj:boom:oops"
+    )
+    assert (
+        await rt.arun(
+            boom.with_fallback(functools.partial(staticmethod(async_prefix), "sm"))  # type: ignore[call-overload]
+        )
+        == "sm:boom:oops"
+    )
+    assert (
+        await rt.arun(
+            boom.with_fallback(staticmethod(staticmethod(async_plain)))  # type: ignore[call-overload]
+        )
+        == "nested:oops"
+    )
+    for bad_wrapped in (
+        functools.partial(GenCallableObj()),
+        functools.partial(staticmethod(gen_fn)),
+        staticmethod(staticmethod(gen_fn)),
+    ):
+        with pytest.raises(FlowDefinitionError, match="generator"):
+            boom.with_fallback(bad_wrapped)  # type: ignore[call-overload]
 
 
 def test_retry_policy_validation_should_retry_and_delay() -> None:

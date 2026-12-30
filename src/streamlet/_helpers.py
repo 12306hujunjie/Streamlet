@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
 import math
 import sys
@@ -126,13 +127,21 @@ def normalize_tags(tags: Iterable[str] | str | None) -> frozenset[str]:
 
 
 def unwrap_callable(fn: Any) -> Any:
-    """Unwrap ``staticmethod`` wrappers to their underlying callable."""
-    return fn.__func__ if isinstance(fn, staticmethod) else fn
+    """Unwrap nested ``staticmethod`` wrappers while preserving ``partial``."""
+    while isinstance(fn, staticmethod):
+        fn = fn.__func__
+    return fn
+
+
+def _unwrap_callable_target(fn: Any) -> Any:
+    while isinstance(fn, (staticmethod, functools.partial)):
+        fn = fn.__func__ if isinstance(fn, staticmethod) else fn.func
+    return fn
 
 
 def is_generator_callable(fn: Any) -> bool:
     """Return ``True`` if ``fn`` (or its ``__call__``) is a generator function."""
-    target = unwrap_callable(fn)
+    target = _unwrap_callable_target(fn)
     if inspect.isgeneratorfunction(target) or inspect.isasyncgenfunction(target):
         return True
     if not inspect.isroutine(target) and not isinstance(target, type):
@@ -145,7 +154,7 @@ def is_generator_callable(fn: Any) -> bool:
 
 def is_async_callable(fn: Any) -> bool:
     """Return ``True`` if ``fn`` (or its ``__call__``) is a coroutine callable."""
-    target = unwrap_callable(fn)
+    target = _unwrap_callable_target(fn)
     return inspect.iscoroutinefunction(target) or (
         not inspect.isroutine(target)
         and not isinstance(target, type)

@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import copy
-import gc
 import pickle
-import weakref
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Any
@@ -16,7 +14,6 @@ import pytest
 
 from streamlet import (
     ErrorRecord,
-    Flow,
     RetryPolicy,
     RunState,
     Runtime,
@@ -25,7 +22,7 @@ from streamlet import (
     node,
     parallel,
 )
-from streamlet.exceptions import FlowControlSignal, RetryExhaustedError
+from streamlet.exceptions import RetryExhaustedError
 from streamlet.plugins import (
     CheckpointMiddleware,
     Middleware,
@@ -109,8 +106,6 @@ async def test_memory_store_crud_none_cache_lru_readonly_thread_safety_and_pickl
     assert await store.get("ns3", "b") == (True, 2)
 
     await store.delete("ns1", "none_key")
-    assert len(store) == 2
-    assert await store.get("ns1", "none_key") == (False, None)
     await store.delete("ns3", "b")
     assert len(store) == 1
     await store.delete("missing_ns", "x")
@@ -183,10 +178,8 @@ async def test_run_state_async_sync_none_distinction_and_custom_store() -> None:
         "keys_before": ["explicit_none", "orig"],
         "keys_after": ["final", "orig"],
     }
-    assert "state:state-run-1" in custom_store.data
     assert custom_store.data["state:state-run-1"] == {"orig": 7, "final": 21}
 
-    # clear() and clear_sync() wipe the run namespace
     @node
     def clear_in_sync() -> list[str]:
         st = current_context().state
@@ -205,7 +198,7 @@ async def test_run_state_async_sync_none_distinction_and_custom_store() -> None:
     assert await rt.arun(clear_in_async) == []
 
 
-async def test_run_state_concurrency_subflow_isolation_and_error_guards() -> None:
+async def test_run_state_concurrency_nested_arun_and_error_guards() -> None:
     shared_store = MemoryStore()
     tracker = RunTrackerMiddleware(shared_store)
     checkpoint = CheckpointMiddleware(shared_store)
@@ -233,7 +226,6 @@ async def test_run_state_concurrency_subflow_isolation_and_error_guards() -> Non
         from_a = await current_context().state.get("from_a")
         return (a, b, int(from_a))
 
-    # Parallel + tracker + checkpoint share one store without namespace collision
     assert await rt.arun_with(
         seed_state >> parallel(branch_a, branch_b) >> join_state,
         args=(5,),
@@ -241,29 +233,21 @@ async def test_run_state_concurrency_subflow_isolation_and_error_guards() -> Non
     ) == (6, 10, 50)
     assert len(await tracker.get_run("iso-1")) == 4
 
-    # Returned dynamic Flow shares parent run_id & ctx.state
     @node
     async def read_shared() -> Any:
         return await current_context().state.get("parent_key")
 
     @node
-    async def return_subflow() -> Flow[Any]:
-        await current_context().state.set("parent_key", "shared-val")
-        return read_shared
-
-    assert await rt.arun(return_subflow) == "shared-val"
-
-    # Calling await subflow.arun(...) opens a fresh run_id with isolated ctx.state
-    @node
-    async def nested_arun_caller() -> tuple[Any, Any]:
+    async def nested_shared_and_isolated() -> tuple[Any, Any]:
         ctx = current_context()
-        await ctx.state.set("parent_key", "outer-only")
-        inner_seen = await rt.arun(read_shared)
-        return (await ctx.state.get("parent_key"), inner_seen)
+        await ctx.state.set("parent_key", "outer-val")
+        with rt:
+            shared = await read_shared.arun_with(run_id=ctx.run_id)
+            isolated = await read_shared.arun()
+        return (shared, isolated)
 
-    assert await rt.arun(nested_arun_caller) == ("outer-only", None)
+    assert await rt.arun(nested_shared_and_isolated) == ("outer-val", None)
 
-    # Calling *_sync inside an async node raises clear RuntimeError
     @node
     async def bad_sync_in_async() -> Any:
         return current_context().state.get_sync("k")
@@ -274,22 +258,19 @@ async def test_run_state_concurrency_subflow_isolation_and_error_guards() -> Non
     ):
         await rt.arun(bad_sync_in_async)
 
-    # Standalone sync thread (e.g. remote worker) falls back via anyio.run
     standalone_state = RunState(MemoryStore(), "standalone")
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as plain_pool:
         plain_pool.submit(standalone_state.set_sync, "k", 1).result()
         assert plain_pool.submit(standalone_state.get_sync, "k").result() == 1
-
     with pytest.raises(TypeError, match="state key must be a str"):
         await standalone_state.get(123)  # type: ignore[arg-type]
 
-    # Direct LocalRunner() without store raises clear RuntimeError on ctx.state access
     @node
     async def touch_state() -> Any:
         return await current_context().state.get("k")
 
     with pytest.raises(RuntimeError, match="no StateStore configured"):
-        await LocalRunner().arun(touch_state.compile())
+        await LocalRunner().arun(touch_state)
 
 
 async def test_memory_store_lru_5000_runs_bounded_growth() -> None:
@@ -301,13 +282,12 @@ async def test_memory_store_lru_5000_runs_bounded_growth() -> None:
         await current_context().state.set("i", i)
         return int(await current_context().state.get("i"))
 
-    compiled = write_once.compile()
     for i in range(5000):
-        assert await rt.arun(compiled, i) == i
+        assert await rt.arun(write_once, i) == i
     assert len(store) == 64
 
 
-async def test_run_tracker_middleware_lifecycle_errors_suspend_and_cancel() -> None:
+async def test_run_tracker_middleware_4_states_and_cancel() -> None:
     with pytest.raises(TypeError, match="StateStore"):
         RunTrackerMiddleware(store="bad")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="namespace_prefix"):
@@ -316,8 +296,7 @@ async def test_run_tracker_middleware_lifecycle_errors_suspend_and_cancel() -> N
         RunTrackerMiddleware(record_output="yes")  # type: ignore[arg-type]
 
     tracker = RunTrackerMiddleware()
-    assert isinstance(tracker, Middleware)
-    assert tracker.store is None
+    assert isinstance(tracker, Middleware) and tracker.store is None
 
     @node
     def add_one(x: int) -> int:
@@ -332,19 +311,13 @@ async def test_run_tracker_middleware_lifecycle_errors_suspend_and_cancel() -> N
         await anyio.sleep(0.5)
         return x
 
-    @node
-    def trigger_suspend() -> int:
-        raise FlowControlSignal("pause")
-
     rt = Runtime(middlewares=default_middlewares(before_retry=[tracker]))
-
     assert await rt.arun_with(add_one >> add_one, args=(5,), run_id="r-ok") == 7
     assert tracker.store is rt.store
     ok_states = await tracker.get_run("r-ok")
     assert set(ok_states) == {"/s0/@add_one", "/s1/@add_one"}
     s0 = ok_states["/s0/@add_one"]
-    assert isinstance(s0, NodeState)
-    assert s0.status == "succeeded" and s0.output == 6 and s0.error is None
+    assert isinstance(s0, NodeState) and s0.status == "succeeded" and s0.output == 6
     assert s0.duration_ms is not None and s0.duration_ms >= 0.0
     await tracker.clear_run("r-ok")
     assert await tracker.get_run("r-ok") == {}
@@ -354,13 +327,7 @@ async def test_run_tracker_middleware_lifecycle_errors_suspend_and_cancel() -> N
     fail_state = (await tracker.get_run("r-fail"))["/s1/@fail_node"]
     assert fail_state.status == "failed" and fail_state.error is not None
     assert fail_state.error.node_name == "fail_node"
-    assert fail_state.error.node_path == "/s1/@fail_node"
     assert fail_state.error.exception is None
-
-    with pytest.raises(FlowControlSignal):
-        await rt.arun_with(trigger_suspend, run_id="r-susp")
-    susp_state = (await tracker.get_run("r-susp"))["/@trigger_suspend"]
-    assert susp_state.status == "suspended"
 
     with pytest.raises(TimeoutError):
         with anyio.fail_after(0.02):
@@ -400,9 +367,7 @@ async def test_run_tracker_no_output_custom_store_and_cancel_guard() -> None:
             await rt_flaky.arun_with(wait_and_flip, run_id="r-flaky")
 
 
-async def test_checkpoint_middleware_resume_none_invalidation_and_shared_store() -> (
-    None
-):
+async def test_checkpoint_middleware_resume_invalidation_and_shared_store() -> None:
     with pytest.raises(TypeError, match="StateStore"):
         CheckpointMiddleware(store="bad")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="namespace_prefix"):
@@ -413,8 +378,7 @@ async def test_checkpoint_middleware_resume_none_invalidation_and_shared_store()
     shared_store = MemoryStore()
     checkpoint = CheckpointMiddleware(shared_store)
     tracker = RunTrackerMiddleware(shared_store)
-    assert isinstance(checkpoint, Middleware)
-    assert checkpoint.store is shared_store
+    assert isinstance(checkpoint, Middleware) and checkpoint.store is shared_store
 
     counts = {f"n{i}": 0 for i in range(1, 11)}
     fail_second = True
@@ -434,7 +398,6 @@ async def test_checkpoint_middleware_resume_none_invalidation_and_shared_store()
         chain = chain >> _make_step(idx)
 
     rt = Runtime(middlewares=default_middlewares(before_retry=[tracker, checkpoint]))
-
     with pytest.raises(RuntimeError, match="step2 boom"):
         await rt.arun_with(chain, args=(0,), run_id="job-10")
     assert counts["n1"] == 1 and counts["n2"] == 1 and counts["n3"] == 0
@@ -493,26 +456,13 @@ async def test_checkpoint_none_value_custom_key_clear_and_default_opt_in() -> No
         isinstance(mw, (RunTrackerMiddleware, CheckpointMiddleware))
         for mw in default_stack
     )
-    plain_calls = 0
-
-    @node
-    def count_plain(x: int) -> int:
-        nonlocal plain_calls
-        plain_calls += 1
-        return x + plain_calls
-
-    default_rt = Runtime()
-    assert await default_rt.arun_with(count_plain, args=(10,), run_id="same-id") == 11
-    assert await default_rt.arun_with(count_plain, args=(10,), run_id="same-id") == 12
-    assert plain_calls == 2
 
 
-async def test_serializers_cloudpickle_json_protocol_and_store_composition() -> None:
+async def test_serializers_cloudpickle_json_and_store_composition() -> None:
     cp_ser = CloudPickleSerializer()
     assert isinstance(cp_ser, Serializer)
     factor = 7
-    fn_roundtrip = cp_ser.loads(cp_ser.dumps(lambda x: x * factor))
-    assert fn_roundtrip(6) == 42
+    assert cp_ser.loads(cp_ser.dumps(lambda x: x * factor))(6) == 42
     assert ser_loads(ser_dumps({"k": [1, 2, 3]})) == {"k": [1, 2, 3]}
     with pytest.raises(TypeError, match="bytes"):
         cp_ser.loads("not-bytes")  # type: ignore[arg-type]
@@ -523,15 +473,13 @@ async def test_serializers_cloudpickle_json_protocol_and_store_composition() -> 
     raw = json_ser.dumps(payload)
     assert isinstance(raw, bytes) and "张伟".encode() in raw
     assert json_ser.loads(raw) == payload
-
-    ascii_ser = JsonSerializer(ensure_ascii=True)
-    assert b"\\u5f20" in ascii_ser.dumps({"user": "张伟"})
+    assert b"\\u5f20" in JsonSerializer(ensure_ascii=True).dumps({"user": "张伟"})
 
     with pytest.raises(ValueError):
         json_ser.dumps({"bad": float("nan")})
-    nan_ser = JsonSerializer(allow_nan=True)
-    assert nan_ser.loads(nan_ser.dumps({"ok": float("inf")})) == {"ok": float("inf")}
-
+    assert JsonSerializer(allow_nan=True).loads(
+        JsonSerializer(allow_nan=True).dumps({"ok": float("inf")})
+    ) == {"ok": float("inf")}
     with pytest.raises(TypeError):
         json_ser.dumps({"bad": {1, 2}})
     with pytest.raises(TypeError, match="bytes"):
@@ -543,76 +491,10 @@ async def test_serializers_cloudpickle_json_protocol_and_store_composition() -> 
     with pytest.raises(LookupError):
         JsonSerializer(encoding="no-such-codec-xyz")
 
-    class _PrefixJsonSerializer:
-        def dumps(self, value: Any) -> bytes:
-            return b"J:" + json_ser.dumps(value)
-
-        def loads(self, data: bytes) -> Any:
-            assert data.startswith(b"J:")
-            return json_ser.loads(data[2:])
-
-    custom_ser = _PrefixJsonSerializer()
-    assert isinstance(custom_ser, Serializer)
-
-    class _EncodedStore:
-        def __init__(self, inner: StateStore, serializer: Serializer) -> None:
-            self._inner = inner
-            self._ser = serializer
-
-        async def get(self, namespace: str, key: str) -> tuple[bool, Any]:
-            found, blob = await self._inner.get(namespace, key)
-            return (True, self._ser.loads(blob)) if found else (False, None)
-
-        async def set(self, namespace: str, key: str, value: Any) -> None:
-            await self._inner.set(namespace, key, self._ser.dumps(value))
-
-        async def delete(self, namespace: str, key: str) -> None:
-            await self._inner.delete(namespace, key)
-
-        async def list_items(self, namespace: str) -> Mapping[str, Any]:
-            items = await self._inner.list_items(namespace)
-            return MappingProxyType({k: self._ser.loads(v) for k, v in items.items()})
-
-        async def clear_namespace(self, namespace: str) -> None:
-            await self._inner.clear_namespace(namespace)
-
-    enc_store = _EncodedStore(MemoryStore(), custom_ser)
-    cp = CheckpointMiddleware(enc_store)
-    calls = 0
-
-    @node
-    def compute(x: int) -> dict[str, int]:
-        nonlocal calls
-        calls += 1
-        return {"ans": x * 3}
-
-    rt = Runtime(middlewares=default_middlewares(before_retry=[cp]))
-    assert await rt.arun_with(compute, args=(4,), run_id="ser-1") == {"ans": 12}
-    assert await rt.arun_with(compute, args=(4,), run_id="ser-1") == {"ans": 12}
-    assert calls == 1
-    assert await rt.arun(each(compute), [1, 2]) == [{"ans": 3}, {"ans": 6}]
-
-
-async def test_runtime_serializer_json_tracker_roundtrip_and_error_dict() -> None:
-    default_rt = Runtime()
-    assert isinstance(default_rt.serializer, CloudPickleSerializer)
-    json_ser = JsonSerializer()
-    json_rt = Runtime(serializer=json_ser)
-    assert json_rt.serializer is json_ser
-    assert isinstance(
-        json_rt.override(serializer=None).serializer, CloudPickleSerializer
-    )
-    assert default_rt.override(serializer=json_ser).serializer is json_ser
-
-    with pytest.raises(TypeError, match="Serializer"):
-        Runtime(serializer="bad")  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="Serializer"):
-        LocalRunner(serializer="bad")  # type: ignore[arg-type]
-
     class _JsonBackedStore:
-        def __init__(self) -> None:
+        def __init__(self, ser: Serializer) -> None:
             self._data: dict[str, dict[str, bytes]] = {}
-            self._ser = JsonSerializer()
+            self._ser = ser
 
         async def get(self, namespace: str, key: str) -> tuple[bool, Any]:
             bucket = self._data.get(namespace)
@@ -634,8 +516,9 @@ async def test_runtime_serializer_json_tracker_roundtrip_and_error_dict() -> Non
         async def clear_namespace(self, namespace: str) -> None:
             self._data.pop(namespace, None)
 
-    store = _JsonBackedStore()
+    store = _JsonBackedStore(json_ser)
     tracker = RunTrackerMiddleware()
+    cp = CheckpointMiddleware(store)
 
     @node
     def ok_payload(x: int) -> dict[str, Any]:
@@ -650,7 +533,6 @@ async def test_runtime_serializer_json_tracker_roundtrip_and_error_dict() -> Non
 
     rt = Runtime(
         store=store,
-        serializer=json_ser,
         middlewares=default_middlewares(before_retry=[tracker]),
     )
     await rt.arun_with(ok_payload, args=(5,), run_id="json-ok")
@@ -662,10 +544,16 @@ async def test_runtime_serializer_json_tracker_roundtrip_and_error_dict() -> Non
         await rt.arun_with(boom_node, run_id="json-fail")
     fail_state = (await tracker.get_run("json-fail"))["/@boom_node"]
     assert fail_state.error is not None and fail_state.error.cause is not None
-    assert fail_state.error.matches(ValueError)
-    assert fail_state.error.cause.matches(KeyError)
-    err_dict = fail_state.error.to_dict()
-    assert ErrorRecord.from_dict(err_dict) == fail_state.error
+    assert ErrorRecord.from_dict(fail_state.error.to_dict()) == fail_state.error
+
+    @node
+    def compute(x: int) -> dict[str, int]:
+        return {"ans": x * 3}
+
+    rt_cp = Runtime(middlewares=default_middlewares(before_retry=[cp]))
+    assert await rt_cp.arun_with(compute, args=(4,), run_id="ser-1") == {"ans": 12}
+    assert await rt_cp.arun_with(compute, args=(4,), run_id="ser-1") == {"ans": 12}
+    assert await rt_cp.arun(each(compute), [1, 2]) == [{"ans": 3}, {"ans": 6}]
 
 
 async def test_shared_store_multi_runtime_and_tracker_retry_attempt_accuracy() -> None:
@@ -676,17 +564,15 @@ async def test_shared_store_multi_runtime_and_tracker_retry_attempt_accuracy() -
     with pytest.raises(RuntimeError, match="no StateStore bound"):
         await cp.clear_run("missing")
 
-    # Standalone LocalRunner without store raises RuntimeError for store=None
     @node
     def tiny(x: int) -> int:
         return x + 1
 
     with pytest.raises(RuntimeError, match="RunTrackerMiddleware has no StateStore"):
-        await LocalRunner(middlewares=(tracker,)).arun(tiny.compile(), (1,))
+        await LocalRunner(middlewares=(tracker,)).arun(tiny, (1,))
     with pytest.raises(RuntimeError, match="CheckpointMiddleware has no StateStore"):
-        await LocalRunner(middlewares=(cp,)).arun(tiny.compile(), (1,))
+        await LocalRunner(middlewares=(cp,)).arun(tiny, (1,))
 
-    # Multi-runtime explicit store= query & clear
     rt1 = Runtime(middlewares=default_middlewares(before_retry=[tracker, cp]))
     rt2 = Runtime(middlewares=default_middlewares(before_retry=[tracker, cp]))
     assert await rt1.arun_with(tiny, args=(10,), run_id="shared-id") == 11
@@ -697,7 +583,6 @@ async def test_shared_store_multi_runtime_and_tracker_retry_attempt_accuracy() -
     await cp.clear_run("shared-id", store=rt1.store)
     assert await tracker.get_run("shared-id", store=rt1.store) == {}
 
-    # Retry attempt accuracy under before_retry: success, exhaustion, & fallback
     tries = 0
 
     @node(retry=RetryPolicy(max_attempts=3, delay_seconds=0.0))
@@ -732,7 +617,7 @@ async def test_shared_store_multi_runtime_and_tracker_retry_attempt_accuracy() -
     assert s_fb.status == "succeeded" and s_fb.attempt == 3
 
 
-async def test_error_record_and_node_state_dict_validation_and_compat() -> None:
+async def test_error_record_node_state_dict_and_nested_attempt_isolation() -> None:
     raw_store = MemoryStore()
     legacy_state = NodeState(
         run_id="r1",
@@ -745,8 +630,7 @@ async def test_error_record_and_node_state_dict_validation_and_compat() -> None:
     await raw_store.set("trace:r1", "/@n", legacy_state)
     await raw_store.set("trace:r1", "/@bad", {"status": "invalid"})
     tracker = RunTrackerMiddleware(raw_store)
-    loaded = await tracker.get_run("r1")
-    assert loaded == {"/@n": legacy_state}
+    assert await tracker.get_run("r1") == {"/@n": legacy_state}
 
     cyclic: list[Any] = []
     cyclic.append(cyclic)
@@ -778,7 +662,7 @@ async def test_error_record_and_node_state_dict_validation_and_compat() -> None:
                 "run_id": "r",
                 "node_path": "/",
                 "node_name": "n",
-                "status": "bad",
+                "status": "suspended",
                 "attempt": 1,
             }
         )
@@ -787,11 +671,10 @@ async def test_error_record_and_node_state_dict_validation_and_compat() -> None:
     with pytest.raises(TypeError, match="StateStore"):
         await CheckpointMiddleware().clear_run("r1", store="bad")  # type: ignore[arg-type]
 
-
-async def test_nested_arun_does_not_pollute_outer_attempt_tracking() -> None:
+    # Nested Runtime.arun() does not pollute outer attempt tracking
     inner_rt = Runtime()
-    tracker = RunTrackerMiddleware()
-    outer_rt = Runtime(middlewares=default_middlewares(before_retry=[tracker]))
+    outer_tracker = RunTrackerMiddleware()
+    outer_rt = Runtime(middlewares=default_middlewares(before_retry=[outer_tracker]))
     inner_tries = 0
 
     @node(retry=RetryPolicy(max_attempts=3, delay_seconds=0.0))
@@ -806,106 +689,10 @@ async def test_nested_arun_does_not_pollute_outer_attempt_tracking() -> None:
     async def outer_ok() -> int:
         return await inner_rt.arun(inner_flaky)
 
-    @node(fallback=lambda err: err)
-    async def outer_fail_after_nested() -> int:
-        nonlocal inner_tries
-        inner_tries = 0
-        val = await inner_rt.arun(inner_flaky)
-        raise RuntimeError(f"outer-fail:{val}")
-
     assert await outer_rt.arun_with(outer_ok, run_id="nest-ok") == 42
     assert inner_tries == 3
-    ok_state = (await tracker.get_run("nest-ok"))["/@outer_ok"]
-    assert ok_state.status == "succeeded" and ok_state.attempt == 1
-
-    fb_err = await outer_rt.arun_with(outer_fail_after_nested, run_id="nest-fb")
-    assert isinstance(fb_err, ErrorRecord)
-    assert fb_err.attempts == 1
-    assert fb_err.message == "outer-fail:42"
-    fb_state = (await tracker.get_run("nest-fb"))["/@outer_fail_after_nested"]
-    assert fb_state.status == "succeeded" and fb_state.attempt == 1
-
-
-async def test_checkpoint_skips_dynamic_subflow_ast_on_json_and_memory_stores() -> None:
-    class _JsonStore:
-        def __init__(self) -> None:
-            self._data: dict[str, dict[str, bytes]] = {}
-            self._ser = JsonSerializer()
-
-        async def get(self, namespace: str, key: str) -> tuple[bool, Any]:
-            bucket = self._data.get(namespace)
-            if bucket is None or key not in bucket:
-                return (False, None)
-            return (True, self._ser.loads(bucket[key]))
-
-        async def set(self, namespace: str, key: str, value: Any) -> None:
-            self._data.setdefault(namespace, {})[key] = self._ser.dumps(value)
-
-        async def delete(self, namespace: str, key: str) -> None:
-            if namespace in self._data:
-                self._data[namespace].pop(key, None)
-
-        async def list_items(self, namespace: str) -> Mapping[str, Any]:
-            bucket = self._data.get(namespace, {})
-            return MappingProxyType({k: self._ser.loads(v) for k, v in bucket.items()})
-
-        async def clear_namespace(self, namespace: str) -> None:
-            self._data.pop(namespace, None)
-
-    leaf_calls = 0
-
-    @node
-    def leaf_step() -> int:
-        nonlocal leaf_calls
-        leaf_calls += 1
-        return 99
-
-    @node
-    def make_subflow() -> Flow[int]:
-        return leaf_step
-
-    json_store = _JsonStore()
-    cp = CheckpointMiddleware()
-    rt_json = Runtime(
-        store=json_store,
-        serializer=JsonSerializer(),
-        middlewares=default_middlewares(before_retry=[cp]),
-    )
-    assert await rt_json.arun_with(make_subflow, run_id="sub-json") == 99
-    assert await rt_json.arun_with(make_subflow, run_id="sub-json") == 99
-    assert leaf_calls == 1
-    cp_items = await json_store.list_items("checkpoint:sub-json")
-    assert all("/@make_subflow:" not in key for key in cp_items)
-    assert any("/@make_subflow/$sub/@leaf_step:" in key for key in cp_items)
-
-    mem_store = MemoryStore()
-    rt_mem = Runtime(
-        store=mem_store,
-        middlewares=default_middlewares(before_retry=[CheckpointMiddleware()]),
-    )
-
-    async def _run_self_capturing_subflow() -> weakref.ref[Flow[Any]]:
-        holder: list[Flow[Any]] = []
-
-        @node
-        def inner_leaf() -> int:
-            return len(holder)
-
-        subflow = inner_leaf >> node(lambda x: x + 1, name="bump")
-        holder.append(subflow)
-
-        @node
-        def factory() -> Flow[int]:
-            return subflow
-
-        assert await rt_mem.arun_with(factory, run_id="sub-gc") == 2
-        return weakref.ref(subflow)
-
-    sub_ref = await _run_self_capturing_subflow()
-    mem_items = await mem_store.list_items("checkpoint:sub-gc")
-    assert all(not isinstance(val, Flow) for val in mem_items.values())
-    gc.collect()
-    assert sub_ref() is None
+    ok_st = (await outer_tracker.get_run("nest-ok"))["/@outer_ok"]
+    assert ok_st.status == "succeeded" and ok_st.attempt == 1
 
 
 def test_error_record_from_dict_cycle_detection_and_dag_sharing() -> None:

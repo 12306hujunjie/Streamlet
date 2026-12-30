@@ -26,7 +26,6 @@ from streamlet import (
     parallel,
     route,
 )
-from streamlet.compiler import CompiledFlow, PipeMode, compile_flow
 from streamlet.exceptions import NodeTimeoutError, RetryExhaustedError
 from streamlet.executors import (
     LocalExecutor,
@@ -43,6 +42,7 @@ from streamlet.nodes import (
     Parallel,
     Route,
     Sequence,
+    structure_hash,
     walk_nodes,
 )
 from streamlet.plugins import (
@@ -97,15 +97,9 @@ async def to_str(x: int) -> str:
     return str(x)
 
 
-@node(discard_output=True)
-def log_discard(x: int) -> str:
-    return str(x)
-
-
 @node
-def make_sub(x: int) -> Flow[str]:
+def log_none(x: int) -> None:
     del x
-    return to_str
 
 
 @node(fallback=_sync_fb_err)
@@ -141,8 +135,7 @@ async def check_flow_inference() -> None:
     assert_type(await inc.arun(1), int)
     assert_type(to_str.run(1), str)
     assert_type(await to_str.arun(1), str)
-    assert_type(log_discard.run(1), None)
-    assert_type(make_sub.run(1), str)
+    assert_type(log_none.run(1), None)
     n_fb_dec_str: Node[[int], int | str] = inc_with_str_fb
     assert_type(n_fb_dec_str.run(1), int | str)
     n_fb_dec_err: Node[[int], int | ErrorRecord] = async_with_err_fb
@@ -164,54 +157,24 @@ async def check_flow_inference() -> None:
     n_fb_clear: Node[[int], int] = inc.with_fallback(None)
     assert_type(n_fb_clear.run(1), int)
 
-    # Single-call node(fn, *, ...) and dynamic discard_output: bool fallback overloads
     def raw_sync(x: int) -> int:
         return x + 1
 
     async def raw_async(x: int) -> str:
         return str(x)
 
-    def raw_sub(x: int) -> Flow[str]:
-        del x
-        return to_str
-
-    async def raw_async_sub(x: int) -> Flow[str]:
-        del x
-        return to_str
-
-    dynamic_flag: bool = False
     n_call_sync: Node[[int], int] = node(raw_sync, name="s")
     assert_type(n_call_sync.tags, frozenset[str])
     assert_type(n_call_sync.retry, RetryPolicy | None)
     assert_type(n_call_sync.timeout, float | None)
     assert_type(n_call_sync.spec.ref, tuple[str, str] | None)
     n_call_async: Node[[int], str] = node(raw_async, name="a")
-    n_call_sub: Node[[int], str] = node(raw_sub, name="sub")
     n_call_fb: Node[[int], int | str] = node(raw_sync, fallback=_sync_fb_err)
-    n_call_sub_fb_sync: Node[[int], str | int] = node(raw_sub, fallback=_sync_fb_zero)
-    n_call_sub_fb_async: Node[[int], str | ErrorRecord] = node(
-        raw_sub, fallback=_async_fb_err
-    )
-    n_call_asub_fb_sync: Node[[int], str | int] = node(
-        raw_async_sub, fallback=_sync_fb_zero
-    )
-    n_call_asub_fb_async: Node[[int], str | ErrorRecord] = node(
-        raw_async_sub, fallback=_async_fb_err
-    )
-    n_call_discard: Node[[int], None] = node(raw_sync, discard_output=True)
-    n_call_dyn: Node[[int], Any] = node(raw_sync, discard_output=dynamic_flag)
-    n_dec_dyn: Node[[int], Any] = node(discard_output=dynamic_flag)(raw_sync)
+    n_call_afb: Node[[int], str | ErrorRecord] = node(raw_async, fallback=_async_fb_err)
     assert_type(n_call_sync.run(1), int)
     assert_type(n_call_async.run(1), str)
-    assert_type(n_call_sub.run(1), str)
     assert_type(n_call_fb.run(1), int | str)
-    assert_type(n_call_sub_fb_sync.run(1), str | int)
-    assert_type(n_call_sub_fb_async.run(1), str | ErrorRecord)
-    assert_type(await n_call_asub_fb_sync.arun(1), str | int)
-    assert_type(await n_call_asub_fb_async.arun(1), str | ErrorRecord)
-    assert_type(n_call_discard.run(1), None)
-    assert_type(n_call_dyn.run(1), Any)
-    assert_type(n_dec_dyn.run(1), Any)
+    assert_type(await n_call_afb.arun(1), str | ErrorRecord)
 
     f_seq = inc >> to_str
     assert_type(f_seq, Flow[str])
@@ -220,38 +183,26 @@ async def check_flow_inference() -> None:
     assert_type(f_seq.run_with(args=(1,)), str)
     assert_type(await f_seq.arun_with(args=(1,)), str)
 
-    rt = Runtime(validate=None, store=MemoryStore(), serializer=JsonSerializer())
+    rt = Runtime(validate=None, store=MemoryStore())
     assert_type(rt.store, StateStore | None)
-    assert_type(rt.serializer, Serializer | None)
     assert_type(rt.run(inc, 1), int)
     assert_type(await rt.arun(inc, 1), int)
     assert_type(rt.run(f_seq, 1), str)
     assert_type(await rt.arun(f_seq, 1), str)
     assert_type(rt.run_with(f_seq, args=(1,)), str)
     assert_type(await rt.arun_with(inc, args=(1,)), int)
-    assert_type(rt.run(log_discard, 1), None)
-    assert_type(
-        rt.override(default_executor=None, store=None, serializer=None), Runtime
-    )
+    assert_type(rt.run(log_none, 1), None)
+    assert_type(rt.override(default_executor=None, store=None), Runtime)
 
-    c: CompiledFlow = f_seq.compile()
-    assert_type(c, CompiledFlow)
-    assert_type(c.node_specs, Mapping[NodePath, NodeSpec])
-    compiled = compile_flow(f_seq)
-    assert_type(compiled, CompiledFlow)
-    assert_type(compiled.root, Flow[Any])
-    for item in walk_nodes(compiled.root):
+    assert_type(structure_hash(f_seq), str)
+    for item in walk_nodes(f_seq):
         _ = check_any_node_exhaustiveness(item)
-    mode: PipeMode = PipeMode.UNPACK_PARALLEL
-    assert_type(mode, PipeMode)
-    assert_type(rt.run(compiled, 1), Any)
-    assert_type(rt.run(c, 1), Any)
-    assert_type(await rt.arun(compiled, 1), Any)
-    assert_type(rt.run_with(compiled, args=(1,)), Any)
-    assert_type(await rt.arun_with(compiled, args=(1,)), Any)
-    assert_type(await LocalRunner().arun(f_seq.compile(), (1,)), Any)
+    assert_type(await LocalRunner().arun(f_seq, (1,)), Any)
     runner_proto: FlowRunner = LocalRunner()
-    assert_type(await runner_proto.arun(f_seq.compile(), (1,)), Any)
+    assert_type(await runner_proto.arun(f_seq, (1,)), Any)
+    _path: NodePath = ("s0", "@inc")
+    _spec: NodeSpec = inc.spec
+    del _path, _spec
 
 
 async def check_combinator_and_state_inference() -> None:
@@ -262,15 +213,15 @@ async def check_combinator_and_state_inference() -> None:
     assert_type(f_par1, Flow[tuple[int]])
     f_par2 = parallel(inc, to_str)
     assert_type(f_par2, Flow[tuple[int, str]])
-    f_par3 = parallel(inc, to_str, log_discard)
+    f_par3 = parallel(inc, to_str, log_none)
     assert_type(f_par3, Flow[tuple[int, str, None]])
-    f_par4 = parallel(inc, to_str, log_discard, make_sub)
-    assert_type(f_par4, Flow[tuple[int, str, None, str]])
-    f_par5 = parallel(inc, to_str, log_discard, make_sub, inc)
-    assert_type(f_par5, Flow[tuple[int, str, None, str, int]])
-    f_par6 = parallel(inc, to_str, log_discard, make_sub, inc, to_str)
-    assert_type(f_par6, Flow[tuple[int, str, None, str, int, str]])
-    f_par7 = parallel(inc, to_str, log_discard, make_sub, inc, to_str, inc)
+    f_par4 = parallel(inc, to_str, log_none, inc)
+    assert_type(f_par4, Flow[tuple[int, str, None, int]])
+    f_par5 = parallel(inc, to_str, log_none, inc, to_str)
+    assert_type(f_par5, Flow[tuple[int, str, None, int, str]])
+    f_par6 = parallel(inc, to_str, log_none, inc, to_str, inc)
+    assert_type(f_par6, Flow[tuple[int, str, None, int, str, int]])
+    f_par7 = parallel(inc, to_str, log_none, inc, to_str, inc, to_str)
     assert_type(f_par7, Flow[tuple[Any, ...]])
     assert_type(f_par2.run(1), tuple[int, str])
 
@@ -280,8 +231,6 @@ async def check_combinator_and_state_inference() -> None:
     assert_type(await f_each.arun([1, 2]), list[int])
     f_each_fb = each(inc.with_fallback(_async_fb_zero))
     assert_type(f_each_fb, Flow[list[int | None]])
-    f_each_list = each([inc, to_str], concurrency=2)
-    assert_type(f_each_list, Flow[list[Any]])
 
     f_route = route({"a": inc, "b": inc}, default=inc)
     assert_type(f_route, Flow[int])
@@ -296,8 +245,6 @@ async def check_combinator_and_state_inference() -> None:
     mixed_branches: dict[str, Flow[int | str]] = {"a": inc, "b": to_str}
     f_route_union = route(mixed_branches)
     assert_type(f_route_union, Flow[int | str])
-    f_route_list = route({"a": [inc, to_str]})
-    assert_type(f_route_list, Flow[Any])
 
     @node
     def kw_node(a: int, *, flag: bool = False) -> str:
@@ -305,9 +252,6 @@ async def check_combinator_and_state_inference() -> None:
 
     assert_type(kw_node.run(1, flag=True), str)
     assert_type(await kw_node.arun(1, flag=True), str)
-
-    f_route_map = to_str >> {"a": inc, "b": inc}
-    assert_type(f_route_map, Flow[int])
 
     err_rec = ErrorRecord.from_exception(ValueError("x"))
     assert_type(err_rec, ErrorRecord)
@@ -371,7 +315,7 @@ class _WrappedRunner:
 
     async def arun(
         self,
-        compiled: CompiledFlow,
+        flow: Flow[Any],
         args: tuple[Any, ...] = (),
         kwargs: Mapping[str, Any] = EMPTY_MAPPING,
         *,
@@ -380,7 +324,7 @@ class _WrappedRunner:
         metadata: Mapping[str, Any] = EMPTY_MAPPING,
     ) -> Any:
         return await self._inner.arun(
-            compiled,
+            flow,
             args,
             kwargs,
             run_id=run_id,
@@ -478,7 +422,6 @@ def check_plugin_conformance() -> None:
         executors=(exec_, exec_gpu),
         middlewares=default_middlewares(before_retry=[log_mw, mw]),
         store=MemoryStore(),
-        serializer=CloudPickleSerializer(),
     )
     runner: FlowRunner = local
     wrapped: FlowRunner = _WrappedRunner(local)
@@ -488,7 +431,7 @@ def check_plugin_conformance() -> None:
         middlewares=[fb_mw, retry_mw, val_mw, to_mw],
     )
     assert_type(rt.runner, FlowRunner)
-    assert_type(rt.override(validate=False), Runtime)
+    assert_type(rt.override(middlewares=default_middlewares(validate=False)), Runtime)
     rt_custom = Runtime(runner=wrapped)
     assert_type(rt_custom.runner, FlowRunner)
     rt_pos = Runtime(wrapped)
@@ -501,9 +444,11 @@ def check_negative_type_guards() -> None:
     rt = Runtime()
     rt.override(runner=None)  # type: ignore[call-overload]
     rt.override(runner=LocalRunner(), concurrency=2)  # type: ignore[call-overload]
+    rt.override(validate=False)  # type: ignore[call-overload]
     parallel()  # type: ignore[call-overload]
     loop(inc, until=lambda v: v.upper())  # type: ignore[attr-defined]
     RetryPolicy(max_duration=1.0)  # type: ignore[call-arg]
     ErrorRecord.from_exception(ValueError("x"), _seen=frozenset())  # type: ignore[call-arg]
     inc.run("bad")  # type: ignore[arg-type]
     node(id="legacy")  # type: ignore[call-overload]
+    node(discard_output=True)  # type: ignore[call-overload]

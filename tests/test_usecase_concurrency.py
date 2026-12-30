@@ -23,7 +23,6 @@ from streamlet import (
     parallel,
 )
 from streamlet.exceptions import (
-    FlowControlSignal,
     InputValidationError,
     NodeTimeoutError,
     RetryExhaustedError,
@@ -40,7 +39,6 @@ from streamlet.plugins import (
 from streamlet.runners import LocalRunner
 from streamlet.runtime import current_runtime, default_middlewares
 from streamlet.serializers import dumps, loads
-from streamlet.spec import EMPTY_MAPPING
 from streamlet.storage import MemoryStore
 from tests.conftest import BaseExcGroup, ExcGroup, TaggedFuncExecutor
 
@@ -158,7 +156,7 @@ async def test_each_and_runtime_concurrency_caps_are_deterministic() -> None:
     def source() -> list[int]:
         return [1, 2, 3, 4]
 
-    assert await rt.arun(source >> [map_worker, ...]) == [10, 20, 30, 40]
+    assert await rt.arun(source >> each(map_worker)) == [10, 20, 30, 40]
     assert map_peak == 2
 
 
@@ -190,7 +188,6 @@ async def test_parallel_exception_group_partial_fallback_and_single_cause() -> N
     assert "ValueError: branch-b" in rec.message
     assert rec.cause is not None and rec.cause.matches(ValueError)
 
-    # Partial failure tolerance via Node.with_fallback(lambda err: None / err)
     res_partial = await parallel(
         ok_branch,
         fail_val_a.with_fallback(lambda: None),
@@ -208,7 +205,7 @@ async def test_parallel_exception_group_partial_fallback_and_single_cause() -> N
     assert single_err.value.__suppress_context__ is True
 
 
-async def test_parallel_wiring_errors_fatal_base_and_control_signal_penetrate() -> None:
+async def test_parallel_wiring_errors_fatal_base_and_unexpected_cancel() -> None:
     class _CustomBase(BaseException):
         pass
 
@@ -219,10 +216,6 @@ async def test_parallel_wiring_errors_fatal_base_and_control_signal_penetrate() 
     @node(fallback=lambda err: f"fb:{err.message}")
     async def fail_base() -> int:
         raise _CustomBase("raw-base")
-
-    @node(retry=3, fallback=lambda err: f"fb:{err.message}")
-    def suspend_node(x: int) -> int:
-        raise FlowControlSignal(f"node-suspend:{x}")
 
     @node
     async def fail_val() -> int:
@@ -239,8 +232,6 @@ async def test_parallel_wiring_errors_fatal_base_and_control_signal_penetrate() 
     with pytest.raises(BaseExcGroup) as base_exc:
         await parallel(fail_val, fail_base).arun()
     assert not isinstance(base_exc.value, Exception)
-    with pytest.raises(FlowControlSignal, match="node-suspend:9"):
-        await Runtime().arun(suspend_node, 9)
 
     user_attempts = 0
 
@@ -254,34 +245,6 @@ async def test_parallel_wiring_errors_fatal_base_and_control_signal_penetrate() 
         await user_group_wiring.arun()
     assert any(isinstance(e, FlowDefinitionError) for e in caught_eg.value.exceptions)
     assert user_attempts == 1
-
-
-async def test_parallel_signal_vs_fatal_and_branch_unexpected_cancel() -> None:
-    class _CustomBase(BaseException):
-        pass
-
-    ready = 0
-    both = anyio.Event()
-
-    async def _sync_raise(exc: BaseException) -> int:
-        nonlocal ready
-        ready += 1
-        if ready == 2:
-            both.set()
-        await both.wait()
-        raise exc
-
-    @node
-    async def raise_sig() -> int:
-        return await _sync_raise(FlowControlSignal("pause"))
-
-    @node
-    async def raise_fatal() -> int:
-        return await _sync_raise(_CustomBase("fatal"))
-
-    with pytest.raises(BaseExcGroup) as fatal_grp:
-        await parallel(raise_sig, raise_fatal).arun()
-    assert not isinstance(fatal_grp.value, FlowControlSignal)
 
     sibling_cancelled = False
     sibling_started = asyncio.Event()
@@ -327,7 +290,7 @@ async def test_parallel_timeout_retry_chaos_no_silent_none() -> None:
     rt = Runtime(concurrency=2)
     flow = parallel(
         _make_jittery(1), _make_jittery(2), _make_jittery(3), _make_jittery(4)
-    ).compile()
+    )
     successes = 0
     timeouts = 0
     for _ in range(180):
@@ -345,7 +308,9 @@ async def test_parallel_timeout_retry_chaos_no_silent_none() -> None:
     assert successes + timeouts == 180
 
 
-async def test_bounded_runtime_reentry_and_running_loop_guards() -> None:
+async def test_bounded_runtime_concurrent_reentry_zero_deadlock_and_loop_guard() -> (
+    None
+):
     @node
     def inc(x: int) -> int:
         return x + 1
@@ -355,49 +320,66 @@ async def test_bounded_runtime_reentry_and_running_loop_guards() -> None:
     with pytest.raises(LookupError):
         current_context()
 
-    bounded = Runtime(concurrency=2)
-
-    @node(fallback=lambda: -1)
-    def sync_reenter(x: int) -> int:
-        return bounded.run(inc, x)
+    rt = Runtime(concurrency=2)
 
     @node
-    async def async_reenter(x: int) -> int:
-        return await bounded.arun(inc, x)
+    async def sub_mul(x: int, factor: int) -> int:
+        await anyio.sleep(0.005)
+        return x * factor
 
-    with pytest.raises(FlowDefinitionError, match="Cannot re-enter bounded Runtime"):
-        await bounded.arun(async_reenter, 1)
-    with pytest.raises(FlowDefinitionError, match="Cannot re-enter bounded Runtime"):
-        await bounded.arun(sync_reenter, 1)
+    @node
+    async def sub_tag(val: int) -> str:
+        tag = await current_context().state.get("tag", "isolated")
+        return f"{tag}:{val}"
+
+    subflow = sub_mul >> sub_tag
+
+    @node
+    async def call_isolated(x: int) -> str:
+        with rt:
+            return await subflow.arun(x, 10)
+
+    @node
+    async def call_shared(x: int) -> str:
+        ctx = current_context()
+        await ctx.state.set("tag", f"shared-{ctx.run_id}")
+        with rt:
+            return await subflow.arun_with(args=(x, 100), run_id=ctx.run_id)
+
+    with anyio.fail_after(2.0):
+        res_iso = await rt.arun(each(call_isolated, concurrency=4), [1, 2, 3, 4, 5, 6])
+    assert res_iso == [f"isolated:{i * 10}" for i in range(1, 7)]
+
+    with anyio.fail_after(2.0):
+        res_shared = await rt.arun_with(
+            parallel(call_shared, call_shared),
+            args=(3,),
+            run_id="job-42",
+        )
+    assert res_shared == ("shared-job-42:300", "shared-job-42:300")
 
 
 async def test_runtime_immutability_lifo_context_and_serialization() -> None:
-    @node
-    def read_res(x: int) -> int:
-        return x + current_context().resource("k")
-
     custom_store = MemoryStore(max_namespaces=32)
-    rt1 = Runtime(resources={"k": 1}, concurrency=2, store=custom_store)
+    rt1 = Runtime(concurrency=2, store=custom_store)
     assert rt1.store is custom_store
-    rt2 = rt1.override(resources={"k": 10}, strict_tags=True)
-    assert rt1.resources["k"] == 1 and rt2.resources["k"] == 10
-    assert rt1.concurrency == 2 and rt2.strict_tags is True
+    rt2 = rt1.override(strict_tags=True)
+    assert isinstance(rt1.runner, LocalRunner) and isinstance(rt2.runner, LocalRunner)
+    assert rt1.runner.concurrency == 2 and rt2.runner.strict_tags is True
     assert rt2.store is custom_store
     assert rt1.override(store=None).store is not custom_store
     assert isinstance(rt1.override(store=None).store, MemoryStore)
-    assert rt1.default_executor is not None
-    assert rt1.executors == ()
     assert rt1.override() is rt1
-    assert rt1.override(concurrency=None).concurrency is None
-    assert rt1.override(resources=None).resources == EMPTY_MAPPING
+    assert isinstance(rt1.override(concurrency=None).runner, LocalRunner)
+    assert rt1.override(concurrency=None).runner.concurrency is None
 
     with pytest.raises(AttributeError):
         rt1.foo = 1  # type: ignore[attr-defined]
     with pytest.raises(AttributeError):
         del rt1.runner  # type: ignore[misc]
 
-    rt_a = Runtime(resources={"r": "a"})
-    rt_b = Runtime(resources={"r": "b"})
+    rt_a = Runtime()
+    rt_b = Runtime()
     with pytest.raises(RuntimeError, match="without matching __enter__"):
         rt_a.__exit__(None, None, None)
 
@@ -411,7 +393,11 @@ async def test_runtime_immutability_lifo_context_and_serialization() -> None:
         rt_b.__exit__(None, None, None)
         rt_a.__exit__(None, None, None)
 
-    rt_ser = Runtime(concurrency=4, strict_tags=True, resources={"k": 10})
+    @node
+    def add_ten(x: int) -> int:
+        return x + 10
+
+    rt_ser = Runtime(concurrency=4, strict_tags=True)
     for clone in (
         copy.copy,
         copy.deepcopy,
@@ -419,14 +405,17 @@ async def test_runtime_immutability_lifo_context_and_serialization() -> None:
         lambda o: loads(dumps(o)),
     ):
         restored = clone(rt_ser)
-        assert isinstance(restored, Runtime)
-        assert restored.concurrency == 4 and restored.strict_tags is True
-        assert await restored.arun(read_res, 5) == 15
+        assert isinstance(restored, Runtime) and isinstance(
+            restored.runner, LocalRunner
+        )
+        assert restored.runner.concurrency == 4 and restored.runner.strict_tags is True
+        assert await restored.arun(add_ten, 5) == 15
 
 
-def test_runtime_with_derivation_and_validation_middleware_toggling() -> None:
-    rt1 = Runtime(resources={"k": 1}, concurrency=2)
-    assert [type(m) for m in rt1.middlewares] == [
+def test_runtime_override_and_default_middlewares_composition() -> None:
+    rt1 = Runtime(concurrency=2)
+    assert isinstance(rt1.runner, LocalRunner)
+    assert [type(m) for m in rt1.runner.middlewares] == [
         FallbackMiddleware,
         RetryMiddleware,
         PydanticValidationMiddleware,
@@ -451,10 +440,11 @@ def test_runtime_with_derivation_and_validation_middleware_toggling() -> None:
             )
         )
     )
-    assert isinstance(derived.default_executor, LocalExecutor)
-    assert derived.default_executor is not default_exec
-    assert derived.executors == (custom_exec,)
-    assert [type(m) for m in derived.middlewares] == [
+    assert isinstance(derived.runner, LocalRunner)
+    assert isinstance(derived.runner.default_executor, LocalExecutor)
+    assert derived.runner.default_executor is not default_exec
+    assert derived.runner.executors == (custom_exec,)
+    assert [type(m) for m in derived.runner.middlewares] == [
         MetricsMW,
         FallbackMiddleware,
         RetryMiddleware,
@@ -462,35 +452,13 @@ def test_runtime_with_derivation_and_validation_middleware_toggling() -> None:
         PydanticValidationMiddleware,
         TimeoutMiddleware,
     ]
-    no_val = derived.override(validate=False)
-    assert [type(m) for m in no_val.middlewares] == [
-        MetricsMW,
+    no_val = derived.override(middlewares=default_middlewares(validate=False))
+    assert isinstance(no_val.runner, LocalRunner)
+    assert [type(m) for m in no_val.runner.middlewares] == [
         FallbackMiddleware,
         RetryMiddleware,
-        MetricsMW,
         TimeoutMiddleware,
     ]
-    re_val = no_val.override(validate=True)
-    assert [type(m) for m in re_val.middlewares] == [
-        MetricsMW,
-        FallbackMiddleware,
-        RetryMiddleware,
-        MetricsMW,
-        PydanticValidationMiddleware,
-        TimeoutMiddleware,
-    ]
-    assert re_val.override(validate=True).middlewares == re_val.middlewares
-    assert [
-        type(m)
-        for m in Runtime(middlewares=[metrics, TimeoutMiddleware()])
-        .override(validate=True)
-        .middlewares
-    ] == [MetricsMW, PydanticValidationMiddleware, TimeoutMiddleware]
-    assert [
-        type(m)
-        for m in Runtime(middlewares=[metrics]).override(validate=True).middlewares
-    ] == [MetricsMW, PydanticValidationMiddleware]
-    assert Runtime(middlewares=()).override(validate=False).middlewares == ()
 
     new_runner = LocalRunner()
     assert rt1.override(runner=new_runner).runner is new_runner
@@ -523,8 +491,6 @@ async def test_runtime_and_local_runner_argument_validation() -> None:
     with pytest.raises(FlowDefinitionError, match="Expected Flow"):
         await rt1.arun(123)  # type: ignore[arg-type]
     with pytest.raises(FlowDefinitionError, match="Cannot specify both middlewares"):
-        rt1.override(middlewares=(), validate=False)
-    with pytest.raises(FlowDefinitionError, match="Cannot specify both middlewares"):
         Runtime(middlewares=(), validate=False)
     with pytest.raises(FlowDefinitionError, match="Cannot combine custom FlowRunner"):
         Runtime(runner=LocalRunner(), validate=True)
@@ -539,21 +505,17 @@ async def test_runtime_and_local_runner_argument_validation() -> None:
 
     for bad_map in ([1, 2], [], 123):
         with pytest.raises(TypeError, match="Expected a Mapping"):
-            Runtime(resources=bad_map)  # type: ignore[arg-type]
-        with pytest.raises(TypeError, match="Expected a Mapping"):
             await rt1.arun_with(add_one, args=(1,), metadata=bad_map)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="Expected a Mapping"):
             await rt1.arun_with(add_one, kwargs=bad_map)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="Expected a Mapping"):
-            await LocalRunner().arun(add_one.compile(), kwargs=bad_map)  # type: ignore[arg-type]
+            await LocalRunner().arun(add_one, kwargs=bad_map)  # type: ignore[arg-type]
 
     for bad_bool in ("false", 1, 0):
         with pytest.raises(TypeError, match="validate must be a bool"):
             Runtime(validate=bad_bool)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="strict_tags must be a bool"):
             Runtime(strict_tags=bad_bool)  # type: ignore[arg-type]
-        with pytest.raises(TypeError, match="validate must be a bool"):
-            rt1.override(validate=bad_bool)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="strict_tags must be a bool"):
             rt1.override(strict_tags=bad_bool)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="strict_tags must be a bool"):
@@ -561,18 +523,14 @@ async def test_runtime_and_local_runner_argument_validation() -> None:
         with pytest.raises(TypeError, match="validate must be a bool"):
             default_middlewares(validate=bad_bool)  # type: ignore[arg-type]
 
-    rt_ctx = Runtime(resources={"k": 10})
-
-    @node
-    def read_k(x: int) -> int:
-        return x + current_context().resource("k")
+    rt_ctx = Runtime()
 
     def _sync_with_ctx() -> int:
         with rt_ctx:
             assert current_runtime() is rt_ctx
-            return read_k.run(5)
+            return add_one.run(5)
 
-    assert await anyio.to_thread.run_sync(_sync_with_ctx) == 15
+    assert await anyio.to_thread.run_sync(_sync_with_ctx) == 6
 
 
 async def test_each_bounded_worker_pool_order_concurrency_and_state_sharing() -> None:
@@ -608,7 +566,6 @@ async def test_each_bounded_worker_pool_order_concurrency_and_state_sharing() ->
     assert await rt.arun(each(record_seq, concurrency=1), [0, 1, 2, 3]) == [0, 2, 4, 6]
     assert seq_order == [0, 1, 2, 3]
 
-    # Shared ctx.state inside each() writes per-item keys without losing entries
     @node
     async def save_item(x: int) -> int:
         await current_context().state.set(f"item:{x}", x + 100)

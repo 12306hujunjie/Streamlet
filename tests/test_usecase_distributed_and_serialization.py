@@ -29,26 +29,17 @@ from streamlet import (
     node,
     parallel,
 )
-from streamlet.exceptions import (
-    FlowControlSignal,
-    NodeTimeoutError,
-    RetryExhaustedError,
-    UnexpectedAwaitableError,
-)
-from streamlet.nodes import (
-    Route,
-    structure_hash,
-)
+from streamlet.exceptions import NodeTimeoutError, RetryExhaustedError
+from streamlet.nodes import Route, structure_hash
 from streamlet.plugins import FlowContext, NodeCall, NodeContext
 from streamlet.serializers import dumps, loads
-from streamlet.spec import EMPTY_MAPPING
 from tests import _worker_fixtures as wf
 
 
 @pytest.mark.parametrize(
     "exc",
     [
-        StreamletError("base", node_name="n1", retryable=True, context={"k": 1}),
+        StreamletError("base", node_name="n1", retryable=True),
         FlowDefinitionError("wire", node_name="n2"),
         InputValidationError("in"),
         OutputValidationError("out"),
@@ -60,11 +51,9 @@ from tests import _worker_fixtures as wf
             last_exception=ValueError("root"),
             node_name="n4",
         ),
-        UnexpectedAwaitableError("awaitable", node_name="n5"),
-        FlowControlSignal("pause", node_path="/x[hitl:a]", payload={"id": 1}),
     ],
 )
-def test_exceptions_and_signals_serialize_and_deepcopy(exc: BaseException) -> None:
+def test_exceptions_serialize_and_deepcopy(exc: BaseException) -> None:
     unpickled = pickle.loads(pickle.dumps(exc))
     cloud_unpickled = loads(dumps(exc))
     deepcopied = copy.deepcopy(exc)
@@ -75,77 +64,24 @@ def test_exceptions_and_signals_serialize_and_deepcopy(exc: BaseException) -> No
         assert isinstance(unpickled, RetryExhaustedError)
         assert unpickled.attempts == 3
         assert isinstance(unpickled.last_exception, ValueError)
-        assert isinstance(unpickled.__cause__, ValueError)
+        assert ErrorRecord.from_exception(unpickled).cause is not None
     if isinstance(exc, RoutingError):
         assert isinstance(unpickled, RoutingError)
         assert isinstance(cloud_unpickled, RoutingError)
         assert unpickled.node_path == "/s1/$route"
         assert cloud_unpickled.node_path == "/s1/$route"
-    if isinstance(exc, FlowControlSignal):
-        assert isinstance(cloud_unpickled, FlowControlSignal)
-        assert cloud_unpickled.node_path == "/x[hitl:a]"
-        assert cloud_unpickled.payload == {"id": 1}
 
 
-def test_cyclic_exception_and_signal_roundtrip() -> None:
-    self_err = StreamletError("self-ref", node_name="n1")
-    self_err.context["self"] = self_err
-
-    peer_a = NodeTimeoutError("peer-a", timeout=1.5, node_name="a")
-    peer_b = NodeTimeoutError("peer-b", timeout=3.0, node_name="b")
-    peer_a.context["peer"] = peer_b
-    peer_b.context["peer"] = peer_a
-
-    cause_err = StreamletError("root-cause")
-    retry_err = RetryExhaustedError(
-        "exhausted", attempts=2, last_exception=cause_err, node_name="r"
-    )
-    cause_err.context["parent"] = retry_err
-
-    sig = FlowControlSignal("pause", node_path="/x[hitl:wait]")
-    sig.payload = {"self": sig}
-
-    for clone in (
-        lambda obj: pickle.loads(pickle.dumps(obj)),
-        lambda obj: loads(dumps(obj)),
-        copy.deepcopy,
-    ):
-        c_self = clone(self_err)
-        assert isinstance(c_self, StreamletError) and c_self is not self_err
-        assert c_self.context["self"] is c_self and c_self.node_name == "n1"
-
-        c_a = clone(peer_a)
-        assert isinstance(c_a, NodeTimeoutError)
-        c_b = c_a.context["peer"]
-        assert isinstance(c_b, NodeTimeoutError) and c_b.context["peer"] is c_a
-        assert c_a.timeout == 1.5 and c_b.timeout == 3.0
-
-        c_retry = clone(retry_err)
-        assert isinstance(c_retry, RetryExhaustedError)
-        assert isinstance(c_retry.last_exception, StreamletError)
-        assert c_retry.__cause__ is c_retry.last_exception
-        assert c_retry.last_exception.context["parent"] is c_retry
-
-        c_sig = clone(sig)
-        assert isinstance(c_sig, FlowControlSignal)
-        assert c_sig.payload["self"] is c_sig and c_sig.node_path == "/x[hitl:wait]"
-
-
-def test_compiled_flow_context_and_transient_field_serialization() -> None:
-    compiled = wf.build_state_flow().compile()
-    restored = loads(dumps(compiled))
-    assert restored == compiled and hash(restored) == hash(compiled)
-    assert restored.structure_hash == compiled.structure_hash
-    assert restored.pipe_modes == compiled.pipe_modes
-    assert restored.loop_repeat_modes == compiled.loop_repeat_modes
-    assert restored.tags == compiled.tags
-    assert restored.node_specs[("s0", "@first")].fn is wf.save_and_double.fn
-    assert (
-        restored.node_specs[("s1", "@combine_with_state")].fn
-        is wf.combine_with_state.fn
-    )
-    assert Runtime().run(restored, 6) == 24
-    assert copy.deepcopy(compiled) == compiled
+def test_flow_context_and_transient_field_serialization() -> None:
+    flow = wf.build_state_flow()
+    hot_flow = wf.build_state_flow()
+    digest = structure_hash(hot_flow)
+    for candidate in (flow, hot_flow):
+        restored = loads(dumps(candidate))
+        assert restored == candidate and hash(restored) == hash(candidate)
+        assert structure_hash(restored) == digest
+        assert Runtime().run(restored, 6) == 24
+        assert copy.deepcopy(candidate) == candidate
 
     named_fb = wf.fail_with_fallback.with_name("custom_fail")
     for clone in (
@@ -154,30 +90,25 @@ def test_compiled_flow_context_and_transient_field_serialization() -> None:
         copy.deepcopy,
     ):
         cloned = clone(named_fb)
-        assert cloned == named_fb
-        assert hash(cloned) == hash(named_fb)
+        assert cloned == named_fb and hash(cloned) == hash(named_fb)
         assert cloned.spec.fn is wf.fail_with_fallback.fn
         assert Runtime().run(cloned, 9) == "recovered:custom_fail:1:boom:9"
 
     assert loads(dumps(parallel(wf.double_value, wf.double_value))).run(4) == (8, 8)
 
-    # ErrorRecord strips live exception on pickle/cloudpickle while preserving equality
     live_err = ErrorRecord.from_exception(ValueError("unpicklable-live"))
     assert live_err.exception is not None
     for cloned_err in (pickle.loads(pickle.dumps(live_err)), loads(dumps(live_err))):
         assert cloned_err == live_err and hash(cloned_err) == hash(live_err)
         assert cloned_err.exception is None
 
-    fc = FlowContext(
-        "r1", "f1", NodeContext("/@x", 2), metadata={"m": 1}, _resources={"k": 9}
-    )
+    fc = FlowContext("r1", "f1", NodeContext("/@x", 2), metadata={"m": 1})
     fc2 = loads(dumps(fc))
-    assert fc2.run_id == "r1" and fc2.metadata["m"] == 1 and fc2.resource("k") == 9
+    assert fc2.run_id == "r1" and fc2.metadata["m"] == 1
     restored_nctx = loads(dumps(NodeContext("/@x", 2)))
     assert restored_nctx.remaining_timeout() is None
     assert restored_nctx.is_cancelled() is False
 
-    # NodeCall strips local-only resources, state & cancel_event, preserving timeout
     call_transient = NodeCall(
         run_id="r-lock",
         flow_name="f-lock",
@@ -185,11 +116,9 @@ def test_compiled_flow_context_and_transient_field_serialization() -> None:
         spec=wf.double_value.spec,
         args=(21,),
         timeout=12.5,
-        resources={"lock": threading.Lock()},
         cancel_event=threading.Event(),
     )
     restored_call = loads(dumps(call_transient))
-    assert restored_call.resources == EMPTY_MAPPING
     assert restored_call.cancel_event is None
     assert restored_call.state is None
     assert restored_call.timeout == 12.5
@@ -197,19 +126,19 @@ def test_compiled_flow_context_and_transient_field_serialization() -> None:
     assert restored_call.is_cancelled() is False
 
 
-def test_real_spawn_process_pool_cloudpickle_execution() -> None:
-    compiled = wf.build_state_flow().compile()
+def test_real_spawn_process_pool_cloudpickle_cold_and_hot_flows() -> None:
+    cold_flow = wf.build_state_flow()
+    hot_flow = wf.build_state_flow()
+    hot_digest = structure_hash(hot_flow)
     multiplier = 7
 
     @node
     def closure_mul(x: int) -> int:
         return x * multiplier
 
-    closure_compiled = (closure_mul >> node(lambda x: x + 1)).compile()
-    fb_compiled = (
-        wf.fail_with_fallback.with_name("spawn_fb")
-        .with_fallback(lambda err: f"lambda:{err.node_name}:{err.message}")
-        .compile()
+    closure_flow = closure_mul >> node(lambda x: x + 1)
+    fb_flow = wf.fail_with_fallback.with_name("spawn_fb").with_fallback(
+        lambda err: f"lambda:{err.node_name}:{err.message}"
     )
 
     ctx = multiprocessing.get_context("spawn")
@@ -252,22 +181,28 @@ def test_real_spawn_process_pool_cloudpickle_execution() -> None:
             timeout=20
         ) == (7, True)
 
-        assert (
-            pool.submit(wf.worker_run_serialized_compiled, dumps(compiled), 6).result(
-                timeout=20
+        for target_flow in (cold_flow, hot_flow):
+            rt_bytes = pool.submit(
+                wf.worker_roundtrip_bytes, dumps(target_flow)
+            ).result(timeout=20)
+            restored = loads(rt_bytes)
+            assert restored == target_flow and structure_hash(restored) == hot_digest
+            assert (
+                pool.submit(
+                    wf.worker_run_serialized_compiled, dumps(target_flow), 6
+                ).result(timeout=20)
+                == 24
             )
-            == 24
-        )
         assert (
             pool.submit(
-                wf.worker_run_serialized_compiled, dumps(closure_compiled), 5
+                wf.worker_run_serialized_compiled, dumps(closure_flow), 5
             ).result(timeout=20)
             == 36
         )
         assert (
-            pool.submit(
-                wf.worker_run_serialized_compiled, dumps(fb_compiled), 4
-            ).result(timeout=20)
+            pool.submit(wf.worker_run_serialized_compiled, dumps(fb_flow), 4).result(
+                timeout=20
+            )
             == "lambda:spawn_fb:boom:4"
         )
 
@@ -281,7 +216,7 @@ def test_real_spawn_process_pool_cloudpickle_execution() -> None:
             timeout=20
         )
         unpickled_err = loads(rt_bytes)
-        assert isinstance(unpickled_err.__cause__, ValueError)
+        assert isinstance(unpickled_err.last_exception, ValueError)
         assert ErrorRecord.from_exception(unpickled_err).cause is not None
 
 

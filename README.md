@@ -8,7 +8,7 @@
 
 ## 核心特色
 
-- **6 个正交控制流节点**：`@node` 包装普通函数，用 `>>` 串联、`parallel()` / `[a, b]` 并行、`each()` / `[fn, ...]` 批量并发限流、`route()` / `{k: b}` 条件分支、`loop()` / `* n` 有界循环，概念极少、组合自由。
+- **6 个正交控制流节点，唯一运算符 `>>`**：`@node` 包装普通函数，用 `>>` 串联、`parallel()` 并行、`each()` 批量并发限流、`route()` 条件分支、`loop()` 有界循环，概念极少、语义直观、无隐式语法糖。
 - **节点级统一容错 `fallback`**：通过 `@node(fallback=...)` 或 `node.with_fallback(...)` 声明 0 参或 1 参（接收 `ErrorRecord`）同步/异步兜底函数；重试耗尽、超时、校验失败或业务异常都能平滑降级，批量处理时返回 `None` 或 `ErrorRecord` 即可轻松实现部分失败容忍。
 - **跨步状态 `ctx.state`**：通过 `current_context().state`（异步 `await ctx.state.get/set/...`，同步 `ctx.state.get_sync/set_sync/...`）在同一次运行的任意步骤与并发分支间安全共享数据，底层复用统一的 `StateStore`（默认有界 LRU `MemoryStore`），按 `run_id` 自动隔离。
 - **同步与异步无缝混排 + Pydantic 自愈**：`def` 与 `async def` 随意混排，自动按类型注解做入参/出参校验；配合 `RetryPolicy`，当模型返回格式不合法时自动读取 `ctx.node.last_error` 完成自愈重试。
@@ -60,7 +60,7 @@ assert asyncio.run(batch.arun(["  Fast & Clean  ", "  Async Ready  "])) == [
 
 ### 1. 串联、并行与批量并发限流
 
-用 `parallel(a, b)`（或内联简写 `[a, b]`）同时跑多个分支：当下游必填参数个数刚好等于并行分支数时，Streamlet 会自动把结果拆开传给下游（如需整体接收结果 `tuple`，用单参或给后续参数设默认值即可）；用 `each(fn, concurrency=...)`（或简写 `[fn, ...]`）对列表里的每条数据并发处理并控制并发上限：
+用 `parallel(a, b)` 同时跑多个分支：当下游必填参数个数刚好等于并行分支数（或仅接收 `*args`）时，Streamlet 会自动把结果拆开传给下游；如需整体接收结果 `tuple`，用单参或给后续参数设默认值即可。用 `each(fn, concurrency=...)` 对列表里的每条数据并发处理并控制并发上限：
 
 ```python
 from streamlet import Runtime, each, node, parallel
@@ -99,8 +99,8 @@ assert batch_flow.run() == [
     "user-4:40",
 ]
 
-# 也可以用简写 [fn, ...] 配合 Runtime(concurrency=...) 统一限流
-assert Runtime(concurrency=2).run(batch_ids >> [user_flow, ...]) == [
+# 也可以配合 Runtime(concurrency=...) 统一控制全局并发上限
+assert Runtime(concurrency=2).run(batch_ids >> each(user_flow)) == [
     "user-1:10",
     "user-2:20",
     "user-3:30",
@@ -238,12 +238,12 @@ res = extract_summary.run("Quarterly Report")
 assert isinstance(res, Summary) and res.score == 95
 ```
 
-### 5. 循环迭代与动态子流
+### 5. 循环迭代与动态子流调用
 
-用 `loop(body, until=..., max_steps=...)` 或 `body * n` 做有上限的循环；如果下一步流程要在运行时临时决定（例如 Agent 按条件规划后续步骤），节点先写入 `ctx.state` 再直接返回一个新的 `Flow` 即可自动衔接执行（同一次运行共享 `run_id` 与 `ctx.state`）：
+用 `loop(body, until=..., max_steps=...)` 做有上限的循环；如果下一步子流要在运行期动态决定（例如 Agent 按条件规划后续步骤），在 `async def` 节点内直接 `await subflow.arun(...)` 即可强类型传参并执行（需要共享当前 `run_id` 与 `ctx.state` 时，用 `await subflow.arun_with(args=(...), run_id=current_context().run_id)`，即使在 `Runtime(concurrency=N)` 下也能安全并发重入、零死锁）：
 
 ```python
-from streamlet import Flow, current_context, loop, node
+from streamlet import current_context, loop, node
 
 
 @node
@@ -251,35 +251,36 @@ def improve(score: int) -> int:
     return score + 25
 
 
-# 循环直到分数达到 80（最多 10 轮）
+# 循环直到分数达到 80（最多 10 轮），或固定运行 3 轮
 assert loop(improve, until=lambda s: s >= 80, max_steps=10).run(10) == 85
-assert (improve * 3).run(0) == 75
+assert loop(improve, max_steps=3).run(0) == 75
 
 
 @node
-def notify() -> str:
-    msg = str(current_context().state.get_sync("msg"))
-    return f"sent:{msg}"
+async def notify(channel: str, msg: str) -> str:
+    prefix = await current_context().state.get("prefix", "")
+    return f"{prefix}sent[{channel}]:{msg}"
 
 
 @node
-def dynamic_plan(urgent: bool) -> Flow[str]:
-    tag = "SMS" if urgent else "EMAIL"
-    current_context().state.set_sync("msg", f"[{tag}] done")
-    return notify
+async def dynamic_plan(urgent: bool, msg: str) -> str:
+    ctx = current_context()
+    await ctx.state.set("prefix", "ALERT:")
+    channel = "SMS" if urgent else "EMAIL"
+    return await notify.arun_with(args=(channel, msg), run_id=ctx.run_id)
 
 
-assert dynamic_plan.run(True) == "sent:[SMS] done"
+assert dynamic_plan.run(True, "done") == "ALERT:sent[SMS]:done"
 ```
 
 ### 6. 运行时配置、覆盖、测试与自定义中间件
 
-用 `Runtime` 统一注入共享资源、存储后端（`store=`）、序列化器（`serializer=`）、并发上限与中间件，用 `rt.override(...)` 派生不同环境配置，用 `with rt:` + `flow.run_with(...)`（或 `rt.run_with(...)`）传入 `run_id` 与 `metadata`；编写单元测试时，优先通过 `Runtime(resources=...)` 注入假依赖，如需无侵入替换已有节点（含远端/GPU 标签节点），可使用 [插件开发指南中的 `MockExecutor` 测试配方](docs/插件开发指南.md#4-实用插件配方业务流单元测试依赖注入与-mockexecutor)：
+用 `Runtime` 统一注入存储后端（`store=`）、并发上限与中间件，用 `rt.override(...)` 派生不同环境配置，用 `with rt:` + `flow.run_with(...)`（或 `rt.run_with(...)`）传入 `run_id` 与 `metadata`；需要给节点注入依赖（数据库连接、API 客户端等）时，直接使用强类型的 Python 工厂闭包或模块级 `ContextVar`；如需无侵入替换已有节点（含远端/GPU 标签节点），可使用 [插件开发指南中的 `MockExecutor` 测试配方](docs/插件开发指南.md#4-实用插件配方业务流单元测试工厂闭包注入与-mockexecutor)：
 
 ```python
 from typing import Any
 
-from streamlet import Runtime, current_context, node
+from streamlet import Node, Runtime, current_context, node
 from streamlet.plugins import NextCall, NodeCall
 from streamlet.runtime import default_middlewares
 
@@ -292,22 +293,24 @@ class TraceMiddleware:
         return await call_next(call)
 
 
-@node
-def format_order(order_id: str) -> str:
-    ctx = current_context()
-    prefix = str(ctx.resource("prefix"))
-    env = str(ctx.metadata.get("env", "dev"))
-    return f"{env}:{prefix}:{order_id}"
+def make_formatter(prefix: str) -> Node[[str], str]:
+    @node(name="format_order")
+    def format_order(order_id: str) -> str:
+        env = str(current_context().metadata.get("env", "dev"))
+        return f"{env}:{prefix}:{order_id}"
+
+    return format_order
 
 
 base_rt = Runtime(
-    resources={"prefix": "DEV"},
+    concurrency=4,
     middlewares=default_middlewares(before_retry=[TraceMiddleware()]),
 )
-prod_rt = base_rt.override(resources={"prefix": "PROD"})
+prod_rt = base_rt.override(concurrency=8)
+formatter = make_formatter("PROD")
 
 with prod_rt:
-    out = format_order.run_with(
+    out = formatter.run_with(
         args=("ORD-7",),
         run_id="req-1",
         metadata={"env": "prod"},
@@ -433,7 +436,7 @@ assert rt.run(
 
 - **[API 参考手册](docs/API参考.md)**：全部 17 个顶层导出与日常接口速查——`@node` / `with_name` / `with_fallback`、6 节点编排、`ctx.state`、`Runtime`、重试/超时/校验与完整异常表。
 - **[插件开发指南](docs/插件开发指南.md)**：手把手使用 5 大 1 对 1 扩展包——中间件（含内置 `FallbackMiddleware`、`RunTrackerMiddleware`、`CheckpointMiddleware`）、存储后端（`StateStore`）、序列化器（`Serializer`）、自定义执行器（多进程/GPU 标签路由）与整图运行器（`FlowRunner`）。
-- **[核心架构设计文档](docs/核心架构设计文档.md)**：42 文件 L0–L9 无环分层架构、9 文件 0 `Protocol` 纯净 `nodes/` 包与 6 个纯正交节点、`ctx.state` + `FallbackMiddleware` 与纯 DIP 装配设计（供维护者与深度定制者查阅）。
+- **[核心架构设计文档](docs/核心架构设计文档.md)**：40 文件 L0–L9 零环分层架构、9 文件 0 `Protocol` 纯净 `nodes/` 包与 6 个正交节点、零编译期 `_CallArity` + `_ParallelOutput` 运行时分发、原生 `threading.Event` 取消与纯 DIP 装配设计（供维护者与深度定制者查阅）。
 
 ## 本地开发与测试
 

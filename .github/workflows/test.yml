@@ -52,7 +52,6 @@ jobs:
         import re
         from pathlib import Path
         import streamlet
-        from immutables import Map as FrozenMap
         from pydantic import BaseModel
         from streamlet import (
             ErrorRecord,
@@ -103,7 +102,6 @@ jobs:
             "streamlet.nodes.loop",
             "streamlet.nodes.tree",
             "streamlet.flow",
-            "streamlet.compiler",
             "streamlet.executors",
             "streamlet.executors.protocol",
             "streamlet.executors.local",
@@ -122,6 +120,7 @@ jobs:
             "streamlet.runtime",
         ):
             __import__(mod)
+        import streamlet.exceptions as _exceptions
         import streamlet.executors as _executors
         import streamlet.nodes as _nodes
         import streamlet.plugins as _plugins
@@ -129,7 +128,8 @@ jobs:
         import streamlet.serializers as _serializers
         import streamlet.storage as _storage
         from streamlet.runtime import default_middlewares
-        assert len(_nodes.__all__) == 22
+        assert len(_exceptions.__all__) == 8
+        assert len(_nodes.__all__) == 19
         assert len(_nodes.NODE_TYPES) == 6
         assert len(_serializers.__all__) == 5
         assert len(_executors.__all__) == 6
@@ -147,6 +147,7 @@ jobs:
             value: int
 
         attempts = 0
+        bias = 1
 
         @node(
             retry=RetryPolicy(
@@ -160,7 +161,6 @@ jobs:
             attempts += 1
             if attempts == 1:
                 return {"value": "bad"}
-            bias = int(current_context().resource("bias"))
             return {"value": x + bias}
 
         @node
@@ -192,12 +192,11 @@ jobs:
             default=fmt_low,
         )
         flow = parallel(routed, each(node(lambda v: int(v) * 2, name="smoke_dbl")))
-        compiled = flow.compile()
-        assert isinstance(compiled.node_specs, FrozenMap)
-        restored = loads(dumps(compiled))
-        assert restored.structure_hash == compiled.structure_hash
+        h1 = _nodes.structure_hash(flow)
+        restored = loads(dumps(flow))
+        assert _nodes.structure_hash(restored) == h1
 
-        rt = Runtime(resources={"bias": 0}).override(resources={"bias": 1})
+        rt = Runtime(concurrency=2).override(concurrency=4)
         assert rt.run_with(routed, args=("4",), run_id="smoke-1") == "H:5"
         assert attempts == 2
         assert rt.run(each(node(lambda v: int(v) * 2, name="smoke_dbl2")), [2, 3]) == [4, 6]

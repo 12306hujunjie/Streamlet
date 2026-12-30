@@ -72,16 +72,22 @@ async def _invoke_fallback(
     fallback: Callable[..., Any],
     error_record: ErrorRecord,
 ) -> Any:
-    arity = _helpers.validate_fallback_arity(fallback, node_name=call.spec.name)
+    target = _helpers.unwrap_callable(fallback)
+    arity = _helpers.validate_fallback_arity(target, node_name=call.spec.name)
     fb_args: tuple[Any, ...] = (error_record,) if arity == 1 else ()
-    fallback_call = replace(call, last_error=error_record)
-    if _helpers.is_async_callable(fallback):
+    fallback_call = replace(
+        call,
+        last_error=error_record,
+        timeout_seconds=None,
+        _deadline_mono=None,
+    )
+    if _helpers.is_async_callable(target):
         with use_flow_context(_build_flow_context(fallback_call)):
-            return await fallback(*fb_args)
+            return await target(*fb_args)
     return await anyio.to_thread.run_sync(
         _run_sync_fallback,
         fallback_call,
-        fallback,
+        target,
         fb_args,
         abandon_on_cancel=True,
     )

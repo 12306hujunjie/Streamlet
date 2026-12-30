@@ -125,12 +125,18 @@ def normalize_tags(tags: Iterable[str] | str | None) -> frozenset[str]:
 # --- Signature Inspection, Callable Validation & Binding ---
 
 
+def unwrap_callable(fn: Any) -> Any:
+    """Unwrap ``staticmethod`` wrappers to their underlying callable."""
+    return fn.__func__ if isinstance(fn, staticmethod) else fn
+
+
 def is_generator_callable(fn: Any) -> bool:
     """Return ``True`` if ``fn`` (or its ``__call__``) is a generator function."""
-    if inspect.isgeneratorfunction(fn) or inspect.isasyncgenfunction(fn):
+    target = unwrap_callable(fn)
+    if inspect.isgeneratorfunction(target) or inspect.isasyncgenfunction(target):
         return True
-    if not inspect.isroutine(fn) and not isinstance(fn, type):
-        call_method = type(fn).__call__
+    if not inspect.isroutine(target) and not isinstance(target, type):
+        call_method = type(target).__call__
         return inspect.isgeneratorfunction(call_method) or inspect.isasyncgenfunction(
             call_method
         )
@@ -139,10 +145,11 @@ def is_generator_callable(fn: Any) -> bool:
 
 def is_async_callable(fn: Any) -> bool:
     """Return ``True`` if ``fn`` (or its ``__call__``) is a coroutine callable."""
-    return inspect.iscoroutinefunction(fn) or (
-        not inspect.isroutine(fn)
-        and not isinstance(fn, type)
-        and inspect.iscoroutinefunction(type(fn).__call__)
+    target = unwrap_callable(fn)
+    return inspect.iscoroutinefunction(target) or (
+        not inspect.isroutine(target)
+        and not isinstance(target, type)
+        and inspect.iscoroutinefunction(type(target).__call__)
     )
 
 
@@ -168,17 +175,18 @@ def inspect_signature(
 
 def validate_fallback_arity(fallback: Any, *, node_name: str | None = None) -> int:
     """Validate a node ``fallback`` callable and return its call arity (0 or 1)."""
-    if not callable(fallback):
+    target = unwrap_callable(fallback)
+    if not callable(target):
         raise FlowDefinitionError(
-            f"Node fallback must be callable, got {type(fallback).__name__!r}",
+            f"Node fallback must be callable, got {type(target).__name__!r}",
             node_name=node_name,
         )
-    if is_generator_callable(fallback):
+    if is_generator_callable(target):
         raise FlowDefinitionError(
-            f"Node fallback does not support generator function {fallback!r}",
+            f"Node fallback does not support generator function {target!r}",
             node_name=node_name,
         )
-    sig = inspect_signature(fallback, node_name=node_name)
+    sig = inspect_signature(target, node_name=node_name)
     params = tuple(sig.parameters.values())
     required_kwonly = [
         param.name

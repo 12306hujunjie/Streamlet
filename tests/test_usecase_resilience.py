@@ -176,7 +176,17 @@ def test_node_fallback_validation_and_arity_variants() -> None:
     def ok_node(x: int) -> int:
         return x
 
-    for invalid_fb in (123, bad_two, bad_kw, bad_gen, bad_agen, ok_node):
+    for invalid_fb in (
+        123,
+        bad_two,
+        bad_kw,
+        bad_gen,
+        bad_agen,
+        staticmethod(bad_gen),
+        staticmethod(bad_agen),
+        staticmethod(123),
+        ok_node,
+    ):
         with pytest.raises(FlowDefinitionError):
             ok_node.with_fallback(invalid_fb)  # type: ignore[call-overload]
         with pytest.raises(FlowDefinitionError):
@@ -215,6 +225,11 @@ def test_node_fallback_validation_and_arity_variants() -> None:
     assert (
         rt.run(always_fail.with_fallback(fb_async_err), 6) == "async:always_fail:bad:6"
     )
+    assert (
+        rt.run(always_fail.with_fallback(staticmethod(fb_async_err)), 6)
+        == "async:always_fail:bad:6"
+    )
+    assert rt.run(always_fail.with_fallback(staticmethod(fb_zero)), 6) == -1
     assert rt.run(ok_node.with_fallback(fb_zero), 9) == 9
     with pytest.raises(ValueError, match="bad:7"):
         rt.run(always_fail.with_fallback(fb_zero).with_fallback(None), 7)
@@ -271,13 +286,21 @@ async def test_node_fallback_retry_timeout_validation_and_partial_failure() -> N
     out_fb = await rt.arun(strict_out, 1)
     assert isinstance(out_fb, ErrorRecord) and out_fb.matches(OutputValidationError)
 
-    # Timeout triggers fallback
-    @node(timeout=0.02, fallback=lambda err: err.matches(NodeTimeoutError))
+    # Timeout triggers fallback, and fallback sees remaining_timeout() is None
+    def check_timeout_sync_fb(err: ErrorRecord) -> tuple[bool, float | None]:
+        return err.matches(NodeTimeoutError), current_context().node.remaining_timeout()
+
+    async def check_timeout_async_fb(err: ErrorRecord) -> tuple[bool, float | None]:
+        await anyio.lowlevel.checkpoint()
+        return err.matches(NodeTimeoutError), current_context().node.remaining_timeout()
+
+    @node(timeout=0.03, fallback=check_timeout_sync_fb)
     async def slow_fb() -> int:
         await anyio.sleep(1.0)
         return 1
 
-    assert await rt.arun(slow_fb) is True
+    assert await rt.arun(slow_fb) == (True, None)
+    assert await rt.arun(slow_fb.with_fallback(check_timeout_async_fb)) == (True, None)
 
     # each() partial failure with fallback returning None or ErrorRecord
     @node

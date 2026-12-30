@@ -170,11 +170,25 @@ async def check_flow_inference() -> None:
         del x
         return to_str
 
+    async def raw_async_sub(x: int) -> Flow[str]:
+        del x
+        return to_str
+
     dynamic_flag: bool = False
     n_call_sync: Node[[int], int] = node(raw_sync, name="s", id="custom.s")
     n_call_async: Node[[int], str] = node(raw_async, name="a")
     n_call_sub: Node[[int], str] = node(raw_sub, name="sub")
     n_call_fb: Node[[int], int | str] = node(raw_sync, fallback=_sync_fb_err)
+    n_call_sub_fb_sync: Node[[int], str | int] = node(raw_sub, fallback=_sync_fb_zero)
+    n_call_sub_fb_async: Node[[int], str | ErrorRecord] = node(
+        raw_sub, fallback=_async_fb_err
+    )
+    n_call_asub_fb_sync: Node[[int], str | int] = node(
+        raw_async_sub, fallback=_sync_fb_zero
+    )
+    n_call_asub_fb_async: Node[[int], str | ErrorRecord] = node(
+        raw_async_sub, fallback=_async_fb_err
+    )
     n_call_discard: Node[[int], None] = node(raw_sync, discard_output=True)
     n_call_dyn: Node[[int], Any] = node(raw_sync, discard_output=dynamic_flag)
     n_dec_dyn: Node[[int], Any] = node(discard_output=dynamic_flag)(raw_sync)
@@ -182,6 +196,10 @@ async def check_flow_inference() -> None:
     assert_type(n_call_async.run(1), str)
     assert_type(n_call_sub.run(1), str)
     assert_type(n_call_fb.run(1), int | str)
+    assert_type(n_call_sub_fb_sync.run(1), str | int)
+    assert_type(n_call_sub_fb_async.run(1), str | ErrorRecord)
+    assert_type(await n_call_asub_fb_sync.arun(1), str | int)
+    assert_type(await n_call_asub_fb_async.arun(1), str | ErrorRecord)
     assert_type(n_call_discard.run(1), None)
     assert_type(n_call_dyn.run(1), Any)
     assert_type(n_dec_dyn.run(1), Any)

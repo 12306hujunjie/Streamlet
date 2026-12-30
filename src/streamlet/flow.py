@@ -297,6 +297,39 @@ def node(
 
 @overload
 def node(
+    fn: Callable[P, Coroutine[Any, Any, Flow[R]]],
+    /,
+    *,
+    id: str | None = None,
+    name: str | None = None,
+    tags: Iterable[str] | str | None = None,
+    retry: int | RetryPolicy | None = None,
+    timeout: float | None = None,
+    discard_output: Literal[False] = False,
+    metadata: Mapping[str, Any] | None = None,
+    fallback: Callable[[], Coroutine[Any, Any, _FbT]]
+    | Callable[[ErrorRecord], Coroutine[Any, Any, _FbT]],
+) -> Node[P, R | _FbT]: ...
+
+
+@overload
+def node(
+    fn: Callable[P, Coroutine[Any, Any, Flow[R]]],
+    /,
+    *,
+    id: str | None = None,
+    name: str | None = None,
+    tags: Iterable[str] | str | None = None,
+    retry: int | RetryPolicy | None = None,
+    timeout: float | None = None,
+    discard_output: Literal[False] = False,
+    metadata: Mapping[str, Any] | None = None,
+    fallback: Callable[[], _FbT] | Callable[[ErrorRecord], _FbT],
+) -> Node[P, R | _FbT]: ...
+
+
+@overload
+def node(
     fn: Callable[P, Coroutine[Any, Any, R]],
     /,
     *,
@@ -315,6 +348,39 @@ def node(
 @overload
 def node(
     fn: Callable[P, Coroutine[Any, Any, R]],
+    /,
+    *,
+    id: str | None = None,
+    name: str | None = None,
+    tags: Iterable[str] | str | None = None,
+    retry: int | RetryPolicy | None = None,
+    timeout: float | None = None,
+    discard_output: Literal[False] = False,
+    metadata: Mapping[str, Any] | None = None,
+    fallback: Callable[[], _FbT] | Callable[[ErrorRecord], _FbT],
+) -> Node[P, R | _FbT]: ...
+
+
+@overload
+def node(
+    fn: Callable[P, Flow[R]],
+    /,
+    *,
+    id: str | None = None,
+    name: str | None = None,
+    tags: Iterable[str] | str | None = None,
+    retry: int | RetryPolicy | None = None,
+    timeout: float | None = None,
+    discard_output: Literal[False] = False,
+    metadata: Mapping[str, Any] | None = None,
+    fallback: Callable[[], Coroutine[Any, Any, _FbT]]
+    | Callable[[ErrorRecord], Coroutine[Any, Any, _FbT]],
+) -> Node[P, R | _FbT]: ...
+
+
+@overload
+def node(
+    fn: Callable[P, Flow[R]],
     /,
     *,
     id: str | None = None,

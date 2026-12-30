@@ -2,8 +2,8 @@
 
 本手册面向日常使用 Streamlet 编写业务的开发者，按**功能维度**完整列出全部顶层接口、常用参数、异常行为与可直接运行的示例。
 
-> 需要编写追踪/缓存中间件、多进程/GPU 执行器、整图运行器或自定义扩展节点？请移步 **[插件开发指南](插件开发指南.md)**。
-> 想了解内部 20 文件（L0–L9 无环反转分层、专门 `plugins/` 插件包）与统一 `Flow + Node` 实现机制？请查阅 **[核心架构设计文档](核心架构设计文档.md)**。
+> 需要编写追踪/缓存中间件、对接外部存储、多进程/GPU 执行器、整图运行器或自定义扩展节点？请移步 **[插件开发指南](插件开发指南.md)**。
+> 想了解内部 28 文件（L0–L9 无环反转分层、专门 `executors/`、`storage/` 与 `plugins/` 包）与统一 `Flow + Node` 实现机制？请查阅 **[核心架构设计文档](核心架构设计文档.md)**。
 
 ---
 
@@ -723,17 +723,21 @@ class RetryPolicy:
 
 ### 4.3 内置中间件速查
 
-默认中间件列表由 `default_middlewares(before_retry=(), per_attempt=(), *, validate=True)` 生成，从外到内依次为：
+默认中间件列表由 `default_middlewares(before_retry=(), per_attempt=(), *, validate=True)` 生成，**默认只包含核心中间件**（`RetryMiddleware`、`PydanticValidationMiddleware`、`TimeoutMiddleware`，外加按需挂载的 `LoggingMiddleware`），**绝不默认启用** `RunTrackerMiddleware` 或 `CheckpointMiddleware`。从外到内依次为：
 
 `(*before_retry, RetryMiddleware(), *per_attempt, [PydanticValidationMiddleware()], TimeoutMiddleware())`
 
-| 内置组件（导入自 `streamlet.plugins` / `streamlet.runner`） | 作用 |
-|---|---|
-| `default_middlewares(before_retry=(), per_attempt=(), *, validate=True)` | 构建默认中间件列表，方便把自定义中间件插在重试外层（`before_retry`，整节点只进出一次）或单次尝试内层（`per_attempt`，每次重试都会执行，覆盖入参校验、函数执行、超时与出参校验）。 |
-| `RetryMiddleware()` | 执行节点的 `RetryPolicy`，管理重试次数、等待时间、总耗时预算与整条流程超时预算。 |
-| `PydanticValidationMiddleware(*, validate_outputs=True)` | 校验并转换节点的入参和出参。 |
-| `TimeoutMiddleware()` | 执行单步超时（`timeout`）并触发取消信号；不会误把业务代码自己抛出的 `TimeoutError` 当成框架超时。 |
-| `LoggingMiddleware(logger_name="streamlet", level=logging.INFO)` | 用标准库 `logging` 记录每个节点的开始、完成耗时、挂起、取消或失败日志。 |
+| 内置组件（导入自 `streamlet.plugins` / `streamlet.runner`） | 默认启用？ | 作用 |
+|---|---|---|
+| `default_middlewares(before_retry=(), per_attempt=(), *, validate=True)` | — | 构建默认中间件列表，方便把自定义或按需插件插在重试外层（`before_retry`，整节点只进出一次）或单次尝试内层（`per_attempt`，每次重试都会执行，覆盖入参校验、函数执行、超时与出参校验）。 |
+| `RetryMiddleware()` | 是 | 执行节点的 `RetryPolicy`，管理重试次数、等待时间、总耗时预算与整条流程超时预算。 |
+| `PydanticValidationMiddleware(*, validate_outputs=True)` | 是（`validate=True`） | 校验并转换节点的入参和出参。 |
+| `TimeoutMiddleware()` | 是 | 执行单步超时（`timeout`）并触发取消信号；不会误把业务代码自己抛出的 `TimeoutError` 当成框架超时。 |
+| `LoggingMiddleware(logger_name="streamlet", level=logging.INFO)` | 否（按需挂载） | 用标准库 `logging` 记录每个节点的开始、完成耗时、挂起、取消或失败日志。 |
+| `RunTrackerMiddleware(store=None, *, namespace_prefix="trace", record_output=True)` | 否（按需挂载） | 基于 `StateStore`（默认 `MemoryStore`）记录每个节点的不可变状态快照 `NodeState`（`status: NodeStatus` 为 `"running"`/`"succeeded"`/`"failed"`/`"suspended"`/`"cancelled"`），提供 `get_run(run_id)` 与 `clear_run(run_id)`，绝不跳过执行。 |
+| `CheckpointMiddleware(store=None, *, namespace_prefix="checkpoint", key_fn=None)` | 否（按需挂载） | 基于 `StateStore`（默认 `MemoryStore`）按 `(f"{prefix}:{run_id}", f"{node_path}:{structure_hash}")` 缓存正常返回的节点输出（支持缓存 `None`，异常/挂起/取消绝不缓存），实现同 `run_id` 断点续跑与拓扑变更自动失效，提供 `clear_run(run_id)`。 |
+
+配套存储抽象位于 `streamlet.storage`（`StateStore` 5 方法异步协议 + `MemoryStore(max_namespaces=1000)` 线程安全 LRU 默认实现），详细用法与自定义后端接入见 **[插件开发指南](插件开发指南.md#示例-c内置按需挂载插件状态追踪runtrackermiddleware-断点续跑checkpointmiddleware与统一存储后端statestore)**。
 
 ```python
 import logging
@@ -850,9 +854,11 @@ else:
 | `streamlet.nodes` | `Flow`、`Node`、`Bound`、`Sequence`、`Parallel`、`Each`、`Route`、`Loop`、`Safe`、`Catch`、`Alias`、`Extension`、`AnyNode`、`NODE_TYPES`、`OutputRef`、`EvalContext`、`RunSession`、`SavedOutputs`、`CompiledFlow`、`PipeMode`、`ResolvedRef`、`walk_nodes`、`iter_children_with_segments`、`flatten_sequence`、`structure_hash`、`default_flow_name`、`format_node_path`、`parse_node_path`、`register_hooks`（并重导出 `NodeSpec`、`RetryPolicy`、`CAUGHT_ERROR`、`ErrorSentinel`、`EMPTY_MAPPING`、`NodePath`） | 遍历统一节点树、做穷尽 `match` 分析、计算结构哈希与路径 |
 | `streamlet.spec` | `NodeSpec`、`RetryPolicy`、`CAUGHT_ERROR`、`ErrorSentinel`、`EMPTY_MAPPING`、`NodePath` | 纯值节点配置规格与哨兵定义 |
 | `streamlet.compiler` | `CompiledFlow`（含 `.root` 与 `.extension_kinds`）、`PipeMode`（`NONE`/`SINGLE`/`UNPACK_PARALLEL`/`DISCARD`）、`ResolvedRef`（含 `relative_path`）、`compile_flow`、`to_static_path` | 编写整图运行器或静态分析工具 |
-| `streamlet.plugins` | 专门的插件包（精确 24 导出）：4 个核心扩展协议（`FlowRunner`、`NodeExecutor`、`Middleware`、`ExtensionHandler`）、`ChildEvaluator`、`NextCall`、`NodeCall`（含 `.node_path`）、`ExtensionContext`（含 `.node` 与 `.node_path`）、`FlowContext`、`NodeContext`（含 `.path`）、`Result`、`ErrorRecord`（含 `.node_path`）、`NO_PIPE`、`EMPTY_MAPPING`、`current_context`、`use_flow_context`、`dumps`、`loads`、`run_node_callable`、`run_node_callable_sync`，以及 4 个内置中间件插件（`PydanticValidationMiddleware`、`TimeoutMiddleware`、`RetryMiddleware`、`LoggingMiddleware`）；校验工具函数（`validate_value`、`get_type_adapter`、`clear_validation_cache`）位于 `streamlet.plugins.validation` | 编写各类插件、选用内置中间件与跨进程序列化 |
+| `streamlet.executors` | 专门的执行器包（精确 2 导出）：`NodeExecutor`（零继承 `@runtime_checkable Protocol`：`tags` + `execute`）、`LocalExecutor`（基于 `anyio` 的默认进程内执行器） | 编写或选用按 `tags` 路由的节点执行器（亦在 `streamlet.plugins` / `streamlet.runner` 平滑重导出） |
+| `streamlet.storage` | 专门的存储包（精确 2 导出）：`StateStore`（零继承 5 方法异步 `@runtime_checkable Protocol`：`get`/`set`/`delete`/`list_items`/`clear_namespace`）、`MemoryStore`（线程安全有界 LRU 默认实现） | 为追踪、断点等有状态插件提供统一可插拔存储后端 |
+| `streamlet.plugins` | 专门的插件包（精确 28 导出）：4 个核心扩展协议（`FlowRunner`、`NodeExecutor`、`Middleware`、`ExtensionHandler`）、`ChildEvaluator`、`NextCall`、`NodeCall`（含 `.node_path`）、`ExtensionContext`（含 `.node` 与 `.node_path`）、`FlowContext`、`NodeContext`（含 `.path`）、`Result`、`ErrorRecord`（含 `.node_path`）、`NO_PIPE`、`EMPTY_MAPPING`、`current_context`、`use_flow_context`、`dumps`、`loads`、`run_node_callable`、`run_node_callable_sync`，4 个核心内置中间件（`PydanticValidationMiddleware`、`TimeoutMiddleware`、`RetryMiddleware`、`LoggingMiddleware`），以及 2 个默认不加载、按需挂载的有状态插件（`RunTrackerMiddleware`、`NodeState`、`NodeStatus`、`CheckpointMiddleware`）；校验工具函数（`validate_value`、`get_type_adapter`、`clear_validation_cache`）位于 `streamlet.plugins.validation` | 编写各类插件、按需启用追踪/断点中间件与跨进程序列化 |
 | `streamlet.runner` | `LocalRunner`、`LocalExecutor`、`default_middlewares`（并重导出 `RetryMiddleware`、`TimeoutMiddleware`、`LoggingMiddleware`） | 定制本地运行器、拼装中间件列表 |
 | `streamlet.runtime` | `Runtime`、`current_runtime` | 读取或管理当前活跃运行时 |
 | `streamlet.exceptions` | 全部 9 个框架异常 + `FlowControlSignal` | 精确捕获异常或编写暂停挂起类插件 |
 
-> **`streamlet.plugins` 插件包统一入口**：4 个核心扩展协议均为 `@runtime_checkable Protocol`（**无需继承基类**），连同上下文类型、结果记录、序列化工具和 4 个内置中间件共 24 个公开符号全部统一通过 `from streamlet.plugins import ...` 导入（`validation`/`timeout`/`retry`/`logging`/`protocols` 子模块彼此零互引）。
+> **`streamlet.executors`、`streamlet.storage` 与 `streamlet.plugins` 统一入口**：4 个核心扩展协议与 `StateStore` 均为 `@runtime_checkable Protocol`（**无需继承基类**）；`streamlet.executors` 与 `streamlet.storage` 对称承载执行器与存储后端（各 2 导出），`streamlet.plugins` 统一重导出全部 28 个插件公开符号（7 个 L6a 子模块彼此零互引），但默认 `Runtime()` / `default_middlewares()` 严格只启用核心中间件，不默认加载 `RunTrackerMiddleware` 或 `CheckpointMiddleware`。

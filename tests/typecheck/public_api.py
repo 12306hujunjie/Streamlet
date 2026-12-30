@@ -31,6 +31,12 @@ from streamlet import (
 )
 from streamlet.compiler import CompiledFlow, PipeMode, ResolvedRef, compile_flow
 from streamlet.exceptions import RetryExhaustedError
+from streamlet.executors import (
+    LocalExecutor as PkgLocalExecutor,
+)
+from streamlet.executors import (
+    NodeExecutor as PkgNodeExecutor,
+)
 from streamlet.flow import extension
 from streamlet.nodes import (
     Alias,
@@ -48,6 +54,7 @@ from streamlet.nodes import (
 from streamlet.plugins import (
     EMPTY_MAPPING,
     NO_PIPE,
+    CheckpointMiddleware,
     ChildEvaluator,
     ExtensionContext,
     ExtensionHandler,
@@ -57,8 +64,11 @@ from streamlet.plugins import (
     NextCall,
     NodeCall,
     NodeExecutor,
+    NodeState,
+    NodeStatus,
     PydanticValidationMiddleware,
     RetryMiddleware,
+    RunTrackerMiddleware,
     TimeoutMiddleware,
 )
 from streamlet.runner import (
@@ -66,6 +76,7 @@ from streamlet.runner import (
     LocalRunner,
     default_middlewares,
 )
+from streamlet.storage import MemoryStore, StateStore
 
 
 @node
@@ -336,8 +347,56 @@ class _WrappedRunner:
         )
 
 
+class _ZeroInheritStore:
+    def __init__(self) -> None:
+        self._data: dict[str, dict[str, Any]] = {}
+
+    async def get(self, namespace: str, key: str) -> tuple[bool, Any]:
+        bucket = self._data.get(namespace)
+        if bucket is None or key not in bucket:
+            return (False, None)
+        return (True, bucket[key])
+
+    async def set(self, namespace: str, key: str, value: Any) -> None:
+        self._data.setdefault(namespace, {})[key] = value
+
+    async def delete(self, namespace: str, key: str) -> None:
+        bucket = self._data.get(namespace)
+        if bucket is not None:
+            bucket.pop(key, None)
+
+    async def list_items(self, namespace: str) -> Mapping[str, Any]:
+        return dict(self._data.get(namespace, {}))
+
+    async def clear_namespace(self, namespace: str) -> None:
+        self._data.pop(namespace, None)
+
+
+async def check_storage_and_stateful_plugins() -> None:
+    mem_store: StateStore = MemoryStore(max_namespaces=128)
+    custom_store: StateStore = _ZeroInheritStore()
+    assert isinstance(mem_store, StateStore)
+    assert isinstance(custom_store, StateStore)
+
+    tracker = RunTrackerMiddleware(custom_store, record_output=True)
+    checkpoint = CheckpointMiddleware(custom_store)
+    mw_tracker: Middleware = tracker
+    mw_checkpoint: Middleware = checkpoint
+    assert_type(tracker.store, StateStore)
+    assert_type(checkpoint.store, StateStore)
+    states = await tracker.get_run("r1")
+    assert_type(states, Mapping[str, NodeState])
+    status: NodeStatus = "succeeded"
+    assert_type(status, NodeStatus)
+    await tracker.clear_run("r1")
+    await checkpoint.clear_run("r1")
+    del mw_tracker, mw_checkpoint
+
+
 def check_plugin_conformance() -> None:
     exec_: NodeExecutor = LocalExecutor(tags="cpu")
+    pkg_exec: PkgNodeExecutor = PkgLocalExecutor(tags={"gpu"})
+    exec_from_pkg: NodeExecutor = pkg_exec
     mw: Middleware = _MyMiddleware()
     log_mw: Middleware = LoggingMiddleware()
     retry_mw: Middleware = RetryMiddleware()
@@ -347,7 +406,7 @@ def check_plugin_conformance() -> None:
 
     local = LocalRunner(
         default_executor=LocalExecutor(),
-        executors=(exec_,),
+        executors=(exec_, exec_from_pkg),
         middlewares=default_middlewares(before_retry=[log_mw, mw]),
         extensions={"custom": ext_h},
     )

@@ -89,16 +89,35 @@ jobs:
             "streamlet.nodes",
             "streamlet.flow",
             "streamlet.compiler",
+            "streamlet.executors",
+            "streamlet.executors.protocol",
+            "streamlet.executors.local",
+            "streamlet.storage",
+            "streamlet.storage.protocol",
+            "streamlet.storage.memory",
             "streamlet.plugins",
             "streamlet.plugins.protocols",
             "streamlet.plugins.validation",
             "streamlet.plugins.timeout",
             "streamlet.plugins.retry",
             "streamlet.plugins.logging",
+            "streamlet.plugins.tracker",
+            "streamlet.plugins.checkpoint",
             "streamlet.runner",
             "streamlet.runtime",
         ):
             __import__(mod)
+        import streamlet.executors as _executors
+        import streamlet.plugins as _plugins
+        import streamlet.storage as _storage
+        from streamlet.runner import default_middlewares
+        assert len(_executors.__all__) == 2
+        assert len(_storage.__all__) == 2
+        assert len(_plugins.__all__) == 28
+        assert not any(
+            isinstance(mw, (_plugins.RunTrackerMiddleware, _plugins.CheckpointMiddleware))
+            for mw in default_middlewares()
+        )
 
         class Score(BaseModel):
             value: int

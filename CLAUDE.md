@@ -34,13 +34,13 @@ uv build                                          # 验证打包（提交前清�
    - `immutables>=0.21`（不可变 HAMT `Map`）；
    - `cloudpickle>=3.0.0`（跨进程序列化闭包、`lambda`、`__main__` 与 `@node`）。
    - 不引入 `tenacity`、`frozendict`、`attrs`、`structlog`、`opentelemetry-api`。
-3. **严格无环 20 文件反转分层 DAG（8 顶层公开核心 + 6 文件 `plugins/` 专门插件包 + 6 私有底层积木，含 `TYPE_CHECKING`、函数内局部导入与根 `__init__` 零回边）**：
-   `L0: (exceptions, _route_key) -> L1a: _helpers -> L1b: _node_path -> L1c: spec -> L2a: _results -> L2b: _context -> L3: _concurrency -> L4a: nodes -> L4b: flow -> L5: compiler -> L6: plugins/{protocols, validation, timeout, retry, logging -> __init__} -> L7: runner -> L8: runtime -> L9: __init__`。
+3. **严格无环 28 文件反转分层 DAG（8 顶层公开核心 + 3 文件 `executors/` 专门执行器包 + 3 文件 `storage/` 专门存储包 + 8 文件 `plugins/` 专门插件包 + 6 私有底层积木，含 `TYPE_CHECKING`、函数内局部导入与根 `__init__` 零回边）**：
+   `L0: (exceptions, _route_key) -> L1a: _helpers -> L1b: _node_path -> L1c: spec -> L2a: _results -> L2b: _context -> L3: _concurrency -> L4a: nodes -> L4b: flow -> L5: (compiler, executors/{protocol, local -> __init__}, storage/{protocol, memory -> __init__}) -> L6: plugins/{protocols, validation, timeout, retry, logging, tracker, checkpoint -> __init__} -> L7: runner -> L8: runtime -> L9: __init__`。
 4. **统一 `Flow + Node` 组合节点树**：全库只保留 `Flow` 和 `Node` 两个核心概念（11 种冻结节点类，封闭联合 `AnyNode`、`NODE_TYPES`、8 对大小写对称构建器含 `extension()`、`Flow.compile() -> CompiledFlow`、`node_path`/`NodePath`、`Each` 路径段 `e{i}`/`e*`），彻底消除双树与 5 张分发表。
-5. **专门插件包 `streamlet.plugins`（精确 24 导出）**：承载 4 个正交零继承协议（`FlowRunner`/`NodeExecutor`/`Middleware`/`ExtensionHandler`）、上下文/信封/结果/序列化工具，以及 4 个内置中间件插件（`PydanticValidationMiddleware`/`TimeoutMiddleware`/`RetryMiddleware`/`LoggingMiddleware`）。
+5. **对称的专门子包 `executors/`（2 导出）、`storage/`（2 导出）与 `plugins/`（28 导出）**：`executors/` 提供 `NodeExecutor` 协议与 `LocalExecutor`（并在 `plugins/` 与 `runner.py` 平滑重导出）；`storage/` 以纯 stdlib 提供 `StateStore`（5 方法零继承异步协议）与 `MemoryStore`（线程安全有界 LRU 实现）；`plugins/` 承载 4 个正交零继承协议（`FlowRunner`/`NodeExecutor`/`Middleware`/`ExtensionHandler`）、上下文/信封/结果/序列化工具、4 个核心内置中间件（`PydanticValidationMiddleware`/`TimeoutMiddleware`/`RetryMiddleware`/`LoggingMiddleware`）以及 2 个严格默认不加载、按需挂载的有状态插件（`RunTrackerMiddleware`/`NodeState`/`NodeStatus` 与 `CheckpointMiddleware`）。
 6. **Newspaper Order（自上而下阅读顺序）与低复杂度**：每个模块顶部先放主公开入口（`__all__` 置底，前 10–80 行内可见），底部沉淀私有辅助函数，全源码保持 `C901 <= 15`。
 
-## 模块分层表（20 文件 + `py.typed`：8 顶层公开 + 6 文件 `plugins/` 包 + 6 私有积木）
+## 模块分层表（28 文件 + `py.typed`：8 顶层公开 + 3 文件 `executors/` 包 + 3 文件 `storage/` 包 + 8 文件 `plugins/` 包 + 6 私有积木）
 
 | 模块 | 层级 / 可见性 | 职责 |
 |---|---|---|
@@ -55,8 +55,10 @@ uv build                                          # 验证打包（提交前清�
 | `nodes.py` | L4a 公开 | 统一节点树核心：`Flow[OutT_co]`（`__slots__ = ("__weakref__",)`、`compile() -> CompiledFlow`）、11 个不可变自求值节点类、`AnyNode`、`NODE_TYPES`、瘦 `RunSession` 协议（6 方法 + 1 属性）、`EvalContext`、`OutputRef`、冻结值 `PipeMode`/`ResolvedRef`/`CompiledFlow`、`register_hooks`、`walk_nodes`、`iter_children_with_segments`、`structure_hash`、`format_node_path`/`parse_node_path` |
 | `flow.py` | L4b 公开 | 10 项公开导出：重导出 `Flow`/`Node`，提供 8 对对称 DSL 构建器（`parallel`/`each`/`route`/`loop`/`safe`/`alias`/`extension`）与完整 `@node` 重载 |
 | `compiler.py` | L5 公开 | 5 项公开导出：重导出 `CompiledFlow`/`PipeMode`/`ResolvedRef`/`to_static_path`，提供 `compile_flow()` 与纯值 `_CachedPlan`（不持有 `root` 或 `NodeSpec`/`fn`，`materialize(root)` 现收 `node_specs`）；两处 `match node:` 均带 Python 3.10 兼容 `NoReturn` 穷尽检查 |
-| `plugins/` | L6 公开插件包 | 6 文件无环插件包（L6a `protocols.py`/`validation.py`/`timeout.py`/`retry.py`/`logging.py` 彼此 0 互引，L6b `__init__.py` 精确 24 导出）：4 个零继承协议、`ChildEvaluator`、`ExtensionContext`、`dumps`/`loads`、统一重导出 `_results`/`_context` 符号，以及 4 个内置中间件插件（`PydanticValidationMiddleware`/`TimeoutMiddleware`/`RetryMiddleware`/`LoggingMiddleware`） |
-| `runner.py` | L7 公开 | 6 项公开导出：`LocalRunner`、`LocalExecutor`、`default_middlewares()`、内置中间件重导出，以及实现 `RunSession` 协议的 `_LocalRunSession`（`flow_timeout`、`error_origins`、动态子流与扩展执行） |
+| `executors/` | L5 公开执行器包 | 3 文件执行器包（L5a `protocol.py`/`local.py` 彼此 0 互引，L5b `__init__.py` 精确 2 导出）：`NodeExecutor`（零继承异步协议）与 `LocalExecutor`（默认进程内执行器，亦由 `plugins/` 与 `runner.py` 平滑重导出） |
+| `storage/` | L5 公开存储包 | 3 文件纯 stdlib 存储包（L5a `protocol.py`/`memory.py` 彼此 0 互引，L5b `__init__.py` 精确 2 导出）：`StateStore`（5 方法异步协议）与 `MemoryStore`（线程安全有界 LRU 默认实现） |
+| `plugins/` | L6 公开插件包 | 8 文件无环插件包（L6a `protocols.py`/`validation.py`/`timeout.py`/`retry.py`/`logging.py`/`tracker.py`/`checkpoint.py` 彼此 0 互引，L6b `__init__.py` 精确 28 导出）：4 个零继承协议（重导出 `executors.NodeExecutor`）、`ChildEvaluator`、`ExtensionContext`、`dumps`/`loads`、统一重导出 `_results`/`_context` 符号、4 个核心内置中间件，以及 2 个默认不加载的按需有状态中间件（`RunTrackerMiddleware`/`NodeState`/`NodeStatus`、`CheckpointMiddleware`） |
+| `runner.py` | L7 公开 | 6 项公开导出：`LocalRunner`、`default_middlewares()`、`LocalExecutor`/内置中间件平滑重导出，以及实现 `RunSession` 协议的 `_LocalRunSession`（`flow_timeout`、`error_origins`、动态子流与扩展执行） |
 | `runtime.py` | L8 公开 | 不可变 `Runtime` 门面（`run`/`arun`/`run_with`/`arun_with`/`override`、`with rt:`、`anyio.run` 同步桥）、有界线程安全身份弱引用缓存 `_WeakFlowCache(maxsize=4096)`（纯值 `_CachedPlan` 零 GC 泄漏 + 防同值 `Bound` 碰撞）、`current_runtime()`，模块加载时调用 `nodes.register_hooks(...)` |
 | `__init__.py` | L9 公开 | 纯重导出层，精确维护 20 个顶层公开符号 |
 
@@ -69,14 +71,15 @@ uv build                                          # 验证打包（提交前清�
 - `tests/test_usecase_resilience.py`：`RetryPolicy`、单步超时、整条流程超时、异常兜底 `|`、`safe()` / `Result` / `ErrorRecord`、`FlowControlSignal`
 - `tests/test_usecase_validation.py`：Pydantic v2 入出参校验、输出自愈重试、`clear_validation_cache`、局部类型注解降级、递归懒迭代器包装
 - `tests/test_usecase_plugins_spi.py`：4 协议插件、`default_middlewares(before_retry=..., per_attempt=...)`、`tags` 路由、`extension()` + `ExtensionHandler`
-- `tests/test_usecase_ir_and_contracts.py`：11 种节点类不可变性、`NodePath` 可逆编解码、`structure_hash`、`_WeakFlowCache` 零 GC 泄漏（含自捕获递归与闭包捕获根流）与有界 LRU 淘汰、20 文件无环 DAG、20/20 冷导入与纯度守卫
+- `tests/test_usecase_storage_plugins.py`：`StateStore` / `MemoryStore`（CRUD、`None` 缓存区分、LRU 驱逐、线程安全、pickle/deepcopy）、`RunTrackerMiddleware`（5 态生命周期、盾保护取消、自定义存储）、`CheckpointMiddleware`（断点续跑、`structure_hash` 自动失效、共享存储隔离）与默认 `Runtime()` 零隐式加载验证
+- `tests/test_usecase_ir_and_contracts.py`：11 种节点类不可变性、`NodePath` 可逆编解码、`structure_hash`、`_WeakFlowCache` 零 GC 泄漏（含自捕获递归与闭包捕获根流）与有界 LRU 淘汰、28 文件无环 DAG、28/28 冷导入与纯度守卫
 - `tests/test_usecase_distributed_and_serialization.py`：跨进程序列化、`cloudpickle`、`NodeCall` 本地资源剥离、多进程 Worker 闭环
 - `tests/test_docs_examples.py`：自动提取并执行 4 份 Markdown 文档中的全部 `python` 代码块（`-W error`）
 - `tests/typecheck/public_api.py`：公开 API、插件协议、`Flow.compile() -> CompiledFlow` 与 `AnyNode` 封闭联合体 `assert_never` 穷尽检查的 `mypy --strict` 回归用例
 
 ## 关键运行时不变式
 
-- **显式单一有序中间件栈**：`runner.default_middlewares(before_retry=(), per_attempt=(), *, validate=True)` 顺序为 `(*before_retry, RetryMiddleware(), *per_attempt, [PydanticValidationMiddleware()], TimeoutMiddleware())`。用户传 `middlewares=[...]` 完全接管，传 `validate=False` 关闭默认校验。
+- **显式单一有序中间件栈**：`runner.default_middlewares(before_retry=(), per_attempt=(), *, validate=True)` 顺序为 `(*before_retry, RetryMiddleware(), *per_attempt, [PydanticValidationMiddleware()], TimeoutMiddleware())`（严格只含核心中间件，绝不默认加载 `RunTrackerMiddleware` 或 `CheckpointMiddleware`）。用户传 `middlewares=[...]` 完全接管，传 `validate=False` 关闭默认校验。
 - **超时单一所有权**：`runner._LocalRunSession.eval_root`（由 `LocalRunner.arun` 调用）独占 `flow_timeout` 的外层 `anyio.CancelScope(deadline=...)`，`TimeoutMiddleware` 仅在单步超时更紧或无外层流超时时创建内层 `CancelScope(deadline=...)`，通过 `scope.cancelled_caught` 精确区分框架超时与业务 `TimeoutError`。
 - **故障与控制流边界**：`FlowDefinitionError`、`FlowTimeoutError` 与 `FlowControlSignal(BaseException)` 永远穿透 `|` 与 `safe()`；5 类绝对不会重试的异常（`FlowDefinitionError`/`InputValidationError`/`FlowTimeoutError`/`RetryExhaustedError`/`UnexpectedAwaitableError`）即使写入 `retry_on` 或 `retry_if` 返回 `True` 也不生效；`_LocalRunSession.error_origins` 与类式 `ContextVar` 守卫保证异常归因零对象突变（兼容 `@dataclass(frozen=True)` 自定义异常）。
 - **有界零泄漏身份弱缓存**：`runtime._WeakFlowCache(maxsize=4096)` 按 `id(root)` + `weakref.ref` 校验身份并缓存纯值 `_CachedPlan`（不持有 `root` 或 `NodeSpec`/`fn`），彻底消除自捕获闭包/循环引用泄漏、同值 `Bound` 缓存碰撞与无界增长。

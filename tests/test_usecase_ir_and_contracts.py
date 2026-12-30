@@ -23,17 +23,25 @@ from immutables import Map as FrozenMap
 import streamlet
 import streamlet.compiler as compiler_mod
 import streamlet.exceptions as exceptions_mod
+import streamlet.executors as executors_mod
+import streamlet.executors.local as executors_local_mod
+import streamlet.executors.protocol as executors_protocol_mod
 import streamlet.flow as flow_mod
 import streamlet.nodes as nodes_mod
 import streamlet.plugins as plugins_mod
+import streamlet.plugins.checkpoint as plugins_checkpoint_mod
 import streamlet.plugins.logging as plugins_logging_mod
 import streamlet.plugins.protocols as plugins_protocols_mod
 import streamlet.plugins.retry as plugins_retry_mod
 import streamlet.plugins.timeout as plugins_timeout_mod
+import streamlet.plugins.tracker as plugins_tracker_mod
 import streamlet.plugins.validation as plugins_validation_mod
 import streamlet.runner as runner_mod
 import streamlet.runtime as runtime_mod
 import streamlet.spec as spec_mod
+import streamlet.storage as storage_mod
+import streamlet.storage.memory as storage_memory_mod
+import streamlet.storage.protocol as storage_protocol_mod
 from streamlet import (
     CAUGHT_ERROR,
     ErrorRecord,
@@ -490,12 +498,27 @@ def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
     assert len(nodes_mod.__all__) == 35
     assert len(flow_mod.__all__) == 10
     assert len(compiler_mod.__all__) == 5
-    assert len(plugins_mod.__all__) == 24
+    assert executors_mod.__all__ == ["LocalExecutor", "NodeExecutor"]
+    assert executors_protocol_mod.__all__ == ["NodeExecutor"]
+    assert executors_local_mod.__all__ == ["LocalExecutor"]
+    assert plugins_mod.NodeExecutor is executors_mod.NodeExecutor
+    assert plugins_protocols_mod.NodeExecutor is executors_mod.NodeExecutor
+    assert runner_mod.LocalExecutor is executors_mod.LocalExecutor
+    assert storage_mod.__all__ == ["MemoryStore", "StateStore"]
+    assert storage_protocol_mod.__all__ == ["StateStore"]
+    assert storage_memory_mod.__all__ == ["MemoryStore"]
+    assert len(plugins_mod.__all__) == 28
     assert len(plugins_protocols_mod.__all__) == 8
     assert len(plugins_validation_mod.__all__) == 4
     assert plugins_timeout_mod.__all__ == ["TimeoutMiddleware"]
     assert plugins_retry_mod.__all__ == ["RetryMiddleware"]
     assert plugins_logging_mod.__all__ == ["LoggingMiddleware"]
+    assert plugins_tracker_mod.__all__ == [
+        "NodeState",
+        "NodeStatus",
+        "RunTrackerMiddleware",
+    ]
+    assert plugins_checkpoint_mod.__all__ == ["CheckpointMiddleware"]
     assert len(runner_mod.__all__) == 6
     assert len(runtime_mod.__all__) == 2
 
@@ -719,7 +742,7 @@ def _inspect_module_purity(py_file: Path, mod: str, actual_mods: set[str]) -> se
     return deps
 
 
-def test_architecture_20_file_dag_layers_and_purity() -> None:
+def test_architecture_28_file_dag_layers_and_purity() -> None:
     pkg_dir = Path(__file__).resolve().parents[1] / "src" / "streamlet"
     py_files = sorted(pkg_dir.rglob("*.py"))
     layers: dict[str, tuple[int, int]] = {
@@ -734,11 +757,19 @@ def test_architecture_20_file_dag_layers_and_purity() -> None:
         "streamlet.nodes": (4, 0),
         "streamlet.flow": (4, 1),
         "streamlet.compiler": (5, 0),
+        "streamlet.executors.protocol": (5, 0),
+        "streamlet.executors.local": (5, 0),
+        "streamlet.executors": (5, 1),
+        "streamlet.storage.protocol": (5, 0),
+        "streamlet.storage.memory": (5, 0),
+        "streamlet.storage": (5, 1),
         "streamlet.plugins.protocols": (6, 0),
         "streamlet.plugins.validation": (6, 0),
         "streamlet.plugins.timeout": (6, 0),
         "streamlet.plugins.retry": (6, 0),
         "streamlet.plugins.logging": (6, 0),
+        "streamlet.plugins.tracker": (6, 0),
+        "streamlet.plugins.checkpoint": (6, 0),
         "streamlet.plugins": (6, 1),
         "streamlet.runner": (7, 0),
         "streamlet.runtime": (8, 0),
@@ -746,7 +777,7 @@ def test_architecture_20_file_dag_layers_and_purity() -> None:
     }
     actual_mods = {_dotted_module_name(pkg_dir, p) for p in py_files}
     assert actual_mods == set(layers)
-    assert len(py_files) == 20
+    assert len(py_files) == 28
     assert (pkg_dir / "py.typed").is_file()
 
     for py_file in py_files:
@@ -759,10 +790,10 @@ def test_architecture_20_file_dag_layers_and_purity() -> None:
             )
 
 
-def test_all_20_modules_cold_import_cleanly() -> None:
+def test_all_28_modules_cold_import_cleanly() -> None:
     pkg_dir = Path(__file__).resolve().parents[1] / "src" / "streamlet"
     mods = sorted(_dotted_module_name(pkg_dir, p) for p in pkg_dir.rglob("*.py"))
-    assert len(mods) == 20
+    assert len(mods) == 28
     for mod in mods:
         proc = subprocess.run(
             [sys.executable, "-W", "error", "-c", f"import {mod}"],

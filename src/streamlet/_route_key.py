@@ -132,6 +132,13 @@ def _mapping_equals(left: Mapping[Any, Any], right: Mapping[Any, Any]) -> bool:
     return True
 
 
+def _safe_repr(value: object) -> str:
+    try:
+        return repr(value)
+    except Exception:
+        return f"<{type(value).__name__} repr failed>"
+
+
 def _encode_route_key(key: Any) -> tuple[Any, str]:
     if isinstance(key, Enum):
         value_canonical, value_label = _encode_route_key(key.value)
@@ -157,7 +164,8 @@ def _encode_route_key(key: Any) -> tuple[Any, str]:
     compound = _encode_compound_key(key)
     if compound is not None:
         return compound
-    return [qualified_name(type(key)), repr(key)], repr(key)
+    rendered = _safe_repr(key)
+    return [qualified_name(type(key)), rendered], rendered
 
 
 def _encode_compound_key(key: Any) -> tuple[Any, str] | None:

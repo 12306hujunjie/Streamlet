@@ -199,8 +199,12 @@ def exception_group_children(
 ) -> tuple[BaseException, ...] | None:
     """Return non-empty child exceptions of an exception group, or ``None``."""
     sub = getattr(exc, "exceptions", None)
-    if isinstance(sub, tuple) and sub:
-        return cast(tuple[BaseException, ...], sub)
+    if (
+        isinstance(sub, tuple)
+        and sub
+        and all(isinstance(item, BaseException) for item in sub)
+    ):
+        return sub
     return None
 
 

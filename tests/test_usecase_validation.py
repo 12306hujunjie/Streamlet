@@ -18,12 +18,21 @@ from typing import (
     Generic,
     NamedTuple,
     NewType,
+    Protocol,
     TypeVar,
 )
 
 import anyio
 import pytest
-from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    PlainValidator,
+    WrapValidator,
+)
 from typing_extensions import TypedDict as ExtTypedDict
 
 if sys.version_info >= (3, 11):
@@ -38,7 +47,7 @@ else:
 
 from streamlet import Flow, Node, RetryPolicy, Runtime, node
 from streamlet.exceptions import InputValidationError, OutputValidationError
-from streamlet.plugins import NodeCall
+from streamlet.plugins import NodeCall, dumps, loads
 from streamlet.steps import NodeSpec
 from streamlet.validation import (
     PydanticValidationMiddleware,
@@ -1378,3 +1387,126 @@ def test_new_constructed_classes_resolve_pep563_forward_refs() -> None:
     for cls in (_ForwardNamedTuple, _ForwardOnlyNew):
         with pytest.raises(InputValidationError):
             rt.run(node(cls), {"x": "bad"}, "10")
+
+
+class _NonRuntimePeekProtocol(Protocol):
+    tag: str
+
+    def peek(self) -> int | None: ...
+
+
+def _after_iterable_to_tagged(value: Iterable[int]) -> _TaggedIter:
+    return _TaggedIter(list(value), tag="after-iterable")
+
+
+def _plain_iterable_to_tagged(value: Any) -> _TaggedIter:
+    if isinstance(value, _TaggedIter):
+        return value
+    return _TaggedIter(list(value), tag="plain-iterable")
+
+
+def _wrap_iterable_to_tagged(value: Any, handler: Any) -> Any:
+    if isinstance(value, list):
+        return _TaggedIter(list(handler(value)), tag="wrap-list")
+    return handler(value)
+
+
+def _coerce_proto_iter(value: Any) -> _TaggedIter:
+    if isinstance(value, _TaggedIter):
+        return value
+    if isinstance(value, list):
+        return _TaggedIter(value, tag="proto-from-list")
+    raise ValueError("expected custom protocol iterator or list")
+
+
+_AfterIterableTagged = Annotated[
+    Iterable[int], AfterValidator(_after_iterable_to_tagged)
+]
+_PlainIterableTagged = Annotated[
+    Iterable[int], PlainValidator(_plain_iterable_to_tagged)
+]
+_WrapIterableTagged = Annotated[Iterable[int], WrapValidator(_wrap_iterable_to_tagged)]
+_ProtocolOrIterable = Annotated[
+    Annotated[_NonRuntimePeekProtocol, PlainValidator(_coerce_proto_iter)]
+    | Iterable[int],
+    Field(union_mode="left_to_right"),
+]
+
+
+def test_iterable_validators_and_non_runtime_protocol_preserve_custom_iterators() -> (
+    None
+):
+    @node
+    def use_after_iter(
+        it: _AfterIterableTagged,
+    ) -> tuple[type[Any], str, int | None, list[int]]:
+        assert isinstance(it, _TaggedIter)
+        return type(it), it.tag, it.peek(), list(it)
+
+    @node
+    def use_plain_iter(
+        it: _PlainIterableTagged,
+    ) -> tuple[type[Any], str, int | None, list[int]]:
+        assert isinstance(it, _TaggedIter)
+        return type(it), it.tag, it.peek(), list(it)
+
+    @node
+    def use_wrap_iter(it: _WrapIterableTagged) -> Any:
+        if isinstance(it, _TaggedIter):
+            return (type(it), it.tag, it.peek(), list(it))
+        return ("lazy", list(it))
+
+    @node
+    def use_proto_union(val: _ProtocolOrIterable) -> Any:
+        if isinstance(val, _TaggedIter):
+            return (type(val), val.tag, val.peek(), list(val))
+        return ("lazy", list(val))  # type: ignore[arg-type]
+
+    rt = Runtime()
+    assert rt.run(use_after_iter, ["1", "2"]) == (
+        _TaggedIter,
+        "after-iterable",
+        1,
+        [1, 2],
+    )
+    assert rt.run(use_plain_iter, ["3", "4"]) == (
+        _TaggedIter,
+        "plain-iterable",
+        3,
+        [3, 4],
+    )
+    assert rt.run(use_wrap_iter, ["5", "6"]) == (_TaggedIter, "wrap-list", 5, [5, 6])
+    with pytest.raises(InputValidationError):
+        rt.run(use_wrap_iter, (x for x in ["5", "bad"]))
+
+    custom = _TaggedIter([7, 8], tag="proto-impl")
+    assert rt.run(use_proto_union, custom) == (_TaggedIter, "proto-impl", 7, [7, 8])
+    assert rt.run(use_proto_union, ["9", "10"]) == (
+        _TaggedIter,
+        "proto-from-list",
+        9,
+        [9, 10],
+    )
+    with pytest.raises(InputValidationError):
+        rt.run(use_proto_union, (x for x in ["7", "bad"]))
+
+
+def test_cloudpickled_closure_resolves_pep563_module_level_annotations() -> None:
+    clear_validation_cache()
+    bonus = 5
+
+    @node
+    def score_item(item: ItemModel) -> ScoreModel:
+        return {"score": item.value + bonus}  # type: ignore[return-value]
+
+    restored = loads(dumps(score_item))
+    rt = Runtime()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out = rt.run(restored, {"id": "cp-1", "value": "12"})
+    assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
+    assert isinstance(out, ScoreModel) and out.score == 17
+
+    with pytest.raises(InputValidationError) as in_err:
+        rt.run(restored, {"id": "cp-1", "value": "not-int"})
+    assert in_err.value.node_name == "score_item"

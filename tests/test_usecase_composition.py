@@ -1289,3 +1289,28 @@ def test_newcomer_plain_callable_and_output_ref_error_messages() -> None:
         match=r"Ambiguous \.output for node 'ok_node' at '/s2/\$kw\[ref\]'",
     ):
         (ok_node >> ok_node >> consumer(ref=ok_node.output)).compile()
+
+
+def test_route_isolates_exploding_repr_in_errors_and_flow_repr() -> None:
+    class _BadRepr:
+        def __repr__(self) -> str:
+            raise RuntimeError("repr exploded")
+
+    @node
+    def emit(label: str) -> str:
+        return label
+
+    bad_branch_key = _BadRepr()
+    bad_input_key = _BadRepr()
+
+    flow_with_bad_key = route({bad_branch_key: emit("A")})
+    rendered = repr(flow_with_bad_key)
+    assert "<_BadRepr repr failed>" in rendered
+    assert flow_with_bad_key.compile()
+
+    with pytest.raises(RoutingError, match=r"<_BadRepr repr failed>") as err_info:
+        Runtime().run(route({"a": emit("A")}), bad_input_key)
+    assert err_info.value.step_path == "/$route"
+
+    with pytest.raises(RoutingError, match=r"<_BadRepr repr failed>"):
+        Runtime().run(flow_with_bad_key, "other")

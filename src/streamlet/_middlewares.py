@@ -58,7 +58,7 @@ class TimeoutMiddleware:
     async def __call__(
         self, call: plugins.NodeCall, call_next: plugins.NextCall
     ) -> Any:
-        """Enforce ``call.timeout_seconds`` via ``anyio.fail_after``."""
+        """Enforce ``call.timeout_seconds`` via ``anyio.CancelScope``."""
         if (
             call.timeout_seconds is None
             and call._deadline_mono is None
@@ -80,7 +80,7 @@ class TimeoutMiddleware:
             and effective_deadline >= call._flow_deadline_mono
         ):
             # _RunSession.eval_root exclusively owns flow_timeout via its outer
-            # fail_after scope; skip creating a competing inner scope here.
+            # CancelScope; skip creating a competing inner scope here.
             return await call_next(call)
         return await self._run_with_scope(
             call, call_next, effective_timeout, effective_deadline
@@ -94,9 +94,12 @@ class TimeoutMiddleware:
         effective_deadline: float,
     ) -> Any:
         attempt_call = call
+        result: Any = None
         try:
             with (
-                anyio.fail_after(effective_timeout) as scope,
+                anyio.CancelScope(
+                    deadline=anyio.current_time() + effective_timeout
+                ) as scope,
                 _with_cancel_scope(scope),
             ):
                 attempt_event = _ScopedCancelEvent(
@@ -120,14 +123,10 @@ class TimeoutMiddleware:
                     if scope.cancel_called:
                         attempt_event.set()
                     attempt_event.mark_finished()
-        except TimeoutError as exc:
-            if isinstance(exc, FlowTimeoutError):
-                _mark_cancelled(call.cancel_event, force=True)
-                raise
-            if not scope.cancelled_caught and not scope.cancel_called:
-                raise
-            await _raise_timeout_error(call, attempt_call, effective_timeout, exc)
-        if scope.cancel_called:
+        except FlowTimeoutError:
+            _mark_cancelled(call.cancel_event, force=True)
+            raise
+        if scope.cancelled_caught or scope.cancel_called:
             await _raise_timeout_error(call, attempt_call, effective_timeout)
         return result
 
@@ -356,14 +355,11 @@ async def _raise_timeout_error(
     call: plugins.NodeCall,
     attempt_call: plugins.NodeCall,
     timeout_seconds: float,
-    cause: BaseException | None = None,
 ) -> NoReturn:
     err = _build_timeout_error(attempt_call, timeout_seconds)
     await anyio.lowlevel.checkpoint()
     _mark_cancelled(call.cancel_event, force=isinstance(err, FlowTimeoutError))
-    if cause is None:
-        raise err
-    raise err from cause
+    raise err
 
 
 _MAX_NOTE_HEAD: Final[int] = 5

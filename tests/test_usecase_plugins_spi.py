@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import contextvars
 import copy
+import gc
 import inspect
 import logging
 import multiprocessing
@@ -13,6 +15,7 @@ import pickle
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any
@@ -32,6 +35,7 @@ from streamlet import (
     Runtime,
     alias,
     current_context,
+    each,
     loop,
     node,
     parallel,
@@ -45,6 +49,7 @@ from streamlet.exceptions import (
     InputValidationError,
     NodeTimeoutError,
     OutputValidationError,
+    RetryExhaustedError,
     RoutingError,
 )
 from streamlet.flow import custom_step
@@ -1894,3 +1899,169 @@ async def test_extension_handler_direct_error_and_timeout_step_path_attribution(
         await rt.arun_with(safe(slow_step), flow_timeout=0.02)
     assert ft_ext.value.node_name is None
     assert ft_ext.value.step_path == "/safe/x[slow:wait]"
+
+
+async def test_extension_swallow_clears_singleton_origin_and_preserves_chains() -> None:
+    shared_err = ValueError("shared-singleton")
+
+    @node
+    def first_fail() -> int:
+        raise shared_err
+
+    @node
+    def second_fail(_prev: Any) -> int:
+        raise shared_err
+
+    def _raise_implicit_context() -> None:
+        raise RuntimeError("wrapped-context")
+
+    async def swallow_handler(ctx: ExtensionContext) -> str:
+        with contextlib.suppress(Exception):
+            await ctx.eval_child(0)
+        return "swallowed"
+
+    async def swallow_and_raise_new(ctx: ExtensionContext) -> str:
+        try:
+            await ctx.eval_child(0)
+        except Exception:
+            raise RuntimeError("replacement") from None
+        return "unreachable"
+
+    async def wrap_with_cause(ctx: ExtensionContext) -> str:
+        try:
+            await ctx.eval_child(0)
+        except Exception as exc:
+            raise RuntimeError("wrapped-cause") from exc
+        return "unreachable"
+
+    async def wrap_with_context(ctx: ExtensionContext) -> str:
+        try:
+            await ctx.eval_child(0)
+        except Exception:
+            _raise_implicit_context()
+        return "unreachable"
+
+    rt = Runtime(
+        extensions={
+            "swallow": swallow_handler,
+            "replace": swallow_and_raise_new,
+            "wrap_cause": wrap_with_cause,
+            "wrap_ctx": wrap_with_context,
+        }
+    )
+
+    swallow_first = custom_step("swallow", "s1", children=[first_fail])
+    res_second = await rt.arun(swallow_first >> safe(second_fail))
+    err_second = res_second.unwrap_error()
+    assert err_second.node_name == "second_fail"
+    assert err_second.step_path == "/s1/safe/@second_fail"
+
+    replace_first = custom_step("replace", "r1", children=[first_fail])
+    res_after_replace = await rt.arun(safe(replace_first) >> safe(second_fail))
+    err_after_replace = res_after_replace.unwrap_error()
+    assert err_after_replace.node_name == "second_fail"
+    assert err_after_replace.step_path == "/s1/safe/@second_fail"
+
+    cause_step = custom_step("wrap_cause", "wc", children=[first_fail])
+    err_cause = (await rt.arun(safe(cause_step))).unwrap_error()
+    assert err_cause.step_path == "/safe/x[wrap_cause:wc]"
+    assert err_cause.cause is not None and err_cause.cause.node_name == "first_fail"
+
+    ctx_step = custom_step("wrap_ctx", "wx", children=[first_fail])
+    err_ctx = (await rt.arun(safe(ctx_step))).unwrap_error()
+    assert err_ctx.cause is not None and err_ctx.cause.node_name == "first_fail"
+
+
+async def test_extension_swallow_releases_builtin_exception_refs_mid_run() -> None:
+    class _Payload:
+        pass
+
+    payload_refs: list[weakref.ref[_Payload]] = []
+
+    @node
+    def fail_builtin(_item: int) -> int:
+        payload = _Payload()
+        payload_refs.append(weakref.ref(payload))
+        raise ValueError(payload)
+
+    @node
+    def count_retained(_items: list[str]) -> int:
+        gc.collect()
+        return sum(1 for ref in payload_refs if ref() is not None)
+
+    async def swallow_handler(ctx: ExtensionContext) -> str:
+        with contextlib.suppress(Exception):
+            await ctx.eval_child(0)
+        return "swallowed"
+
+    swallow_item = custom_step(
+        "swallow",
+        "drop_builtin",
+        children=[fail_builtin],
+        child_pipe="inherit",
+        pipe_out="single",
+    )
+    rt = Runtime(extensions={"swallow": swallow_handler})
+    retained = await rt.arun(
+        each(swallow_item, concurrency=1) >> count_retained, list(range(20))
+    )
+    assert len(payload_refs) == 20
+    assert retained == 0
+
+
+async def test_extension_swallow_preserves_unwrapped_retry_and_group_origins() -> None:
+    @node(retry=RetryPolicy(max_attempts=2, delay_seconds=0.0))
+    def retry_fail() -> int:
+        raise KeyError("retry-leaf")
+
+    @node
+    def leaf_fail(x: int) -> int:
+        raise ValueError(f"g-{x}")
+
+    async def unwrap_retry_handler(ctx: ExtensionContext) -> Any:
+        try:
+            return await ctx.eval_child(0)
+        except RetryExhaustedError as exc:
+            assert exc.last_exception is not None
+            raise exc.last_exception from None
+
+    async def passthrough_group_handler(ctx: ExtensionContext) -> Any:
+        return await ctx.eval_child(0)
+
+    rt = Runtime(
+        extensions={
+            "unwrap_retry": unwrap_retry_handler,
+            "pass_group": passthrough_group_handler,
+        }
+    )
+
+    res_retry = await rt.arun(
+        safe(custom_step("unwrap_retry", "ur", children=[retry_fail]))
+    )
+    err_retry = res_retry.unwrap_error()
+    assert err_retry.matches(KeyError)
+    assert err_retry.node_name == "retry_fail"
+
+    res_retry_pass = await rt.arun(
+        safe(custom_step("pass_group", "pr", children=[retry_fail]))
+    )
+    err_retry_pass = res_retry_pass.unwrap_error()
+    assert err_retry_pass.matches(RetryExhaustedError)
+    assert err_retry_pass.node_name == "retry_fail"
+    assert err_retry_pass.cause is not None
+    assert err_retry_pass.cause.node_name == "retry_fail"
+
+    res_group = await rt.arun(
+        safe(
+            custom_step(
+                "pass_group",
+                "pg",
+                children=[each(leaf_fail, concurrency=2)],
+                child_pipe="inherit",
+            )
+        ),
+        [1, 2],
+    )
+    err_group = res_group.unwrap_error()
+    assert len(err_group.sub_errors) == 2
+    assert all(sub.node_name == "leaf_fail" for sub in err_group.sub_errors)

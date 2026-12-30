@@ -1901,3 +1901,94 @@ def test_retry_middleware_notes_real_attempt_on_second_attempt_escape() -> None:
         pred_notes = "\n".join(getattr(pred_err.value, "__notes__", ()))
         assert "attempt=2" in val_notes and "attempt=1" not in val_notes
         assert "attempt=2" in pred_notes and "attempt=1" not in pred_notes
+
+
+async def test_frozen_dataclass_exceptions_survive_node_and_flow_timeouts() -> None:
+    rt = Runtime()
+
+    @node(timeout=10.0)
+    async def fail_frozen_timed(code: str) -> str:
+        raise _FrozenDomainError(code)
+
+    @node(timeout=10.0)
+    async def fail_slotted_timed(code: str) -> str:
+        raise _FrozenSlottedDomainError(code)
+
+    @node
+    async def fail_frozen_plain(code: str) -> str:
+        raise _FrozenDomainError(code)
+
+    @node
+    async def fail_slotted_plain(code: str) -> str:
+        raise _FrozenSlottedDomainError(code)
+
+    @node
+    def recover(code: str, err: ErrorRecord) -> str:
+        return f"recovered:{code}:{err.type_name.split('.')[-1]}"
+
+    for step, err_cls in (
+        (fail_frozen_timed, _FrozenDomainError),
+        (fail_slotted_timed, _FrozenSlottedDomainError),
+    ):
+        with pytest.raises(err_cls) as node_to_err:
+            await rt.arun(step, "N1")
+        assert node_to_err.value.code == "N1"
+
+        with pytest.raises(err_cls) as both_to_err:
+            await rt.arun_with(step, args=("B1",), flow_timeout=10.0)
+        assert both_to_err.value.code == "B1"
+
+        safe_res = await rt.arun_with(safe(step), args=("S1",), flow_timeout=10.0)
+        assert safe_res.unwrap_error().matches(err_cls)
+
+        caught = await rt.arun_with(
+            step | {err_cls: recover(err=CAUGHT_ERROR)},
+            args=("C1",),
+            flow_timeout=10.0,
+        )
+        assert caught == f"recovered:C1:{err_cls.__name__}"
+
+    for step, err_cls in (
+        (fail_frozen_plain, _FrozenDomainError),
+        (fail_slotted_plain, _FrozenSlottedDomainError),
+    ):
+        with pytest.raises(err_cls) as flow_to_err:
+            await rt.arun_with(step, args=("F1",), flow_timeout=10.0)
+        assert flow_to_err.value.code == "F1"
+
+
+def test_custom_exception_with_non_exception_exceptions_tuple_is_not_group() -> None:
+    class _CodedTupleError(Exception):
+        def __init__(self, message: str, codes: tuple[str, ...]) -> None:
+            super().__init__(message)
+            self.exceptions = codes
+
+    @node
+    def fail_coded(x: str) -> str:
+        raise _CodedTupleError(f"bad:{x}", ("code-1", "code-2"))
+
+    @node
+    def recover_coded(x: str, err: ErrorRecord) -> str:
+        return f"ok:{x}:{err.matches(_CodedTupleError)}:{len(err.sub_errors)}"
+
+    sample = _CodedTupleError("sample", ("code-1",))
+    rec = ErrorRecord.from_exception(sample)
+    assert rec.matches(_CodedTupleError)
+    assert rec.sub_errors == ()
+    assert RetryPolicy().should_retry(sample) is True
+    assert RetryPolicy(retry_on=(_CodedTupleError,)).should_retry(sample) is True
+    assert RetryPolicy(retry_on=(KeyError,)).should_retry(sample) is False
+
+    rt = Runtime()
+    safe_res = rt.run(safe(fail_coded), "v1")
+    safe_err = safe_res.unwrap_error()
+    assert safe_err.matches(_CodedTupleError) and safe_err.sub_errors == ()
+    assert safe_err.node_name == "fail_coded"
+
+    assert (
+        rt.run(
+            fail_coded | {_CodedTupleError: recover_coded(err=CAUGHT_ERROR)},
+            "v2",
+        )
+        == "ok:v2:True:0"
+    )

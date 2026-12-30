@@ -106,26 +106,26 @@ class _RunSession:
         if flow_timeout is None:
             return _no_input_to_none(await self._eval_step(step, root_ctx, {}))
         tracker = _concurrency._FlowTimeoutTracker()
+        raw: Any = plugins.NO_PIPE
         try:
             with (
-                anyio.fail_after(flow_timeout) as scope,
+                anyio.CancelScope(
+                    deadline=anyio.current_time() + flow_timeout
+                ) as scope,
                 _concurrency._with_cancel_scope(scope),
             ):
                 tracker.scope = scope
                 with _concurrency._with_flow_timeout_tracker(tracker):
                     raw = await self._eval_step(step, root_ctx, {})
         except BaseException as exc:
-            resolved = _resolve_root_timeout_error(
-                exc, scope, tracker, self.run_id, flow_timeout
-            )
-            if resolved is None:
+            extracted = _extract_flow_timeout(exc)
+            if extracted is None:
                 raise
             await anyio.lowlevel.checkpoint()
-            if resolved is exc:
+            if extracted is exc:
                 raise
-            cause = exc if isinstance(exc, TimeoutError) else None
-            raise resolved from cause
-        if scope.cancel_called:
+            raise extracted from None
+        if scope.cancelled_caught or scope.cancel_called:
             await anyio.lowlevel.checkpoint()
             raise _concurrency._build_flow_timeout_error(
                 self.run_id,
@@ -515,6 +515,7 @@ class _RunSession:
         rendered_path = _step_ops.format_step_path(custom_path)
         custom_static = ctx.local_static_path(custom_path)
         child_counts: dict[int, int] = {}
+        child_errors: list[BaseException] = []
 
         async def _eval_child(index: int, pipe_override: Any = plugins.NO_PIPE) -> Any:
             if (
@@ -532,9 +533,13 @@ class _RunSession:
             child_ctx = _custom_child_context(
                 step, ctx, segment, child_segment, pipe_override
             )
-            child_result = await self._eval_step(
-                step.children[index], child_ctx, _clone_outputs(saved_outputs)
-            )
+            try:
+                child_result = await self._eval_step(
+                    step.children[index], child_ctx, _clone_outputs(saved_outputs)
+                )
+            except Exception as child_exc:
+                child_errors.append(child_exc)
+                raise
             return _no_input_to_none(child_result)
 
         flow_deadline = self.flow_deadline_mono
@@ -562,12 +567,15 @@ class _RunSession:
             ),
             _is_cancelled=cancel_event.is_set,
         )
+        escaping_exc: BaseException | None = None
         try:
             result = await handler(ext_context)
-        except anyio.get_cancelled_exc_class():
+        except anyio.get_cancelled_exc_class() as exc:
+            escaping_exc = exc
             cancel_event.set()
             raise
         except Exception as exc:
+            escaping_exc = exc
             self._record_error_origin(exc, None, rendered_path)
             _helpers.attach_streamlet_note(
                 exc,
@@ -576,7 +584,18 @@ class _RunSession:
                 run_id=self.run_id,
             )
             raise
+        except BaseException as exc:
+            escaping_exc = exc
+            raise
         finally:
+            if child_errors:
+                kept_ids = (
+                    _collect_exception_chain_ids(escaping_exc)
+                    if escaping_exc is not None
+                    else set()
+                )
+                for err in child_errors:
+                    self._clear_error_origin(err, kept_ids)
             _record_flow_timeout_node(None, rendered_path)
             cancel_event.mark_finished()
         if custom_static in self.compiled.saved_output_paths:
@@ -587,35 +606,28 @@ class _RunSession:
 # --- Root Timeout & Node Call Helpers ---
 
 
-def _resolve_root_timeout_error(
-    exc: BaseException,
-    scope: anyio.CancelScope,
-    tracker: _concurrency._FlowTimeoutTracker,
-    run_id: str,
-    flow_timeout: float,
-) -> FlowTimeoutError | None:
-    extracted = _extract_flow_timeout(exc)
-    if extracted is not None:
-        return extracted
-    if isinstance(exc, TimeoutError) and (
-        scope.cancelled_caught or scope.cancel_called
-    ):
-        node_name = getattr(exc, "node_name", None)
-        resolved_node = (
-            node_name if isinstance(node_name, str) else tracker.timed_out_node
-        )
-        raw_path = getattr(exc, "step_path", None)
-        resolved_path = (
-            raw_path if isinstance(raw_path, str) else tracker.timed_out_path
-        )
-        return _concurrency._build_flow_timeout_error(
-            run_id,
-            flow_timeout,
-            detail=f"({flow_timeout}s)",
-            node_name=resolved_node,
-            step_path=resolved_path,
-        )
-    return None
+def _collect_exception_chain_ids(root: BaseException) -> set[int]:
+    seen: set[int] = set()
+    stack: list[BaseException] = [root]
+    while stack:
+        current = stack.pop()
+        current_id = id(current)
+        if current_id in seen:
+            continue
+        seen.add(current_id)
+        if current.__cause__ is not None:
+            stack.append(current.__cause__)
+        if current.__context__ is not None and not current.__suppress_context__:
+            stack.append(current.__context__)
+        if (
+            isinstance(current, RetryExhaustedError)
+            and current.last_exception is not None
+        ):
+            stack.append(current.last_exception)
+        sub_exceptions = _helpers.exception_group_children(current)
+        if sub_exceptions is not None:
+            stack.extend(sub_exceptions)
+    return seen
 
 
 def _extract_flow_timeout(exc: BaseException) -> FlowTimeoutError | None:

@@ -85,13 +85,14 @@ jobs:
         for mod in (
             "streamlet",
             "streamlet.exceptions",
-            "streamlet.steps",
+            "streamlet.spec",
+            "streamlet.nodes",
+            "streamlet.flow",
             "streamlet.compiler",
             "streamlet.plugins",
             "streamlet.validation",
             "streamlet.runner",
             "streamlet.runtime",
-            "streamlet.flow",
         ):
             __import__(mod)
 

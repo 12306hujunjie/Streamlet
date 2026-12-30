@@ -36,11 +36,10 @@ from streamlet.plugins import (
     PydanticValidationMiddleware,
     RetryMiddleware,
     TimeoutMiddleware,
-    dumps,
-    loads,
 )
 from streamlet.runners import LocalRunner
 from streamlet.runtime import current_runtime, default_middlewares
+from streamlet.serializers import dumps, loads
 from streamlet.spec import EMPTY_MAPPING
 from streamlet.storage import MemoryStore
 from tests.conftest import BaseExcGroup, ExcGroup, TaggedFuncExecutor
@@ -115,7 +114,7 @@ async def test_each_and_runtime_concurrency_caps_are_deterministic() -> None:
     par_release = anyio.Event()
 
     def _make_par_worker(val: int) -> Any:
-        @node(id=f"conc.par_w_{val}")
+        @node(name=f"par_w_{val}")
         async def _w() -> int:
             nonlocal par_active, par_peak
             par_active += 1
@@ -314,7 +313,7 @@ async def test_parallel_signal_vs_fatal_and_branch_unexpected_cancel() -> None:
 async def test_parallel_timeout_retry_chaos_no_silent_none() -> None:
     def _make_jittery(val: int) -> Any:
         @node(
-            id=f"chaos.jittery_{val}",
+            name=f"jittery_{val}",
             timeout=0.003,
             retry=RetryPolicy(max_attempts=3, delay_seconds=0.001),
         )

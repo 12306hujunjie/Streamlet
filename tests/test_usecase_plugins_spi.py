@@ -36,22 +36,27 @@ from streamlet.exceptions import (
     NodeTimeoutError,
     OutputValidationError,
 )
-from streamlet.executors import LocalExecutor, NodeExecutor
-from streamlet.nodes import EMPTY_MAPPING
+from streamlet.executors import (
+    LocalExecutor,
+    NodeCall,
+    NodeExecutor,
+    resolve_node_ref,
+    run_node_callable,
+    run_node_callable_sync,
+)
 from streamlet.plugins import (
     FallbackMiddleware,
     LoggingMiddleware,
     NextCall,
-    NodeCall,
     PydanticValidationMiddleware,
     RetryMiddleware,
     TimeoutMiddleware,
-    dumps,
-    run_node_callable,
-    run_node_callable_sync,
 )
 from streamlet.runners import LocalRunner
 from streamlet.runtime import default_middlewares
+from streamlet.serializers import dumps
+from streamlet.spec import EMPTY_MAPPING
+from streamlet.storage import MemoryStore
 from tests import _worker_fixtures as wf
 from tests.conftest import ItemModel, TaggedFuncExecutor
 
@@ -316,9 +321,7 @@ async def test_logging_middleware_lifecycle_contextvars_and_callable_helpers(
         ctx = current_context()
         return x + 1, ctx.node.remaining_timeout(), ctx.node.is_cancelled()
 
-    call_async = NodeCall(
-        "r", "f", "/@a", async_step.spec, args=(2,), timeout_seconds=5.0
-    )
+    call_async = NodeCall("r", "f", "/@a", async_step.spec, args=(2,), timeout=5.0)
     assert await run_node_callable(call_async) == 3
     with pytest.raises(TypeError, match=r"cannot run via run_node_callable_sync\(\)"):
         run_node_callable_sync(call_async)
@@ -946,12 +949,12 @@ async def test_timeout_budget_monotonic_upper_bound_and_nested_clamping() -> Non
             self._observed = observed
 
         async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
-            updated = replace(call, timeout_seconds=self._new_timeout)
+            updated = replace(call, timeout=self._new_timeout)
             if self._observed is not None:
                 self._observed.append(updated.remaining_timeout())
             return await call_next(updated)
 
-    # 1. Inside TimeoutMiddleware, shorter timeout_seconds tightens remaining_timeout()
+    # 1. Inside TimeoutMiddleware, shorter timeout tightens remaining_timeout()
     short_mw_obs: list[float | None] = []
     short_node_obs: list[float | None] = []
 
@@ -1008,9 +1011,9 @@ async def test_timeout_budget_monotonic_upper_bound_and_nested_clamping() -> Non
     with pytest.raises(NodeTimeoutError) as shrunk_err:
         await rt_nested_shrink.arun(slow_shrunk)
     assert shrunk_err.value.node_name == "slow_shrunk"
-    assert shrunk_err.value.timeout_seconds == 0.02
+    assert shrunk_err.value.timeout == 0.02
 
-    # 4. Pre-TimeoutMiddleware may enlarge timeout_seconds
+    # 4. Pre-TimeoutMiddleware may enlarge timeout
     @node(timeout=0.01)
     async def medium_work() -> str:
         await anyio.sleep(0.04)
@@ -1031,7 +1034,7 @@ class _MockExecutor:
         self._inner = inner
         self._local = LocalExecutor()
         self._mocks = {
-            (k.spec.id if isinstance(k, Node) else k): fn for k, fn in mocks.items()
+            (k.spec.name if isinstance(k, Node) else k): fn for k, fn in mocks.items()
         }
 
     @property
@@ -1039,7 +1042,7 @@ class _MockExecutor:
         return self._inner.tags
 
     async def execute(self, call: NodeCall) -> Any:
-        mock_fn = self._mocks.get(call.node_path) or self._mocks.get(call.spec.id)
+        mock_fn = self._mocks.get(call.node_path) or self._mocks.get(call.spec.name)
         if mock_fn is None:
             return await self._inner.execute(call)
         mock_spec = replace(
@@ -1105,7 +1108,7 @@ async def test_mock_executor_recipe_preserves_validation_retry_timeout_and_tags(
     assert real_sdk_calls == [] and gpu_exec.calls == []
 
     # 2. Invalid mock return still triggers OutputValidationError
-    rt_bad = _with_mocks(prod_rt, {call_llm.spec.id: lambda _p: {"answer": "x"}})
+    rt_bad = _with_mocks(prod_rt, {call_llm.name: lambda _p: {"answer": "x"}})
     with pytest.raises(OutputValidationError) as out_err:
         await rt_bad.arun(pipeline, "hi")
     assert out_err.value.node_name == "call_llm"
@@ -1120,3 +1123,106 @@ async def test_mock_executor_recipe_preserves_validation_retry_timeout_and_tags(
         await rt_slow.arun(pipeline, "hi")
     assert to_err.value.node_name == "call_llm"
     assert real_sdk_calls == [] and gpu_exec.calls == []
+
+
+async def test_wildcard_tag_routing_priority_and_untagged_default() -> None:
+    any_tagged = TaggedFuncExecutor({"*"}, label="any")
+    remote_any = TaggedFuncExecutor({"remote", "*"}, label="remote-any")
+    remote_gpu_any = TaggedFuncExecutor({"remote", "gpu", "*"}, label="remote-gpu-any")
+    exact_remote = TaggedFuncExecutor({"remote", "cpu"}, label="exact-remote-cpu")
+    default_exec = TaggedFuncExecutor(set(), label="default")
+
+    @node
+    def untagged(x: int) -> int:
+        return x + 1
+
+    @node(tags={"remote", "cpu"})
+    def exact_node(x: int) -> int:
+        return x + 1
+
+    @node(tags={"remote", "gpu", "region:us"})
+    def deep_wild(x: int) -> int:
+        return x + 1
+
+    @node(tags={"remote", "region:eu"})
+    def mid_wild(x: int) -> int:
+        return x + 1
+
+    @node(tags={"other"})
+    def catch_all(x: int) -> int:
+        return x + 1
+
+    rt = Runtime(
+        default_executor=default_exec,
+        executors=[any_tagged, remote_any, remote_gpu_any, exact_remote],
+        strict_tags=True,
+    )
+    assert (
+        await rt.arun(untagged >> exact_node >> deep_wild >> mid_wild >> catch_all, 0)
+        == 5
+    )
+    assert [c.spec.name for c in default_exec.calls] == ["untagged"]
+    assert [c.spec.name for c in exact_remote.calls] == ["exact_node"]
+    assert [c.spec.name for c in remote_gpu_any.calls] == ["deep_wild"]
+    assert [c.spec.name for c in remote_any.calls] == ["mid_wild"]
+    assert [c.spec.name for c in any_tagged.calls] == ["catch_all"]
+
+
+async def test_remote_worker_run_node_callable_and_sync_state_bridge() -> None:
+    from streamlet import RunState
+
+    store = MemoryStore()
+    state = RunState(store, "remote-r1")
+
+    @node
+    def sync_worker_node(x: int) -> int:
+        ctx = current_context()
+        ctx.state.set_sync("v", x * 3)
+        return int(ctx.state.get_sync("v")) + 1
+
+    @node
+    async def async_worker_node(x: int) -> int:
+        ctx = current_context()
+        await ctx.state.set("a", x * 4)
+        return int(await ctx.state.get("a"))
+
+    @node
+    async def bad_sync_on_loop() -> Any:
+        return current_context().state.get_sync("v")
+
+    sync_call = NodeCall(
+        "remote-r1",
+        "f",
+        "/@sync_worker_node",
+        sync_worker_node.spec,
+        args=(5,),
+        state=state,
+    )
+    async_call = NodeCall(
+        "remote-r1",
+        "f",
+        "/@async_worker_node",
+        async_worker_node.spec,
+        args=(5,),
+        state=state,
+    )
+    bad_call = NodeCall(
+        "remote-r1", "f", "/@bad_sync_on_loop", bad_sync_on_loop.spec, state=state
+    )
+
+    # 1. Async remote worker calling run_node_callable() on sync & async nodes
+    assert await run_node_callable(sync_call) == 16
+    assert await run_node_callable(async_call) == 20
+
+    # 2. Standalone sync worker thread calling run_node_callable_sync + *_sync()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        assert pool.submit(run_node_callable_sync, sync_call).result() == 16
+
+    # 3. Async event-loop thread calling ctx.state.*_sync() raises RuntimeError
+    with pytest.raises(RuntimeError, match="event-loop thread"):
+        await run_node_callable(bad_call)
+
+    # 4. resolve_node_ref exported from streamlet.executors
+    assert (
+        resolve_node_ref("tests._worker_fixtures", "double_value") is wf.double_value.fn
+    )

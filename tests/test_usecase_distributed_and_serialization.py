@@ -36,11 +36,12 @@ from streamlet.exceptions import (
     UnexpectedAwaitableError,
 )
 from streamlet.nodes import (
-    EMPTY_MAPPING,
     Route,
     structure_hash,
 )
-from streamlet.plugins import FlowContext, NodeCall, NodeContext, dumps, loads
+from streamlet.plugins import FlowContext, NodeCall, NodeContext
+from streamlet.serializers import dumps, loads
+from streamlet.spec import EMPTY_MAPPING
 from tests import _worker_fixtures as wf
 
 
@@ -52,7 +53,7 @@ from tests import _worker_fixtures as wf
         InputValidationError("in"),
         OutputValidationError("out"),
         RoutingError("miss", node_path="/s1/$route"),
-        NodeTimeoutError("nt", timeout_seconds=2.5, node_name="n3"),
+        NodeTimeoutError("nt", timeout=2.5, node_name="n3"),
         RetryExhaustedError(
             "exhausted",
             attempts=3,
@@ -90,8 +91,8 @@ def test_cyclic_exception_and_signal_roundtrip() -> None:
     self_err = StreamletError("self-ref", node_name="n1")
     self_err.context["self"] = self_err
 
-    peer_a = NodeTimeoutError("peer-a", timeout_seconds=1.5, node_name="a")
-    peer_b = NodeTimeoutError("peer-b", timeout_seconds=3.0, node_name="b")
+    peer_a = NodeTimeoutError("peer-a", timeout=1.5, node_name="a")
+    peer_b = NodeTimeoutError("peer-b", timeout=3.0, node_name="b")
     peer_a.context["peer"] = peer_b
     peer_b.context["peer"] = peer_a
 
@@ -117,7 +118,7 @@ def test_cyclic_exception_and_signal_roundtrip() -> None:
         assert isinstance(c_a, NodeTimeoutError)
         c_b = c_a.context["peer"]
         assert isinstance(c_b, NodeTimeoutError) and c_b.context["peer"] is c_a
-        assert c_a.timeout_seconds == 1.5 and c_b.timeout_seconds == 3.0
+        assert c_a.timeout == 1.5 and c_b.timeout == 3.0
 
         c_retry = clone(retry_err)
         assert isinstance(c_retry, RetryExhaustedError)
@@ -138,7 +139,11 @@ def test_compiled_flow_context_and_transient_field_serialization() -> None:
     assert restored.pipe_modes == compiled.pipe_modes
     assert restored.loop_repeat_modes == compiled.loop_repeat_modes
     assert restored.tags == compiled.tags
-    assert restored.node_specs[wf.save_and_double.id].fn is wf.save_and_double.fn
+    assert restored.node_specs[("s0", "@first")].fn is wf.save_and_double.fn
+    assert (
+        restored.node_specs[("s1", "@combine_with_state")].fn
+        is wf.combine_with_state.fn
+    )
     assert Runtime().run(restored, 6) == 24
     assert copy.deepcopy(compiled) == compiled
 
@@ -179,7 +184,7 @@ def test_compiled_flow_context_and_transient_field_serialization() -> None:
         node_path="/@double_value",
         spec=wf.double_value.spec,
         args=(21,),
-        timeout_seconds=12.5,
+        timeout=12.5,
         resources={"lock": threading.Lock()},
         cancel_event=threading.Event(),
     )
@@ -187,7 +192,7 @@ def test_compiled_flow_context_and_transient_field_serialization() -> None:
     assert restored_call.resources == EMPTY_MAPPING
     assert restored_call.cancel_event is None
     assert restored_call.state is None
-    assert restored_call.timeout_seconds == 12.5
+    assert restored_call.timeout == 12.5
     assert restored_call.remaining_timeout() == 12.5
     assert restored_call.is_cancelled() is False
 
@@ -216,7 +221,7 @@ def test_real_spawn_process_pool_cloudpickle_execution() -> None:
             spec=wf.double_value.spec,
             args=(21,),
             cancel_event=threading.Event(),
-            timeout_seconds=10.0,
+            timeout=10.0,
         )
         assert (
             pool.submit(wf.worker_run_serialized_call, dumps(call1)).result(timeout=20)
@@ -241,7 +246,7 @@ def test_real_spawn_process_pool_cloudpickle_execution() -> None:
             node_path="/@check",
             spec=wf.read_remaining_timeout.spec,
             args=(7,),
-            timeout_seconds=5.0,
+            timeout=5.0,
         )
         assert pool.submit(wf.worker_run_serialized_call, dumps(call3)).result(
             timeout=20
@@ -324,7 +329,7 @@ def test_node_serialization_adversarial_identity_and_broken_ref_deserialization(
             "target",
             types.SimpleNamespace(spec=types.SimpleNamespace(fn=123)),
         )
-        with pytest.raises(AttributeError, match=r"callable \.spec\.fn"):
+        with pytest.raises(AttributeError, match="neither a Node nor a callable"):
             loads(payload)
 
         class _ExplodingHolder:
@@ -374,21 +379,11 @@ def test_node_serialization_adversarial_identity_and_broken_ref_deserialization(
 
 
 def test_structure_hash_sensitivity_and_metadata_invariance() -> None:
-    @node(id="same", name="n1")
-    def f1(x: int) -> int:
+    def _base(x: int) -> int:
         return x
 
-    @node(id="same", name="n2")
-    def f2(x: int) -> int:
-        return x
-
-    @node(id="a,b", name="c")
-    def n_ab_c(x: int) -> int:
-        return x
-
-    @node(id="a", name="b,c")
-    def n_a_bc(x: int) -> int:
-        return x
+    f1 = node(_base, name="n1")
+    f2 = node(_base, name="n2")
 
     @node
     def s_a(x: int) -> int:
@@ -406,14 +401,16 @@ def test_structure_hash_sensitivity_and_metadata_invariance() -> None:
     assert structure_hash(
         f1.with_fallback(wf.default_fallback_zero).with_fallback(None)
     ) == structure_hash(f1)
-    tuned = node(
-        id="same", name="n1", retry=3, timeout=5.0, tags="gpu", metadata={"k": 1}
-    )(f1.fn)
-    assert structure_hash(f1) == structure_hash(tuned)
+    assert structure_hash(node(_base, name="n1", metadata={"k": 1})) == structure_hash(
+        f1
+    )
+    assert structure_hash(node(_base, name="n1", tags="gpu")) != structure_hash(f1)
+    assert structure_hash(node(_base, name="n1", timeout=5.0)) != structure_hash(f1)
+    assert structure_hash(node(_base, name="n1", retry=3)) != structure_hash(f1)
     assert structure_hash(parallel(parallel(s_a), s_b)) != structure_hash(
         parallel(parallel(s_a, s_b))
     )
-    assert structure_hash(n_ab_c) != structure_hash(n_a_bc)
+    assert structure_hash(s_a) != structure_hash(s_b)
 
     class EnumA(Enum):
         OK = "ok"
@@ -474,3 +471,27 @@ print(json.dumps({
     assert outputs[0] == outputs[1] == outputs[2] == outputs[3]
     assert "0x" not in outputs[0]["err"]
     assert "Mode.SLOW" in outputs[0]["err"]
+
+
+def test_resolve_node_ref_and_node_spec_ref_property() -> None:
+    from streamlet.executors import resolve_node_ref as exec_resolve
+    from streamlet.spec import resolve_node_ref as spec_resolve
+
+    assert exec_resolve is spec_resolve
+    assert wf.double_value.spec.ref == ("tests._worker_fixtures", "double_value")
+    assert spec_resolve("tests._worker_fixtures", "double_value") is wf.double_value.fn
+
+    plain_node = node(wf.default_fallback_zero)
+    assert plain_node.spec.ref == ("tests._worker_fixtures", "default_fallback_zero")
+    assert (
+        spec_resolve("tests._worker_fixtures", "default_fallback_zero")
+        is wf.default_fallback_zero
+    )
+
+    local_node = node(lambda x: x + 1)
+    assert local_node.spec.ref is None
+
+    with pytest.raises(FlowDefinitionError):
+        spec_resolve("", "double_value")
+    with pytest.raises(FlowDefinitionError):
+        spec_resolve("tests._worker_fixtures", "  ")

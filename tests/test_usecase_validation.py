@@ -48,13 +48,14 @@ else:
 
 from streamlet import Flow, Node, RetryPolicy, Runtime, current_context, node
 from streamlet.exceptions import InputValidationError, OutputValidationError
-from streamlet.plugins import NodeCall, dumps, loads
+from streamlet.plugins import NodeCall
+from streamlet.plugins.validation import PydanticValidationMiddleware
 from streamlet.plugins.validation import (
-    PydanticValidationMiddleware,
-    clear_validation_cache,
-    get_type_adapter,
-    validate_value,
+    _clear_validation_cache as clear_validation_cache,
 )
+from streamlet.plugins.validation import _get_validator as get_type_adapter
+from streamlet.plugins.validation import _validate_value as validate_value
+from streamlet.serializers import dumps, loads
 from streamlet.spec import NodeSpec
 from tests.conftest import ItemModel, ScoreModel
 
@@ -807,7 +808,7 @@ def test_unresolvable_warning_cache_is_bounded_and_thread_safe() -> None:
 
         _fn.__name__ = label
         _fn.__annotations__ = {"x": ForwardRef(f"Missing_{label}")}
-        spec = NodeSpec(id=f"m.{label}", name=label, fn=_fn, is_async=False)
+        spec = NodeSpec(name=label, fn=_fn, is_async=False)
         return NodeCall("r", "f", f"/@{label}", spec, args=("opaque",))
 
     mw = PydanticValidationMiddleware()
@@ -1604,3 +1605,27 @@ def test_recursive_and_mutual_lazy_iterators_wrap_inner_errors_without_retry() -
     with pytest.raises(OutputValidationError) as mut_out_err:
         next(lvl2_it)
     assert mut_out_err.value.node_name == "produce_mutual"
+
+
+def test_import_streamlet_does_not_eagerly_build_type_adapter() -> None:
+    import subprocess
+
+    probe = (
+        "import pydantic\n"
+        "calls = []\n"
+        "orig = pydantic.TypeAdapter\n"
+        "def tracked(*a, **kw):\n"
+        "    calls.append(a)\n"
+        "    return orig(*a, **kw)\n"
+        "pydantic.TypeAdapter = tracked\n"
+        "import streamlet\n"
+        "import streamlet.plugins.validation\n"
+        "assert calls == [], f'Eager TypeAdapter built on import: {calls!r}'\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-W", "error", "-c", probe],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr

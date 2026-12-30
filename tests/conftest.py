@@ -11,7 +11,7 @@ import pytest
 from pydantic import BaseModel
 
 from streamlet.plugins import NodeCall
-from streamlet.plugins.validation import clear_validation_cache
+from streamlet.plugins.validation import _clear_validation_cache
 
 
 def _load_exc_group(name: str) -> type[Any]:
@@ -62,4 +62,4 @@ class TaggedFuncExecutor:
 
 @pytest.fixture(autouse=True)
 def _reset_pydantic_cache() -> None:
-    clear_validation_cache()
+    _clear_validation_cache()

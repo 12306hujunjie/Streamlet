@@ -50,10 +50,9 @@ from streamlet.plugins import (
     NodeCall,
     NodeContext,
     TimeoutMiddleware,
-    dumps,
-    loads,
 )
 from streamlet.runtime import default_middlewares
+from streamlet.serializers import dumps, loads
 from tests.conftest import ExcGroup
 
 
@@ -66,7 +65,7 @@ def test_exception_hierarchy_and_retryable_defaults() -> None:
     assert RoutingError("rt").retryable is False
     assert RoutingError("rt", node_path="/s1/$route").node_path == "/s1/$route"
     assert isinstance(RoutingError("rt"), StreamletError)
-    assert NodeTimeoutError("t", timeout_seconds=1.5).retryable is True
+    assert NodeTimeoutError("t", timeout=1.5).retryable is True
     assert isinstance(NodeTimeoutError("t"), TimeoutError)
     assert RetryExhaustedError("r").retryable is False
     assert UnexpectedAwaitableError("s").retryable is False
@@ -603,11 +602,11 @@ async def test_timeout_attribution_node_and_middleware_override() -> None:
 
     class CapTimeoutMW:
         async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
-            return await call_next(replace(call, timeout_seconds=0.2))
+            return await call_next(replace(call, timeout=0.2))
 
     class InspectMW:
         async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
-            seen_timeouts.append(call.timeout_seconds)
+            seen_timeouts.append(call.timeout)
             return await call_next(call)
 
     @node(timeout=10.0, retry=RetryPolicy(max_attempts=3, delay_seconds=0.0))
@@ -634,12 +633,12 @@ async def test_timeout_attribution_node_and_middleware_override() -> None:
 
     with pytest.raises(NodeTimeoutError) as nt_exc:
         await Runtime().arun(short_node)
-    assert nt_exc.value.timeout_seconds == 0.02
+    assert nt_exc.value.timeout == 0.02
     assert nt_exc.value.node_name == "short_node"
 
     class ShortInjectMW:
         async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
-            return await call_next(replace(call, timeout_seconds=0.02))
+            return await call_next(replace(call, timeout=0.02))
 
     @node
     async def unconfigured_slow() -> str:

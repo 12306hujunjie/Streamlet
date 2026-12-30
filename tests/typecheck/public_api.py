@@ -27,8 +27,15 @@ from streamlet import (
     route,
 )
 from streamlet.compiler import CompiledFlow, PipeMode, compile_flow
-from streamlet.exceptions import RetryExhaustedError
-from streamlet.executors import LocalExecutor, NodeExecutor
+from streamlet.exceptions import NodeTimeoutError, RetryExhaustedError
+from streamlet.executors import (
+    LocalExecutor,
+    NodeCall,
+    NodeExecutor,
+    resolve_node_ref,
+    run_node_callable,
+    run_node_callable_sync,
+)
 from streamlet.nodes import (
     AnyNode,
     Each,
@@ -39,14 +46,11 @@ from streamlet.nodes import (
     walk_nodes,
 )
 from streamlet.plugins import (
-    EMPTY_MAPPING,
-    NO_PIPE,
     CheckpointMiddleware,
     FallbackMiddleware,
     LoggingMiddleware,
     Middleware,
     NextCall,
-    NodeCall,
     NodeState,
     NodeStatus,
     PydanticValidationMiddleware,
@@ -63,6 +67,7 @@ from streamlet.serializers import (
     dumps,
     loads,
 )
+from streamlet.spec import EMPTY_MAPPING, NodePath, NodeSpec
 from streamlet.storage import MemoryStore, StateStore
 
 
@@ -175,7 +180,11 @@ async def check_flow_inference() -> None:
         return to_str
 
     dynamic_flag: bool = False
-    n_call_sync: Node[[int], int] = node(raw_sync, name="s", id="custom.s")
+    n_call_sync: Node[[int], int] = node(raw_sync, name="s")
+    assert_type(n_call_sync.tags, frozenset[str])
+    assert_type(n_call_sync.retry, RetryPolicy | None)
+    assert_type(n_call_sync.timeout, float | None)
+    assert_type(n_call_sync.spec.ref, tuple[str, str] | None)
     n_call_async: Node[[int], str] = node(raw_async, name="a")
     n_call_sub: Node[[int], str] = node(raw_sub, name="sub")
     n_call_fb: Node[[int], int | str] = node(raw_sync, fallback=_sync_fb_err)
@@ -211,8 +220,9 @@ async def check_flow_inference() -> None:
     assert_type(f_seq.run_with(args=(1,)), str)
     assert_type(await f_seq.arun_with(args=(1,)), str)
 
-    rt = Runtime(validate=None, store=MemoryStore())
+    rt = Runtime(validate=None, store=MemoryStore(), serializer=JsonSerializer())
     assert_type(rt.store, StateStore | None)
+    assert_type(rt.serializer, Serializer | None)
     assert_type(rt.run(inc, 1), int)
     assert_type(await rt.arun(inc, 1), int)
     assert_type(rt.run(f_seq, 1), str)
@@ -220,10 +230,13 @@ async def check_flow_inference() -> None:
     assert_type(rt.run_with(f_seq, args=(1,)), str)
     assert_type(await rt.arun_with(inc, args=(1,)), int)
     assert_type(rt.run(log_discard, 1), None)
-    assert_type(rt.override(default_executor=None, store=None), Runtime)
+    assert_type(
+        rt.override(default_executor=None, store=None, serializer=None), Runtime
+    )
 
     c: CompiledFlow = f_seq.compile()
     assert_type(c, CompiledFlow)
+    assert_type(c.node_specs, Mapping[NodePath, NodeSpec])
     compiled = compile_flow(f_seq)
     assert_type(compiled, CompiledFlow)
     assert_type(compiled.root, Flow[Any])
@@ -296,14 +309,21 @@ async def check_combinator_and_state_inference() -> None:
     f_route_map = to_str >> {"a": inc, "b": inc}
     assert_type(f_route_map, Flow[int])
 
-    _ = NO_PIPE
     err_rec = ErrorRecord.from_exception(ValueError("x"))
     assert_type(err_rec, ErrorRecord)
+    assert_type(err_rec.to_dict(), dict[str, Any])
+    assert_type(ErrorRecord.from_dict(err_rec.to_dict()), ErrorRecord)
     assert_type(err_rec.attempts, int)
     assert_type(err_rec.exception, BaseException | None)
     assert_type(current_context().node.remaining_timeout(), float | None)
     assert_type(current_context().node.is_cancelled(), bool)
     assert_type(current_context().node.last_error, ErrorRecord | None)
+
+    timeout_err = NodeTimeoutError("t", timeout=1.0)
+    assert_type(timeout_err.timeout, float | None)
+    _ = resolve_node_ref
+    _ = run_node_callable
+    _ = run_node_callable_sync
 
     state = current_context().state
     assert_type(state, RunState)
@@ -423,14 +443,23 @@ async def check_storage_serializers_and_stateful_plugins() -> None:
     checkpoint = CheckpointMiddleware(custom_store)
     mw_tracker: Middleware = tracker
     mw_checkpoint: Middleware = checkpoint
-    assert_type(tracker.store, StateStore)
-    assert_type(checkpoint.store, StateStore)
+    assert_type(tracker.store, StateStore | None)
+    assert_type(checkpoint.store, StateStore | None)
     states = await tracker.get_run("r1")
     assert_type(states, Mapping[str, NodeState])
+    states_explicit = await tracker.get_run("r1", store=custom_store)
+    assert_type(states_explicit, Mapping[str, NodeState])
+    sample_state = NodeState(
+        run_id="r1", node_path="/@inc", node_name="inc", status="succeeded", attempt=1
+    )
+    assert_type(sample_state.to_dict(), dict[str, Any])
+    assert_type(NodeState.from_dict(sample_state.to_dict()), NodeState)
     status: NodeStatus = "succeeded"
     assert_type(status, NodeStatus)
     await tracker.clear_run("r1")
+    await tracker.clear_run("r1", store=custom_store)
     await checkpoint.clear_run("r1")
+    await checkpoint.clear_run("r1", store=custom_store)
     del mw_tracker, mw_checkpoint
 
 
@@ -449,6 +478,7 @@ def check_plugin_conformance() -> None:
         executors=(exec_, exec_gpu),
         middlewares=default_middlewares(before_retry=[log_mw, mw]),
         store=MemoryStore(),
+        serializer=CloudPickleSerializer(),
     )
     runner: FlowRunner = local
     wrapped: FlowRunner = _WrappedRunner(local)
@@ -476,3 +506,4 @@ def check_negative_type_guards() -> None:
     RetryPolicy(max_duration=1.0)  # type: ignore[call-arg]
     ErrorRecord.from_exception(ValueError("x"), _seen=frozenset())  # type: ignore[call-arg]
     inc.run("bad")  # type: ignore[arg-type]
+    node(id="legacy")  # type: ignore[call-overload]

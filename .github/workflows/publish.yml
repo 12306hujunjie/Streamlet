@@ -84,7 +84,7 @@ jobs:
           import streamlet
           from streamlet import ErrorRecord, RunState, Runtime, current_context, each, loop, node, parallel, route
           assert len(streamlet.__all__) == 17
-          assert Runtime().run(node(lambda x: x + 1, id="wheel.inc"), 41) == 42
+          assert Runtime().run(node(lambda x: x + 1, name="wheel_inc"), 41) == 42
           print(streamlet.__version__)
           '
 

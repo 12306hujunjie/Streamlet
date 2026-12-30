@@ -39,7 +39,7 @@ import streamlet.plugins as plugins_mod
 import streamlet.plugins.checkpoint as plugins_checkpoint_mod
 import streamlet.plugins.fallback as plugins_fallback_mod
 import streamlet.plugins.logging as plugins_logging_mod
-import streamlet.plugins.protocols as plugins_protocols_mod
+import streamlet.plugins.protocol as plugins_protocol_mod
 import streamlet.plugins.retry as plugins_retry_mod
 import streamlet.plugins.timeout as plugins_timeout_mod
 import streamlet.plugins.tracker as plugins_tracker_mod
@@ -95,7 +95,6 @@ def test_public_nodes_deep_freezing_tuple_normalization_and_walk() -> None:
         "buf": bytearray(b"hi"),
     }
     spec = NodeSpec(
-        id="m.test",
         name="m",
         fn=wf.double_value.fn,
         is_async=False,
@@ -121,7 +120,7 @@ def test_public_nodes_deep_freezing_tuple_normalization_and_walk() -> None:
     assert isinstance(leaf, Flow)
     assert leaf.fallback is wf.default_fallback_zero
     renamed = leaf.with_name("m_renamed")
-    assert renamed.name == "m_renamed" and renamed.id == leaf.id
+    assert renamed.name == "m_renamed" and renamed.fn is leaf.fn
     cleared = leaf.with_fallback(None)
     assert cleared.fallback is None
 
@@ -152,37 +151,35 @@ def test_public_nodes_deep_freezing_tuple_normalization_and_walk() -> None:
 
 
 def test_public_nodes_and_plugins_construction_boundary_guards() -> None:
-    spec = NodeSpec(id="m.ok", name="m", fn=lambda x: x, is_async=False)
+    spec = NodeSpec(name="m", fn=lambda x: x, is_async=False)
     leaf: Node[Any, Any] = Node(spec)
     with pytest.raises(FlowDefinitionError):
-        NodeSpec(id=" ", name="a", fn=lambda: 1, is_async=False)
+        NodeSpec(name=" ", fn=lambda: 1, is_async=False)
     with pytest.raises(FlowDefinitionError):
-        NodeSpec(id=123, name="a", fn=lambda: 1, is_async=False)  # type: ignore[arg-type]
-    with pytest.raises(FlowDefinitionError):
-        NodeSpec(id="a", name=" ", fn=lambda: 1, is_async=False)
+        NodeSpec(name=123, fn=lambda: 1, is_async=False)  # type: ignore[arg-type]
     with pytest.raises(FlowDefinitionError, match="must be callable") as ns_exc:
-        NodeSpec(id="bad.fn", name="bad_node", fn=None, is_async=False)  # type: ignore[arg-type]
+        NodeSpec(name="bad_node", fn=None, is_async=False)  # type: ignore[arg-type]
     assert ns_exc.value.node_name == "bad_node"
     with pytest.raises(TypeError, match="each tag must be a str"):
-        NodeSpec(
-            id="t1", name="t1", fn=lambda: 1, is_async=False, tags=frozenset({123})
-        )  # type: ignore[arg-type]
+        NodeSpec(name="t1", fn=lambda: 1, is_async=False, tags=frozenset({123}))  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="tag cannot be empty"):
-        NodeSpec(id="t2", name="t2", fn=lambda: 1, is_async=False, tags=frozenset({""}))
+        NodeSpec(name="t2", fn=lambda: 1, is_async=False, tags=frozenset({""}))
+    with pytest.raises(FlowDefinitionError, match="wildcard"):
+        NodeSpec(name="t_wild", fn=lambda: 1, is_async=False, tags=frozenset({"*"}))
+    with pytest.raises(FlowDefinitionError, match="wildcard"):
+        node(lambda: 1, tags={"remote", "*"})
     with pytest.raises(TypeError):
-        NodeSpec(id="t3", name="t3", fn=lambda: 1, is_async=False, tags=b"gpu")  # type: ignore[arg-type]
+        NodeSpec(name="t3", fn=lambda: 1, is_async=False, tags=b"gpu")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="NodeSpec retry must be RetryPolicy or None"):
-        NodeSpec(id="r1", name="r1", fn=lambda: 1, is_async=False, retry=3)  # type: ignore[arg-type]
+        NodeSpec(name="r1", fn=lambda: 1, is_async=False, retry=3)  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="is_async must be a bool"):
-        NodeSpec(id="b1", name="b1", fn=lambda: 1, is_async="false")  # type: ignore[arg-type]
+        NodeSpec(name="b1", fn=lambda: 1, is_async="false")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="discard_output must be a bool"):
-        NodeSpec(
-            id="b2", name="b2", fn=lambda: 1, is_async=False, discard_output="false"
-        )  # type: ignore[arg-type]
+        NodeSpec(name="b2", fn=lambda: 1, is_async=False, discard_output="false")  # type: ignore[arg-type]
 
     for bad_map in ([1, 2], [], 123, "abc"):
         with pytest.raises(TypeError, match="Expected a Mapping"):
-            NodeSpec(id="m", name="m", fn=lambda: 1, is_async=False, metadata=bad_map)  # type: ignore[arg-type]
+            NodeSpec(name="m", fn=lambda: 1, is_async=False, metadata=bad_map)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="Expected a Mapping"):
             FlowContext("r", "f", NodeContext("/@n"), metadata=bad_map)  # type: ignore[arg-type]
 
@@ -201,7 +198,7 @@ def test_public_nodes_and_plugins_construction_boundary_guards() -> None:
     with pytest.raises(FlowDefinitionError, match="not a Flow/Node"):
         leaf.with_fallback(leaf)  # type: ignore[call-overload]
     with pytest.raises(FlowDefinitionError) as comp_exc:
-        compile_flow(Node(NodeSpec("b.int", "int", int, False)))
+        compile_flow(Node(NodeSpec("int", int, False)))
     assert comp_exc.value.node_name == "int"
 
 
@@ -255,7 +252,7 @@ def test_public_route_scalar_keys_validation_hashing_and_dispatch() -> None:
         W = 2
 
     def _emit_label(label: str) -> Node[[], str]:
-        @node(id=f"route.emit.{label}", name=f"emit_{label}")
+        @node(name=f"emit_{label}")
         def _leaf() -> str:
             return label
 
@@ -370,8 +367,15 @@ def test_top_level_exports_exact_17() -> None:
 def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
     assert len(exceptions_mod.__all__) == 10
     assert "ErrorRecord" in exceptions_mod.__all__
-    assert len(spec_mod.__all__) == 4
-    assert len(nodes_mod.__all__) == 23
+    assert spec_mod.__all__ == [
+        "EMPTY_MAPPING",
+        "NodePath",
+        "NodeSpec",
+        "RetryPolicy",
+        "resolve_node_ref",
+    ]
+    assert len(nodes_mod.__all__) == 22
+    assert "EMPTY_MAPPING" not in nodes_mod.__all__
     assert len(nodes_mod.NODE_TYPES) == 6
     for internal_sym in ("EvalContext", "RunSession", "register_hooks"):
         assert internal_sym not in nodes_mod.__all__
@@ -387,24 +391,37 @@ def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
     assert serializers_protocol_mod.__all__ == ["Serializer"]
     assert serializers_cloudpickle_mod.__all__ == ["CloudPickleSerializer"]
     assert serializers_json_mod.__all__ == ["JsonSerializer"]
-    assert plugins_mod.dumps is serializers_mod.dumps
-    assert plugins_mod.loads is serializers_mod.loads
-    assert executors_mod.__all__ == ["LocalExecutor", "NodeExecutor"]
+    assert executors_mod.__all__ == [
+        "LocalExecutor",
+        "NodeCall",
+        "NodeExecutor",
+        "resolve_node_ref",
+        "run_node_callable",
+        "run_node_callable_sync",
+    ]
     assert executors_protocol_mod.__all__ == ["NodeExecutor"]
     assert executors_local_mod.__all__ == ["LocalExecutor"]
-    assert plugins_mod.NodeExecutor is executors_mod.NodeExecutor
-    assert plugins_protocols_mod.NodeExecutor is executors_mod.NodeExecutor
     assert storage_mod.__all__ == ["MemoryStore", "StateStore"]
     assert storage_protocol_mod.__all__ == ["StateStore"]
     assert storage_memory_mod.__all__ == ["MemoryStore"]
-    assert len(plugins_mod.__all__) == 25
+    assert len(plugins_mod.__all__) == 19
     assert "FallbackMiddleware" in plugins_mod.__all__
     assert "RunState" in plugins_mod.__all__
-    assert "Result" not in plugins_mod.__all__
-    assert "FlowRunner" not in plugins_mod.__all__
-    assert len(plugins_protocols_mod.__all__) == 4
+    for removed in (
+        "dumps",
+        "loads",
+        "NodeExecutor",
+        "NO_PIPE",
+        "ErrorRecord",
+        "EMPTY_MAPPING",
+        "Result",
+        "FlowRunner",
+    ):
+        assert removed not in plugins_mod.__all__
+        assert not hasattr(plugins_mod, removed)
+    assert plugins_protocol_mod.__all__ == ["Middleware"]
     assert plugins_fallback_mod.__all__ == ["FallbackMiddleware"]
-    assert len(plugins_validation_mod.__all__) == 4
+    assert plugins_validation_mod.__all__ == ["PydanticValidationMiddleware"]
     assert plugins_timeout_mod.__all__ == ["TimeoutMiddleware"]
     assert plugins_retry_mod.__all__ == ["RetryMiddleware"]
     assert plugins_logging_mod.__all__ == ["LoggingMiddleware"]
@@ -419,6 +436,8 @@ def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
     assert runners_local_mod.__all__ == ["LocalRunner"]
     assert runtime_mod.__all__ == ["Runtime", "current_runtime", "default_middlewares"]
 
+
+def test_runtime_signature_node_slots_and_node_call_helpers() -> None:
     expected_rt_kw = [
         "concurrency",
         "resources",
@@ -428,6 +447,7 @@ def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
         "default_executor",
         "strict_tags",
         "store",
+        "serializer",
     ]
     assert list(inspect.signature(Runtime.__init__).parameters)[2:] == expected_rt_kw
     assert list(inspect.signature(Runtime.override).parameters)[2:] == expected_rt_kw
@@ -455,7 +475,7 @@ def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
         "/@id",
         identity.spec,
         args=(1,),
-        timeout_seconds=3.5,
+        timeout=3.5,
         cancel_event=ev,
     )
     assert timed_call.remaining_timeout() == 3.5
@@ -468,7 +488,7 @@ def test_weak_flow_cache_zero_gc_leak_and_bounds_size() -> None:
     rt = Runtime()
 
     def _run_self_capturing_rec(idx: int) -> weakref.ref[Flow[Any]]:
-        @node(id=f"test.rec_{idx}")
+        @node(name=f"rec_{idx}")
         def rec(n: int) -> Any:
             if n <= 0:
                 return 0
@@ -480,11 +500,11 @@ def test_weak_flow_cache_zero_gc_leak_and_bounds_size() -> None:
     def _run_root_capturing_seq(idx: int) -> weakref.ref[Flow[Any]]:
         holder: list[Flow[Any]] = []
 
-        @node(id=f"test.cap_head_{idx}")
+        @node(name=f"cap_head_{idx}")
         def head(x: int) -> int:
             return x + 1
 
-        @node(id=f"test.cap_tail_{idx}")
+        @node(name=f"cap_tail_{idx}")
         def tail(x: int) -> int:
             return x + len(holder)
 
@@ -676,7 +696,7 @@ def test_architecture_42_file_dag_layers_dip_and_purity() -> None:
         "streamlet.executors.protocol": (5, 0),
         "streamlet.executors.local": (5, 0),
         "streamlet.executors": (5, 1),
-        "streamlet.plugins.protocols": (6, 0),
+        "streamlet.plugins.protocol": (6, 0),
         "streamlet.plugins.fallback": (6, 0),
         "streamlet.plugins.validation": (6, 0),
         "streamlet.plugins.timeout": (6, 0),
@@ -718,11 +738,18 @@ def test_architecture_42_file_dag_layers_dip_and_purity() -> None:
         "streamlet.plugins.checkpoint",
         "streamlet.storage",
         "streamlet.storage.memory",
+        "streamlet.serializers",
+        "streamlet.serializers.cloudpickle",
+        "streamlet.serializers.json",
     }
     assert deps_by_mod["streamlet.runners.local"].isdisjoint(forbidden_local_deps)
     assert "streamlet.storage.protocol" in deps_by_mod["streamlet.runners.local"]
-    assert "streamlet.storage" in deps_by_mod["streamlet.plugins.tracker"]
-    assert "streamlet.storage" in deps_by_mod["streamlet.plugins.checkpoint"]
+    assert "streamlet.serializers.protocol" in deps_by_mod["streamlet.runners.local"]
+    assert "streamlet.plugins.protocol" in deps_by_mod["streamlet.runners.local"]
+    assert "streamlet.storage.protocol" in deps_by_mod["streamlet.plugins.tracker"]
+    assert "streamlet.storage.protocol" in deps_by_mod["streamlet.plugins.checkpoint"]
+    assert "streamlet.storage.memory" not in deps_by_mod["streamlet.plugins.tracker"]
+    assert "streamlet.storage.memory" not in deps_by_mod["streamlet.plugins.checkpoint"]
 
 
 def test_all_42_modules_cold_import_cleanly() -> None:
@@ -794,3 +821,54 @@ def test_frozen_map_metadata_still_recursively_freezes_nested_dicts() -> None:
     nested_inner["x"] = 999
     assert inspect_meta.spec.metadata["a"]["x"] == 1
     assert captured[0]["a"]["x"] == 1
+
+
+def test_five_extension_packages_protocol_symmetry_and_subflow_cache_reuse() -> None:
+    pkg_dir = Path(__file__).resolve().parents[1] / "src" / "streamlet"
+    for ext_pkg in ("serializers", "storage", "executors", "plugins", "runners"):
+        assert (pkg_dir / ext_pkg / "protocol.py").is_file()
+        assert not (pkg_dir / ext_pkg / "protocols.py").exists()
+
+    @node
+    def leaf_work() -> int:
+        return 7
+
+    cached_subflow = leaf_work >> node(lambda x: x * 2, name="double")
+    precompiled = cached_subflow.compile()
+
+    @node
+    def return_cached() -> Flow[int]:
+        return cached_subflow
+
+    rt = Runtime()
+    assert rt.run(return_cached) == 14
+    assert rt.run(return_cached) == 14
+    assert cached_subflow.compile().pipe_modes is precompiled.pipe_modes
+
+    probe = (
+        "import streamlet.compiler as c\n"
+        "from streamlet import Flow, Runtime, node\n"
+        "orig = c._compile_plan\n"
+        "roots = []\n"
+        "def counted(root):\n"
+        "    roots.append(root)\n"
+        "    return orig(root)\n"
+        "c._compile_plan = counted\n"
+        "@node\n"
+        "def step() -> int:\n"
+        "    return 5\n"
+        "sub = step >> node(lambda x: x + 1, name='inc')\n"
+        "@node\n"
+        "def dispatch() -> Flow[int]:\n"
+        "    return sub\n"
+        "rt = Runtime()\n"
+        "assert [rt.run(dispatch) for _ in range(4)] == [6, 6, 6, 6]\n"
+        "assert roots.count(sub) == 1, f'Expected 1 compile, got {roots.count(sub)}'\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-W", "error", "-c", probe],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr

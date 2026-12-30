@@ -70,7 +70,8 @@ jobs:
             parallel,
             route,
         )
-        from streamlet.plugins import FallbackMiddleware, dumps, loads
+        from streamlet.plugins import FallbackMiddleware
+        from streamlet.serializers import dumps, loads
 
         pyproject_text = Path("pyproject.toml").read_text(encoding="utf-8")
         match = re.search(r"(?m)^version\s*=\s*\"([^\"]+)\"", pyproject_text)
@@ -107,7 +108,7 @@ jobs:
             "streamlet.executors.protocol",
             "streamlet.executors.local",
             "streamlet.plugins",
-            "streamlet.plugins.protocols",
+            "streamlet.plugins.protocol",
             "streamlet.plugins.fallback",
             "streamlet.plugins.validation",
             "streamlet.plugins.timeout",
@@ -128,12 +129,12 @@ jobs:
         import streamlet.serializers as _serializers
         import streamlet.storage as _storage
         from streamlet.runtime import default_middlewares
-        assert len(_nodes.__all__) == 23
+        assert len(_nodes.__all__) == 22
         assert len(_nodes.NODE_TYPES) == 6
         assert len(_serializers.__all__) == 5
-        assert len(_executors.__all__) == 2
+        assert len(_executors.__all__) == 6
         assert len(_storage.__all__) == 2
-        assert len(_plugins.__all__) == 25
+        assert len(_plugins.__all__) == 19
         assert len(_runners.__all__) == 2
         mws = default_middlewares()
         assert isinstance(mws[0], FallbackMiddleware)
@@ -190,7 +191,7 @@ jobs:
             {"high": fmt_high},
             default=fmt_low,
         )
-        flow = parallel(routed, each(node(lambda v: int(v) * 2, id="smoke.dbl")))
+        flow = parallel(routed, each(node(lambda v: int(v) * 2, name="smoke_dbl")))
         compiled = flow.compile()
         assert isinstance(compiled.node_specs, FrozenMap)
         restored = loads(dumps(compiled))
@@ -199,19 +200,19 @@ jobs:
         rt = Runtime(resources={"bias": 0}).override(resources={"bias": 1})
         assert rt.run_with(routed, args=("4",), run_id="smoke-1") == "H:5"
         assert attempts == 2
-        assert rt.run(each(node(lambda v: int(v) * 2, id="smoke.dbl2")), [2, 3]) == [4, 6]
-        assert rt.run(loop(node(lambda n: n + 1, id="smoke.inc"), max_steps=3), 1) == 4
+        assert rt.run(each(node(lambda v: int(v) * 2, name="smoke_dbl2")), [2, 3]) == [4, 6]
+        assert rt.run(loop(node(lambda n: n + 1, name="smoke_inc"), max_steps=3), 1) == 4
 
         bad_in = extract.with_fallback(lambda err: err.matches(InputValidationError)).run("not-a-score")
         assert bad_in is True
         fail_node = node(
             lambda: (_ for _ in ()).throw(ValueError("x")),
-            id="smoke.fail",
+            name="smoke_fail",
             fallback=recover_err,
         )
         assert fail_node.run() == "builtins.ValueError:1"
         try:
-            route({"only": node(lambda: "ok", id="smoke.ok")}).run("other")
+            route({"only": node(lambda: "ok", name="smoke_ok")}).run("other")
         except RoutingError:
             pass
         else:

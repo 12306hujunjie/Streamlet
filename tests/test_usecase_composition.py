@@ -34,12 +34,12 @@ from streamlet.exceptions import (
     RoutingError,
     UnexpectedAwaitableError,
 )
-from streamlet.plugins import dumps, loads
+from streamlet.serializers import dumps, loads
 from tests import _worker_fixtures as wf
 
 
 def _emit_label(label: str) -> Node[[], str]:
-    @node(id=f"comp.emit.{label}", name=f"emit_{label}")
+    @node(name=f"emit_{label}")
     def _leaf() -> str:
         return label
 
@@ -52,7 +52,6 @@ def test_node_decorator_supports_sync_async_callable_and_staticmethod() -> None:
         return x + 1
 
     @node(
-        id="custom.async",
         name="async_step",
         tags=["io"],
         retry=2,
@@ -70,12 +69,16 @@ def test_node_decorator_supports_sync_async_callable_and_staticmethod() -> None:
 
     async_obj = node(AsyncCallable())
     assert async_obj.spec.is_async is True
-    assert sync_fn.id.endswith(".sync_fn") and sync_fn.name == "sync_fn"
-    assert async_fn.id == "custom.async" and async_fn.name == "async_step"
+    assert sync_fn.name == "sync_fn" and sync_fn.tags == frozenset()
+    assert sync_fn.retry is None and sync_fn.timeout is None
+    assert async_fn.name == "async_step" and async_fn.tags == frozenset({"io"})
+    assert async_fn.retry == RetryPolicy(max_attempts=2) and async_fn.timeout == 5.0
     assert (sync_fn >> async_fn >> async_obj).run(3) == 18
     assert sync_fn.run(3) == 4
     assert sync_fn == sync_fn and (sync_fn == 123) is False
-    assert "Node(" in repr(sync_fn) and "Flow(" in repr(sync_fn >> async_fn)
+    assert repr(sync_fn) == "Node('sync_fn')"
+    assert repr(async_fn) == "Node('async_step')"
+    assert "Flow(" in repr(sync_fn >> async_fn)
 
     sm_sync = node(staticmethod(sync_fn.fn))
     assert sm_sync.spec.is_async is False and sm_sync.run(4) == 5
@@ -660,19 +663,29 @@ def test_compiler_static_wiring_guards_and_compiled_metadata() -> None:
     with pytest.raises(FlowDefinitionError, match=r"each\(\) requires"):
         loop([one_arg, ...] >> void_step, max_steps=2).compile()
 
-    @node(id="same.id", name="a")
-    def d1(x: int) -> int:
-        return x
+    def _make_adder(delta: int, *, label: str | None = None) -> Node[[int], int]:
+        @node(name=label)
+        def _add(x: int) -> int:
+            return x + delta
 
-    @node(id="same.id", name="b")
-    def d2(x: int) -> int:
-        return x
+        return _add
 
-    assert (d1 >> d1).compile()
-    assert (d1.with_name("s1") >> d1.with_name("s2")).compile()
-    assert (d1 >> d1.with_fallback(lambda: 0)).compile()
-    with pytest.raises(FlowDefinitionError, match="pass explicit id= to @node"):
-        (d1 >> d2).compile()
+    a1, a2 = _make_adder(1), _make_adder(2)
+    same_name_flow = a1 >> a2
+    compiled_closures = same_name_flow.compile()
+    assert set(compiled_closures.node_specs) == {("s0", "@_add"), ("s1", "@_add")}
+    assert compiled_closures.node_specs[("s0", "@_add")] is a1.spec
+    assert compiled_closures.node_specs[("s1", "@_add")] is a2.spec
+    assert same_name_flow.run(10) == 13
+
+    named_closures = _make_adder(3, label="plus3") >> _make_adder(4, label="plus4")
+    assert named_closures.run(10) == 17
+
+    reused_fb = a1.with_name("s1") >> a1.with_name("s2").with_fallback(lambda: 0)
+    compiled_reused = reused_fb.compile()
+    assert set(compiled_reused.node_specs) == {("s0", "@s1"), ("s1", "@s2")}
+    assert compiled_reused.node_specs[("s0", "@s1")].fallback is None
+    assert compiled_reused.node_specs[("s1", "@s2")].fallback is not None
 
 
 def test_newcomer_error_messages_and_runtime_guards() -> None:
@@ -802,8 +815,8 @@ def test_compact_flow_repr_all_6_nodes_and_exploding_route_key() -> None:
     assert a.format_expr() == "a"
     assert a_named.format_expr() == "step_a"
     assert a_fb.format_expr() == "a(fallback=...)"
-    assert "name='step_a'" in repr(a_named)
-    assert "fallback=..." in repr(a_fb)
+    assert repr(a_named) == "Node('step_a')"
+    assert repr(a_fb) == "Node('a', fallback=...)"
     assert repr(a >> b >> c) == "Flow(a >> b >> c)"
     assert repr(a_fb >> b) == "Flow(a(fallback=...) >> b)"
     assert repr(parallel(a, b)) == "Flow(parallel(a, b))"

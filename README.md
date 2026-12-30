@@ -274,7 +274,7 @@ assert dynamic_plan.run(True) == "sent:[SMS] done"
 
 ### 6. 运行时配置、覆盖、测试与自定义中间件
 
-用 `Runtime` 统一注入共享资源、存储后端（`store=`）、并发上限与中间件，用 `rt.override(...)` 派生不同环境配置，用 `with rt:` + `flow.run_with(...)`（或 `rt.run_with(...)`）传入 `run_id` 与 `metadata`；编写单元测试时，优先通过 `Runtime(resources=...)` 注入假依赖，如需无侵入替换已有节点（含远端/GPU 标签节点），可使用 [插件开发指南中的 `MockExecutor` 测试配方](docs/插件开发指南.md#4-实用插件配方业务流单元测试依赖注入与-mockexecutor)：
+用 `Runtime` 统一注入共享资源、存储后端（`store=`）、序列化器（`serializer=`）、并发上限与中间件，用 `rt.override(...)` 派生不同环境配置，用 `with rt:` + `flow.run_with(...)`（或 `rt.run_with(...)`）传入 `run_id` 与 `metadata`；编写单元测试时，优先通过 `Runtime(resources=...)` 注入假依赖，如需无侵入替换已有节点（含远端/GPU 标签节点），可使用 [插件开发指南中的 `MockExecutor` 测试配方](docs/插件开发指南.md#4-实用插件配方业务流单元测试依赖注入与-mockexecutor)：
 
 ```python
 from typing import Any

@@ -5,7 +5,8 @@ from __future__ import annotations
 from typing import Any
 
 from streamlet import ErrorRecord, Flow, Runtime, current_context, node
-from streamlet.plugins import NodeCall, dumps, loads, run_node_callable_sync
+from streamlet.executors import NodeCall, run_node_callable_sync
+from streamlet.serializers import dumps, loads
 
 
 def default_fallback_zero() -> int:
@@ -25,7 +26,7 @@ def double_value(x: int) -> int:
     return x * 2
 
 
-@node(id="custom.adder", name="adder", metadata={"tier": "worker"})
+@node(name="adder", metadata={"tier": "worker"})
 def add_numbers(a: int, b: int) -> int:
     return a + b
 

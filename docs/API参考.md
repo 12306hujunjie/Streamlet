@@ -78,7 +78,6 @@ def node(
     fn: Callable[P, R] | None = None,
     /,
     *,
-    id: str | None = None,
     name: str | None = None,
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
@@ -93,18 +92,17 @@ def node(
 
 | 参数 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `id` | `str \| None` | `"{module}.{qualname}"` | 节点唯一标识。若同一条流程出现两个不同函数但 `id` 相同的节点，编译时报 `FlowDefinitionError`（同一基础节点通过 `.with_name()` / `.with_fallback()` 派生复用时合法）。 |
-| `name` | `str \| None` | 函数名 / 类名 | 节点显示名，用于日志和执行路径（`node_path`）。 |
-| `tags` | `str \| Iterable[str] \| None` | `None` | 能力标签（如 `"gpu"`、`{"gpu", "cuda12"}`），用于把节点分派给匹配的自定义执行器。 |
+| `name` | `str \| None` | 函数名 / 类名 | 节点显示名，用于日志、执行路径（`node_path`）与 `Node.__repr__`。 |
+| `tags` | `str \| Iterable[str] \| None` | `None` | 具体能力标签（如 `"gpu"`、`{"gpu", "cuda12"}`），用于把节点分派给匹配的自定义执行器；节点标签禁止包含通配符 `"*"`（`"*"` 仅供 `NodeExecutor.tags` 使用）。 |
 | `retry` | `int \| RetryPolicy \| None` | `None` | 重试策略。传整数 `n` 等价于 `RetryPolicy(max_attempts=n)`；传 `RetryPolicy` 可细调退避、抖动、总预算与条件过滤。 |
-| `timeout` | `float \| None` | `None` | 单次尝试的超时秒数（正有限浮点数）；超时抛出 `NodeTimeoutError`。 |
+| `timeout` | `float \| None` | `None` | 单次尝试的超时秒数（正有限浮点数）；超时抛出 `NodeTimeoutError`（`.timeout` 字段一致）。 |
 | `discard_output` | `bool` | `False` | 设为 `True` 时照常执行函数并校验返回值，但不把返回值传给下游（若是流程最后一步则返回 `None`）。 |
 | `metadata` | `Mapping[str, Any] \| None` | `None` | 附着在节点上的只读自定义信息；内置约定 `metadata={"validate": False}` 可单独关闭该节点的 Pydantic 校验。 |
 | `fallback` | `Callable \| None` | `None` | 节点级兜底函数，支持 **0 参**（`def default() -> T`）或 **1 位置参**（`def recover(err: ErrorRecord) -> T`），同步与 `async def` 均支持；不可调用、生成器或需要 `>= 2` 必填位置参数时在定义期即抛 `FlowDefinitionError`。 |
 
 ### `Node` 常用属性与派生方法
 
-- **只读属性**：`fn_node.fn`（原始函数，单测时可直接调用）、`fn_node.id`、`fn_node.name`、`fn_node.discard_output`、`fn_node.metadata`、`fn_node.fallback`、`fn_node.spec`。
+- **只读属性**：`fn_node.fn`（原始函数，单测时可直接调用）、`fn_node.name`、`fn_node.tags`、`fn_node.retry`、`fn_node.timeout`、`fn_node.discard_output`、`fn_node.metadata`、`fn_node.fallback`、`fn_node.spec`（`fn_node.spec.ref` 暴露只读 `(module, qualname) | None` 函数定位）。
 - **`fn_node.with_name(name: str) -> Node[P, R]`**：返回更新了 `spec.name` 的新不可变 `Node`（校验非空字符串），便于在日志和 `node_path` 中区分同一节点的多次复用。
 - **`fn_node.with_fallback(fallback) -> Node[P, R | FbT]`**：返回更新了 `spec.fallback` 的新不可变 `Node`（传 `None` 清除兜底），保留完整 `mypy --strict` 类型推断。
 - **不支持直接装饰的对象**：`functools.partial`、已有的 `Flow` / `Node`、非可调用对象、无法获取签名的 C 内建函数（如 `int`/`range`/`getattr`）、生成器函数与异步生成器函数。
@@ -124,6 +122,7 @@ def node(
 | `.exception` | `BaseException \| None` | 进程内捕获的原始异常对象（跨进程序列化时自动剥离为 `None` 以确保 100% 可序列化）。 |
 | `.sub_errors` | `tuple[ErrorRecord, ...]` | 当原异常是 `ExceptionGroup` 时展开的所有子异常记录；普通异常为空元组 `()`。 |
 | `.matches(*exc_types)` | `(*type[BaseException]) -> bool` | 判断错误本身、父类链或全部 `sub_errors` 是否匹配指定异常类型。 |
+| `.to_dict()` / `ErrorRecord.from_dict(data)` | `() -> dict[str, Any]` / `(Mapping) -> ErrorRecord` | 纯 JSON 基础类型双向编解码（嵌套 `cause`/`sub_errors` 环安全），与 `JsonSerializer` 开箱兼容。 |
 
 ```python
 import anyio
@@ -440,6 +439,7 @@ class Runtime:
         default_executor: NodeExecutor | None = None,
         strict_tags: bool = False,
         store: StateStore | None = None,
+        serializer: Serializer | None = None,
     ) -> None: ...
 ```
 
@@ -449,13 +449,14 @@ class Runtime:
 | `resources` | `Mapping[str, Any] \| None` | `None` | 本地依赖注入字典，在节点内通过 `current_context().resource(key)` 读取。 |
 | `validate` | `bool \| None` | `None`（默认开启） | 是否启用默认 Pydantic 校验；不能与 `middlewares` 或 `runner` 同传。 |
 | `middlewares` | `Sequence[Middleware] \| None` | `None` | 自定义中间件列表；推荐用 `default_middlewares(before_retry=..., per_attempt=...)` 扩展。 |
-| `executors` | `Sequence[NodeExecutor]` | `()` | 按 `@node(tags=...)` 路由的自定义执行器列表。 |
+| `executors` | `Sequence[NodeExecutor]` | `()` | 按 `@node(tags=...)` 路由的自定义执行器列表（支持 `"*"` 通配 tag）。 |
 | `default_executor` | `NodeExecutor \| None` | `LocalExecutor()` | 默认执行器。 |
 | `strict_tags` | `bool` | `False` | `True` 时未匹配到标签执行器直接抛 `FlowDefinitionError`。 |
-| `store` | `StateStore \| None` | `MemoryStore()` | 支撑 `ctx.state` 的状态存储后端；默认注入线程安全有界 LRU `MemoryStore()`，可通过 `rt.store` 读取或 `rt.override(store=...)` 替换。 |
+| `store` | `StateStore \| None` | `MemoryStore()` | 支撑 `ctx.state`（以及默认不传 `store` 的 `RunTrackerMiddleware`/`CheckpointMiddleware`）的状态存储后端；默认注入线程安全有界 LRU `MemoryStore()`，可通过 `rt.store` 读取或 `rt.override(store=...)` 替换。 |
+| `serializer` | `Serializer \| None` | `CloudPickleSerializer()` | 组合根注入的字节序列化器；默认注入 `CloudPickleSerializer()`，可通过 `rt.serializer` 读取或 `rt.override(serializer=...)` 替换。 |
 | `runner` | `FlowRunner \| None` | `None` | 自定义整图运行器（不能与上述本地选项混传）。 |
 
-常用只读属性：`rt.runner`、`rt.store`、`rt.concurrency`、`rt.resources`、`rt.middlewares`、`rt.executors`、`rt.default_executor`、`rt.strict_tags`。
+常用只读属性：`rt.runner`、`rt.store`、`rt.serializer`、`rt.concurrency`、`rt.resources`、`rt.middlewares`、`rt.executors`、`rt.default_executor`、`rt.strict_tags`。
 
 ### 3.3 `ctx.state`（`RunState`）与 `current_context()`
 
@@ -481,7 +482,7 @@ class Runtime:
 | `await ctx.state.keys()` | `ctx.state.keys_sync()` | 返回当前运行中的所有键列表 `list[str]`。 |
 | `await ctx.state.clear()` | `ctx.state.clear_sync()` | 清空当前运行的全部状态。 |
 
-> **同步桥接说明**：`*_sync` 通过公开稳定的 `anyio.from_thread.run(...)` 桥接回事件循环；如果在 `async def` 协程主线程误调 `*_sync`，会立即抛出清晰的 `RuntimeError` 提示改用 `await ctx.state.<method>(...)`。
+> **同步桥接说明**：`*_sync` 在 AnyIO 工作线程内通过 `anyio.from_thread.run(...)` 桥接回事件循环，在独立同步远程 Worker 线程内自动回退 `anyio.run(...)`；如果在 `async def` 协程主线程误调 `*_sync`，会立即抛出清晰的 `RuntimeError` 提示改用 `await ctx.state.<method>(...)`。
 
 **`node_path` 路径段速查**：
 
@@ -572,8 +573,8 @@ class RetryPolicy:
 | `PydanticValidationMiddleware(*, validate_outputs=True)` | 是（`validate=True`） | 按函数类型注解自动校验并转换入参（`InputValidationError`）与出参（`OutputValidationError`）；可用 `Runtime(validate=False)` 或 `@node(metadata={"validate": False})` 关闭。 |
 | `TimeoutMiddleware()` | 是 | 强制单次尝试超时（`NodeTimeoutError`），不误吞业务 `TimeoutError`。 |
 | `LoggingMiddleware(logger_name="streamlet", level=logging.INFO)` | 否（按需挂载） | 记录节点启动、耗时、挂起、取消与失败日志。 |
-| `RunTrackerMiddleware(store=None, *, namespace_prefix="trace", record_output=True)` | 否（按需挂载） | 基于 `StateStore` 记录每个节点状态快照 `NodeState`。 |
-| `CheckpointMiddleware(store=None, *, namespace_prefix="checkpoint", key_fn=None)` | 否（按需挂载） | 基于 `StateStore` 缓存正常返回节点输出实现同 `run_id` 断点续跑。 |
+| `RunTrackerMiddleware(store=None, *, namespace_prefix="trace", record_output=True)` | 否（按需挂载） | 基于 `StateStore`（`store=None` 时自动复用 `Runtime.store`）以 JSON 友好字典记录每个节点状态快照 `NodeState`（支持 `to_dict`/`from_dict`），重试时精确记录总尝试次数。 |
+| `CheckpointMiddleware(store=None, *, namespace_prefix="checkpoint", key_fn=None)` | 否（按需挂载） | 基于 `StateStore`（`store=None` 时自动复用 `Runtime.store`）缓存正常返回节点输出实现同 `run_id` 断点续跑。 |
 
 ```python
 import logging
@@ -687,13 +688,13 @@ anyio.run(_with_outer_timeout)
 |---|---|---|
 | `streamlet` | 17 个顶层日常符号（`node`、`Node`、`Flow`、`Runtime`、`RetryPolicy`、`ErrorRecord`、`parallel`、`each`、`route`、`loop`、`current_context`、`RunState` 及 5 个常用异常） | 日常业务编排与运行 |
 | `streamlet.flow` | 7 个流程定义符号（`Flow`、`Node`、`node`、`parallel`、`each`、`route`、`loop`） | 定义节点与 4 个组合构建器 |
-| `streamlet.nodes` | 9 文件纯净节点包（0 `Protocol`，精确 23 导出）：`Flow`、6 个正交节点类（`Node`/`Sequence`/`Parallel`/`Each`/`Route`/`Loop`）、`RouteKey`、`AnyNode`、`NODE_TYPES`、`CompiledFlow`、`PipeMode`、`walk_nodes`、`iter_children_with_segments`、`flatten_sequence`、`structure_hash`、`default_flow_name`、`format_node_path`、`parse_node_path`、`NodeSpec`、`RetryPolicy`、`EMPTY_MAPPING`、`NodePath` | 遍历节点树、做穷尽 `match` 分析、计算结构哈希与路径 |
-| `streamlet.spec` | 4 导出：`NodeSpec`、`RetryPolicy`、`EMPTY_MAPPING`、`NodePath` | 纯值节点配置规格 |
+| `streamlet.nodes` | 9 文件纯净节点包（0 `Protocol`，精确 22 导出）：`Flow`、6 个正交节点类（`Node`/`Sequence`/`Parallel`/`Each`/`Route`/`Loop`）、`RouteKey`、`AnyNode`、`NODE_TYPES`、`CompiledFlow`（`node_specs: Mapping[NodePath, NodeSpec]`）、`PipeMode`、`walk_nodes`、`iter_children_with_segments`、`flatten_sequence`、`structure_hash`、`default_flow_name`、`format_node_path`、`parse_node_path`、`NodeSpec`、`RetryPolicy`、`NodePath` | 遍历节点树、做穷尽 `match` 分析、计算结构哈希与路径 |
+| `streamlet.spec` | 5 导出：`NodeSpec`、`RetryPolicy`、`resolve_node_ref`、`EMPTY_MAPPING`、`NodePath` | 纯值节点配置规格与函数引用解析 |
 | `streamlet.compiler` | 4 导出：`CompiledFlow`、`PipeMode`、`compile_flow`、`to_static_path` | 静态编译与整图分析 |
 | `streamlet.serializers` | 5 导出：`Serializer`、`CloudPickleSerializer`、`JsonSerializer`、`dumps`、`loads` | 可插拔字节序列化 |
 | `streamlet.storage` | 2 导出：`StateStore`、`MemoryStore` | 统一状态存储（支撑 `ctx.state`、追踪、断点） |
-| `streamlet.executors` | 2 导出：`NodeExecutor`、`LocalExecutor` | 按 `tags` 路由的节点执行器 |
-| `streamlet.plugins` | 25 导出：`Middleware`、`NodeExecutor`、`NextCall`、`FlowContext`、`NodeContext`、`RunState`、`current_context`、`use_flow_context`、`NodeCall`、`ErrorRecord`、`NO_PIPE`、`EMPTY_MAPPING`、`dumps`、`loads`、`run_node_callable[_sync]`、5 个核心中间件（`FallbackMiddleware`、`RetryMiddleware`、`PydanticValidationMiddleware`、`TimeoutMiddleware`、`LoggingMiddleware`）与 2 个按需有状态插件（`RunTrackerMiddleware`/`NodeState`/`NodeStatus`、`CheckpointMiddleware`） | 编写中间件与按需启用追踪/断点 |
+| `streamlet.executors` | 6 导出：`NodeExecutor`、`LocalExecutor`、`NodeCall`、`run_node_callable`、`run_node_callable_sync`、`resolve_node_ref` | 按 `tags` 路由的节点执行器与远端 Worker 执行原语 |
+| `streamlet.plugins` | 19 导出：`Middleware`、`NextCall`、`FlowContext`、`NodeContext`、`RunState`、`current_context`、`use_flow_context`、`NodeCall`、`run_node_callable[_sync]`、5 个核心中间件（`FallbackMiddleware`、`RetryMiddleware`、`PydanticValidationMiddleware`、`TimeoutMiddleware`、`LoggingMiddleware`）与 2 个按需有状态插件（`RunTrackerMiddleware`/`NodeState`/`NodeStatus`、`CheckpointMiddleware`） | 编写中间件与按需启用追踪/断点 |
 | `streamlet.runners` | 2 导出：`FlowRunner`、`LocalRunner`（纯 DIP） | 整图运行器与本地运行器包装 |
 | `streamlet.runtime` | 3 导出：`Runtime`、`current_runtime`、`default_middlewares` | 唯一装配总入口与当前运行时管理 |
 | `streamlet.exceptions` | 10 导出：全部 8 个框架异常 + `FlowControlSignal` + `ErrorRecord` | 精确异常捕获与错误快照 |

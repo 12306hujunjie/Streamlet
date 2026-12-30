@@ -28,6 +28,7 @@ from streamlet import (
 from streamlet.exceptions import (
     FlowControlSignal,
     FlowTimeoutError,
+    InputValidationError,
     NodeTimeoutError,
     RetryExhaustedError,
 )
@@ -784,3 +785,12 @@ async def test_each_worker_pool_fail_fast_group_and_atomic_generator() -> None:
     with pytest.raises(RuntimeError, match="generator exploded"):
         await rt.arun(each(touch, concurrency=4), broken_gen())
     assert side_effects == []
+
+    # Invalid input to each() attributes InputValidationError to each()'s step_path
+    res_str = await rt.arun(safe(each(touch)), "abc")
+    err_str = res_str.unwrap_error()
+    assert err_str.matches(InputValidationError)
+    assert err_str.step_path == "/safe"
+
+    res_non_iter = await rt.arun(safe(each(touch)), 123)
+    assert res_non_iter.unwrap_error().step_path == "/safe"

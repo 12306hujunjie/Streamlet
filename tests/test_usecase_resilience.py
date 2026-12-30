@@ -1859,3 +1859,45 @@ def test_error_origins_cleanup_for_singleton_reuse_catch_and_custom_swallow() ->
         "swallowed",
         "swallowed",
     ]
+
+
+def test_retry_middleware_notes_real_attempt_on_second_attempt_escape() -> None:
+    @node(
+        retry=RetryPolicy(
+            max_attempts=3,
+            delay_seconds=0.0,
+            retry_on=(RuntimeError,),
+        )
+    )
+    def non_retryable_on_second() -> int:
+        if current_context().node.attempt == 1:
+            raise RuntimeError("transient-1")
+        raise ValueError("fatal-2")
+
+    def buggy_predicate(exc: BaseException) -> bool:
+        if "boom-2" in str(exc):
+            raise TypeError("predicate-bug")
+        return True
+
+    @node(
+        retry=RetryPolicy(
+            max_attempts=3,
+            delay_seconds=0.0,
+            retry_if=buggy_predicate,
+        )
+    )
+    def predicate_crashes_on_second() -> int:
+        attempt = current_context().node.attempt
+        raise RuntimeError(f"boom-{attempt}")
+
+    rt = Runtime()
+    with pytest.raises(ValueError, match="fatal-2") as val_err:
+        rt.run(non_retryable_on_second)
+    with pytest.raises(TypeError, match="predicate-bug") as pred_err:
+        rt.run(predicate_crashes_on_second)
+
+    if sys.version_info >= (3, 11):
+        val_notes = "\n".join(getattr(val_err.value, "__notes__", ()))
+        pred_notes = "\n".join(getattr(pred_err.value, "__notes__", ()))
+        assert "attempt=2" in val_notes and "attempt=1" not in val_notes
+        assert "attempt=2" in pred_notes and "attempt=1" not in pred_notes

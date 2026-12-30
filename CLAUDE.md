@@ -46,7 +46,7 @@ uv build                                          # 验证打包（提交前清�
 | `exceptions.py` | L0 公开 | 9 个框架异常（`StreamletError` 体系，含 `step_path` 与 `RetryExhaustedError.attempt_errors` 零回边纯字符串摘要）+ 1 个非故障控制流信号（`FlowControlSignal`），全员 pickle/cloudpickle 安全 |
 | `_route_key.py` | L0 私有 | 零内部依赖的路由键引擎：`contains_nan`、`route_key_equals`、`normalize_route_key`、`format_route_key` |
 | `_helpers.py` | L1 私有 | 全仓共享基础工具：`EMPTY_MAPPING`、冻结映射、数值/标签校验、签名检查与绑定、异常组展平、统一 `is_exception_retryable`、`assert_all_step_types_covered` |
-| `_step_ops.py` | L2a 私有 | 步骤路径编解码（`StepPath`/`format_step_path`/`parse_step_path`）、21 个规范路径段常量与构造器、步骤字段冻结与异常类型校验 |
+| `_step_ops.py` | L2a 私有 | 步骤路径编解码（`StepPath`/`format_step_path`/`parse_step_path`）、20 个规范路径段常量与构造器、步骤字段冻结与异常类型校验 |
 | `steps.py` | L2b 公开 | 27 个公开导出：`EMPTY_MAPPING`、`STEP_TYPES`、11 种冻结步骤类、`NodeSpec`、`RetryPolicy`、`OutputRef`、`CAUGHT_ERROR`、`StepPath` 编解码重导出、`structure_hash`、`walk_steps`、`iter_children_with_segments` |
 | `compiler.py` | L3 公开 | `CompiledFlow`（`immutables.Map` 按 `StepPath` 索引、`tags` `@property`）、`PipeMode`（含 `UNPACK_PARALLEL`）、`ResolvedRef`（含 `relative_path`）、`compile_flow()`、`to_static_path()`、单函数 `match step:` 循环复检 |
 | `plugins.py` | L4 公开 | 20 个公开导出：4 个核心协议（`FlowRunner`/`NodeExecutor`/`Middleware`/`ExtensionHandler`）+ `ChildEvaluator`、`FlowContext`/`NodeContext`/`current_context()`、`NodeCall`/`ExtensionContext`、`Result`、`ErrorRecord`、`NO_PIPE`、`EMPTY_MAPPING`、`dumps`/`loads`、`run_node_callable[_sync]`、`use_flow_context` |

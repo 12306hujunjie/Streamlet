@@ -29,7 +29,7 @@ from streamlet.steps import FlowStep, StepPath
 _MAX_SUBFLOW_DEPTH: Final[int] = 64
 _SavedOutputs: TypeAlias = dict[StepPath, Any]
 _ErrorOriginRef: TypeAlias = "weakref.ref[BaseException] | BaseException"
-_ErrorOriginEntry: TypeAlias = "tuple[_ErrorOriginRef, tuple[str, str]]"
+_ErrorOriginEntry: TypeAlias = "tuple[_ErrorOriginRef, tuple[str | None, str]]"
 
 
 # --- Evaluation Context & Run Session ---
@@ -136,7 +136,9 @@ class _RunSession:
             )
         return _no_input_to_none(raw)
 
-    def _store_error_origin(self, exc: BaseException, origin: tuple[str, str]) -> None:
+    def _store_error_origin(
+        self, exc: BaseException, origin: tuple[str | None, str]
+    ) -> None:
         key = id(exc)
         existing = self.error_origins.get(key)
         if existing is not None and _error_origin_matches(existing, exc):
@@ -156,7 +158,7 @@ class _RunSession:
         origins[key] = (holder, origin)
 
     def _record_error_origin(
-        self, exc: BaseException, node_name: str, step_path: str
+        self, exc: BaseException, node_name: str | None, step_path: str
     ) -> None:
         origin = (node_name, step_path)
         self._store_error_origin(exc, origin)
@@ -166,7 +168,7 @@ class _RunSession:
             for leaf in _helpers.flatten_exception_group(exc):
                 self._store_error_origin(leaf, origin)
 
-    def _lookup_error_origin(self, exc: BaseException) -> tuple[str, str] | None:
+    def _lookup_error_origin(self, exc: BaseException) -> tuple[str | None, str] | None:
         entry = self.error_origins.get(id(exc))
         if entry is not None and _error_origin_matches(entry, exc):
             return entry[1]
@@ -372,7 +374,10 @@ class _RunSession:
     async def _eval_each(
         self, step: steps.EachStep, ctx: _EvalContext, saved_outputs: _SavedOutputs
     ) -> Any:
-        items = _validate_each_items(_extract_single_input(ctx, "each()"))
+        items = _validate_each_items(
+            _extract_single_input(ctx, "each()"),
+            step_path=_step_ops.format_step_path(ctx.step_path),
+        )
         if not items:
             return []
         concurrency = self.concurrency if step.concurrency is None else step.concurrency
@@ -507,6 +512,7 @@ class _RunSession:
             )
         segment = _step_ops.custom_segment(step.kind, step.name)
         custom_path = (*ctx.step_path, segment)
+        rendered_path = _step_ops.format_step_path(custom_path)
         custom_static = ctx.local_static_path(custom_path)
         child_counts: dict[int, int] = {}
 
@@ -539,7 +545,7 @@ class _RunSession:
         )
         ext_context = plugins.ExtensionContext(
             step=step,
-            step_path=_step_ops.format_step_path(custom_path),
+            step_path=rendered_path,
             run_id=self.run_id,
             flow_name=self.flow_name,
             pipe=_no_input_to_none(ctx.pipe),
@@ -561,7 +567,17 @@ class _RunSession:
         except anyio.get_cancelled_exc_class():
             cancel_event.set()
             raise
+        except Exception as exc:
+            self._record_error_origin(exc, None, rendered_path)
+            _helpers.attach_streamlet_note(
+                exc,
+                node_name=None,
+                step_path=rendered_path,
+                run_id=self.run_id,
+            )
+            raise
         finally:
+            _record_flow_timeout_node(None, rendered_path)
             cancel_event.mark_finished()
         if custom_static in self.compiled.saved_output_paths:
             saved_outputs[custom_path] = result
@@ -616,7 +632,9 @@ def _extract_flow_timeout(exc: BaseException) -> FlowTimeoutError | None:
     return None
 
 
-def _record_flow_timeout_node(node_name: str, step_path: str | None = None) -> None:
+def _record_flow_timeout_node(
+    node_name: str | None, step_path: str | None = None
+) -> None:
     tracker = _concurrency._FLOW_TIMEOUT_TRACKER.get()
     if (
         tracker is not None
@@ -761,16 +779,18 @@ def _extract_single_input(ctx: _EvalContext, construct_name: str) -> Any:
     return ctx.entry_args[0]
 
 
-def _validate_each_items(value: Any) -> list[Any]:
+def _validate_each_items(value: Any, *, step_path: str | None = None) -> list[Any]:
     if isinstance(value, (str, bytes, bytearray, Mapping)):
         raise InputValidationError(
             "each() rejects str/bytes/Mapping to avoid splitting characters or dict "
             f"keys (got {type(value).__name__}); wrap it in a list or pass "
-            ".items()/.values()"
+            ".items()/.values()",
+            step_path=step_path,
         )
     if not isinstance(value, Iterable):
         raise InputValidationError(
-            f"each() requires an iterable, got {type(value).__name__}"
+            f"each() requires an iterable, got {type(value).__name__}",
+            step_path=step_path,
         )
     return list(value)
 

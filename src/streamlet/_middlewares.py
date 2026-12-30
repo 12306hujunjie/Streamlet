@@ -79,7 +79,7 @@ class TimeoutMiddleware:
             and call._flow_deadline_mono is not None
             and effective_deadline >= call._flow_deadline_mono
         ):
-            # _RunSession.run exclusively owns flow_timeout via its outer
+            # _RunSession.eval_root exclusively owns flow_timeout via its outer
             # fail_after scope; skip creating a competing inner scope here.
             return await call_next(call)
         return await self._run_with_scope(
@@ -167,21 +167,24 @@ class RetryMiddleware:
                 )
                 return await _invoke_attempt(attempt_call, call_next)
             except Exception as exc:
-                if not policy.should_retry(exc):
+                try:
+                    if not policy.should_retry(exc):
+                        raise
+                    summaries.append(
+                        f"#{attempt} {type(exc).__name__}: {_helpers.safe_str(exc)}"
+                    )
+                    delay_seconds = _check_retry_budgets(
+                        call, policy, attempt, started_at, exc, summaries
+                    )
+                except Exception as escaping:
                     _helpers.attach_streamlet_note(
-                        exc,
+                        escaping,
                         node_name=call.spec.name,
                         step_path=call.step_path,
                         attempt=attempt,
                         run_id=call.run_id,
                     )
                     raise
-                summaries.append(
-                    f"#{attempt} {type(exc).__name__}: {_helpers.safe_str(exc)}"
-                )
-                delay_seconds = _check_retry_budgets(
-                    call, policy, attempt, started_at, exc, summaries
-                )
                 last_error = plugins._error_record_from_exception(
                     plugins.ErrorRecord,
                     exc,

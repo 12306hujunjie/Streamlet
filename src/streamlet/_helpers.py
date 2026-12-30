@@ -237,9 +237,9 @@ def is_exception_retryable(
 def attach_streamlet_note(
     exc: BaseException,
     *,
-    node_name: str,
+    node_name: str | None,
     step_path: str,
-    attempt: int,
+    attempt: int | None = None,
     run_id: str,
 ) -> None:
     """Attach a one-time Streamlet attribution note on Python 3.11+."""
@@ -249,11 +249,15 @@ def attach_streamlet_note(
     notes = getattr(exc, "__notes__", ())
     if any(isinstance(note, str) and note.startswith("[streamlet]") for note in notes):
         return
-    try:
-        add_note(
+    if node_name is None:
+        note = f"[streamlet] path={step_path!r} (run_id={run_id})"
+    else:
+        note = (
             f"[streamlet] node={node_name!r} path={step_path!r} "
             f"(attempt={attempt}, run_id={run_id})"
         )
+    try:
+        add_note(note)
     except Exception:
         return
 

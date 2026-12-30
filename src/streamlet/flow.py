@@ -786,7 +786,7 @@ def _format_step(step: FlowStep) -> str:
         case steps.NodeStep(spec=spec):
             return spec.name
         case steps.BoundStep(step=inner):
-            return f"{_format_step(inner)}(...)"
+            return f"{_format_step_grouped(inner)}(...)"
         case steps.SequenceStep(steps=children):
             return " >> ".join(_format_step_grouped(child) for child in children)
         case steps.ParallelStep(branches=branches):

@@ -164,8 +164,8 @@ class _FlowTimeoutTracker:
     timed_out_node: str | None = None
     timed_out_path: str | None = None
 
-    def record_node(self, node_name: str, step_path: str | None = None) -> None:
-        if self.timed_out_node is None:
+    def record_node(self, node_name: str | None, step_path: str | None = None) -> None:
+        if self.timed_out_node is None and self.timed_out_path is None:
             self.timed_out_node = node_name
             self.timed_out_path = step_path
 

@@ -511,8 +511,9 @@ def _error_record_from_exception(
     *,
     retryable: bool | None,
     seen: frozenset[int],
-    origin_lookup: Callable[[BaseException], tuple[str, str] | None] | None = None,
-    default_origin: tuple[str, str] | None = None,
+    origin_lookup: Callable[[BaseException], tuple[str | None, str] | None]
+    | None = None,
+    default_origin: tuple[str | None, str] | None = None,
 ) -> ErrorRecord:
     exc_type = type(exc)
     mro = tuple(

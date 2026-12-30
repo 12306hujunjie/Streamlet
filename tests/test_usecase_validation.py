@@ -10,7 +10,16 @@ import warnings
 import weakref
 from collections.abc import Generator, Iterable, Iterator
 from dataclasses import dataclass
-from typing import Annotated, Any, ForwardRef, Generic, TypeVar
+from typing import (
+    Annotated,
+    Any,
+    Final,
+    ForwardRef,
+    Generic,
+    NamedTuple,
+    NewType,
+    TypeVar,
+)
 
 import anyio
 import pytest
@@ -217,6 +226,33 @@ _UnionGenericOrIter = Annotated[
 _UnionDictOrIter = Annotated[
     DictSchema | Iterable[int], Field(union_mode="left_to_right")
 ]
+_IntStreamNT = NewType("_IntStreamNT", Iterable[int])
+_IterModelNT = NewType("_IterModelNT", _CustomIterModel)
+_UnionNewTypeModelOrIter = Annotated[
+    _IterModelNT | Iterable[int], Field(union_mode="left_to_right")
+]
+_TBoundIter = TypeVar("_TBoundIter", bound=Iterable[int])
+_TConstrainedIter = TypeVar("_TConstrainedIter", Iterable[int], str)
+
+
+class _ForwardItem(BaseModel):
+    x: int
+
+
+class _ForwardNamedTuple(NamedTuple):
+    a: _ForwardItem
+    b: int
+
+
+class _ForwardOnlyNew:
+    a: _ForwardItem
+    b: int
+
+    def __new__(cls, a: _ForwardItem, b: int) -> _ForwardOnlyNew:
+        inst = super().__new__(cls)
+        inst.a = a
+        inst.b = b
+        return inst
 
 
 _DEFAULT_BOX = DataBox(1)
@@ -1257,3 +1293,88 @@ def test_lazy_iterator_unions_aliases_and_generic_iterators() -> None:
             assert next(it) == 7
             with pytest.raises(InputValidationError):
                 next(it)
+
+
+def test_lazy_iterator_newtype_final_typevar_and_pep695() -> None:
+    @node
+    def consume_nt(xs: _IntStreamNT) -> list[int]:
+        return list(xs)
+
+    @node
+    def produce_nt() -> _IntStreamNT:
+        return _IntStreamNT(iter(["1", "bad"]))  # type: ignore[arg-type]
+
+    @node
+    def consume_final(xs: Final[Iterable[int]]) -> list[int]:
+        return list(xs)
+
+    @node
+    def consume_bound(xs: _TBoundIter) -> list[int]:
+        return list(xs)
+
+    @node
+    def consume_constrained(xs: _TConstrainedIter) -> Any:
+        return xs if isinstance(xs, str) else list(xs)
+
+    @node
+    def accept_nt_union(v: _UnionNewTypeModelOrIter) -> Any:
+        if isinstance(v, _CustomIterModel):
+            return ("model", v.tag, v.peek(), list(v))
+        return ("iter", list(v))
+
+    rt = Runtime()
+    for fn_node in (
+        consume_nt,
+        consume_final,
+        consume_bound,
+        consume_constrained,
+        accept_nt_union,
+    ):
+        with pytest.raises(InputValidationError):
+            rt.run(fn_node, (x for x in ["1", "bad"]))
+
+    assert rt.run(consume_constrained, (x for x in ["1", "2"])) == [1, 2]
+    assert rt.run(accept_nt_union, {"items": ["3", "4"], "tag": "nt"}) == (
+        "model",
+        "nt",
+        3,
+        [3, 4],
+    )
+
+    out_it = iter(rt.run(produce_nt))
+    assert next(out_it) == 1
+    with pytest.raises(OutputValidationError):
+        next(out_it)
+
+    if sys.version_info >= (3, 12):
+        src = (
+            "from __future__ import annotations\n"
+            "from collections.abc import Iterable\n"
+            "from streamlet import node\n"
+            "@node\n"
+            "def consume_pep695[T: Iterable[int]](xs: T) -> list[int]:\n"
+            "    return list(xs)\n"
+        )
+        ns: dict[str, Any] = {}
+        exec(compile(src, "<pep695_bound_iter>", "exec"), ns)
+        assert rt.run(ns["consume_pep695"], (x for x in ["1", "2"])) == [1, 2]
+        with pytest.raises(InputValidationError):
+            rt.run(ns["consume_pep695"], (x for x in ["1", "bad"]))
+
+
+def test_new_constructed_classes_resolve_pep563_forward_refs() -> None:
+    clear_validation_cache()
+    rt = Runtime()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        nt_res = rt.run(node(_ForwardNamedTuple), {"x": "5"}, "10")
+        new_res = rt.run(node(_ForwardOnlyNew), {"x": "7"}, "12")
+    assert [w for w in caught if issubclass(w.category, RuntimeWarning)] == []
+    assert isinstance(nt_res, _ForwardNamedTuple)
+    assert isinstance(nt_res.a, _ForwardItem) and nt_res.a.x == 5 and nt_res.b == 10
+    assert isinstance(new_res, _ForwardOnlyNew)
+    assert isinstance(new_res.a, _ForwardItem) and new_res.a.x == 7 and new_res.b == 12
+
+    for cls in (_ForwardNamedTuple, _ForwardOnlyNew):
+        with pytest.raises(InputValidationError):
+            rt.run(node(cls), {"x": "bad"}, "10")

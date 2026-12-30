@@ -18,7 +18,9 @@ from typing import (
     Any,
     Final,
     ForwardRef,
+    NewType,
     TypeAlias,
+    TypeVar,
     Union,
     get_args,
     get_origin,
@@ -407,13 +409,13 @@ def _resolve_hints(
     unwrapped = inspect.unwrap(fn)
     target = _find_annotation_source(unwrapped)
     localns = _extract_type_params(target)
+    globalns = _extract_globals(target, unwrapped)
     try:
         raw_hints: Mapping[str, Any] = get_type_hints(
-            target, localns=localns, include_extras=True
+            target, globalns=globalns, localns=localns, include_extras=True
         )
     except Exception:
         raw_hints = {}
-    globalns = _extract_globals(target)
     resolved: dict[str, Any] = {}
     for name, param in signature.parameters.items():
         if name in raw_hints:
@@ -434,23 +436,42 @@ def _resolve_hints(
 
 def _find_annotation_source(unwrapped: Any) -> Any:
     if isinstance(unwrapped, type):
-        return inspect.unwrap(getattr(unwrapped, "__init__", object.__init__))
+        init = getattr(unwrapped, "__init__", object.__init__)
+        new_fn = getattr(unwrapped, "__new__", object.__new__)
+        if init is object.__init__ and new_fn is not object.__new__:
+            return inspect.unwrap(new_fn)
+        return inspect.unwrap(init)
     if inspect.isroutine(unwrapped):
         return unwrapped
     return inspect.unwrap(unwrapped.__call__)
 
 
-def _extract_globals(target: Any) -> dict[str, Any] | None:
+def _module_globals(obj: Any) -> dict[str, Any] | None:
+    mod_name = getattr(obj, "__module__", None)
+    mod = sys.modules.get(mod_name) if isinstance(mod_name, str) else None
+    return vars(mod) if mod is not None else None
+
+
+def _extract_globals(target: Any, owner: Any = None) -> dict[str, Any] | None:
+    target_globals: dict[str, Any] | None = None
     for candidate in (target, getattr(target, "__func__", None)):
         candidate_globals = getattr(candidate, "__globals__", None)
         if isinstance(candidate_globals, dict):
-            return candidate_globals
-    mod_name = getattr(target, "__module__", None)
-    if isinstance(mod_name, str):
-        mod = sys.modules.get(mod_name)
-        if mod is not None:
-            return vars(mod)
-    return None
+            target_globals = candidate_globals
+            break
+    if target_globals is None:
+        target_globals = _module_globals(target)
+    if isinstance(owner, type):
+        owner_globals = _module_globals(owner)
+        if owner_globals is not None and owner_globals is not target_globals:
+            if target_globals is None:
+                return owner_globals
+            return (
+                {**target_globals, **owner_globals}
+                if getattr(target, "__name__", None) == "__new__"
+                else {**owner_globals, **target_globals}
+            )
+    return target_globals
 
 
 def _extract_type_params(target: Any) -> dict[str, Any] | None:
@@ -525,6 +546,25 @@ def _supports_isinstance(cls: type[Any]) -> bool:
     return True
 
 
+def _expand_type_wrapper(current: Any, origin: Any) -> tuple[Any, ...] | None:
+    if origin is Annotated:
+        return (get_args(current)[0],)
+    if origin in (Union, UnionType, Final):
+        return get_args(current)
+    if isinstance(current, NewType):
+        return (current.__supertype__,)
+    if isinstance(current, TypeVar):
+        if current.__bound__ is not None:
+            return (current.__bound__,)
+        return current.__constraints__
+    alias_value = (
+        None if isinstance(current, type) else getattr(current, "__value__", None)
+    )
+    if alias_value is not None:
+        return (alias_value,)
+    return None
+
+
 def _inspect_lazy_iterator_target(
     annotation: Any,
 ) -> tuple[bool, tuple[type[Any], ...]]:
@@ -539,20 +579,12 @@ def _inspect_lazy_iterator_target(
             continue
         seen.add(obj_id)
         origin = get_origin(current)
-        if origin is Annotated:
-            stack.append(get_args(current)[0])
-            continue
-        if origin in (Union, UnionType):
-            stack.extend(get_args(current))
+        expanded = _expand_type_wrapper(current, origin)
+        if expanded is not None:
+            stack.extend(expanded)
             continue
         if current in _LAZY_ITERATOR_ORIGINS or origin in _LAZY_ITERATOR_ORIGINS:
             may_yield_lazy = True
-            continue
-        alias_value = (
-            None if isinstance(current, type) else getattr(current, "__value__", None)
-        )
-        if alias_value is not None:
-            stack.append(alias_value)
             continue
         candidate = origin if isinstance(origin, type) else current
         if (

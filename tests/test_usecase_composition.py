@@ -1217,6 +1217,10 @@ def test_compact_flow_repr_all_11_steps_and_broken_repr_bound_arg() -> None:
 
     assert repr(Flow(a.step)) == "Flow(a)"
     assert repr(a(_ExplodingRepr())) == "Flow(a(...))"
+    assert repr(a(1)) == "Flow(a(...))"
+    assert repr(a >> b(1)) == "Flow(a >> b(...))"
+    assert repr((a >> b)(1)) == "Flow((a >> b)(...))"
+    assert repr((a | b)(1)) == "Flow((a | b)(...))"
     assert repr(a >> b >> c) == "Flow(a >> b >> c)"
     assert repr(parallel(a, b)) == "Flow(parallel(a, b))"
     assert repr(each(a)) == "Flow(each(a))"

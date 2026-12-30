@@ -10,6 +10,7 @@ import inspect
 import logging
 import multiprocessing
 import pickle
+import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -1835,3 +1836,61 @@ def test_route_by_plugin_recipe_forwards_upstream_object_directly() -> None:
     strict_flow = load_user >> route_by({"vip": vip_flow}, key=lambda u: u["tier"])
     with pytest.raises(RoutingError, match="matched key 'std'"):
         rt.run(strict_flow, "u-2")
+
+
+async def test_extension_handler_direct_error_and_timeout_step_path_attribution() -> (
+    None
+):
+    async def fail_handler(ctx: ExtensionContext) -> Any:
+        del ctx
+        raise ValueError("gate-boom")
+
+    async def wrap_handler(ctx: ExtensionContext) -> Any:
+        return await ctx.eval_child(0)
+
+    async def slow_handler(ctx: ExtensionContext) -> Any:
+        del ctx
+        await anyio.sleep(5.0)
+        return "never"
+
+    @node
+    def child_fail() -> int:
+        raise ValueError("child-boom")
+
+    rt = Runtime(
+        extensions={
+            "fail": fail_handler,
+            "wrap": wrap_handler,
+            "slow": slow_handler,
+        }
+    )
+    direct_step = custom_step("fail", "my_gate")
+    res_direct = await rt.arun(safe(direct_step))
+    err_direct = res_direct.unwrap_error()
+    assert err_direct.node_name is None
+    assert err_direct.step_path == "/safe/x[fail:my_gate]"
+
+    with pytest.raises(ValueError, match="gate-boom") as uncaught_direct:
+        await rt.arun(direct_step)
+    if sys.version_info >= (3, 11):
+        notes = "\n".join(getattr(uncaught_direct.value, "__notes__", ()))
+        assert "[streamlet] path='/x[fail:my_gate]'" in notes
+
+    wrapped_step = custom_step("wrap", "my_gate", children=[child_fail])
+    res_child = await rt.arun(safe(wrapped_step))
+    err_child = res_child.unwrap_error()
+    assert err_child.node_name == "child_fail"
+    assert err_child.step_path == "/safe/x[wrap:my_gate]/c0/@child_fail"
+
+    with pytest.raises(ValueError, match="child-boom") as uncaught_child:
+        await rt.arun(wrapped_step)
+    if sys.version_info >= (3, 11):
+        child_notes = "\n".join(getattr(uncaught_child.value, "__notes__", ()))
+        assert "node='child_fail'" in child_notes
+        assert "/x[wrap:my_gate]/c0/@child_fail" in child_notes
+
+    slow_step = custom_step("slow", "wait")
+    with pytest.raises(FlowTimeoutError) as ft_ext:
+        await rt.arun_with(safe(slow_step), flow_timeout=0.02)
+    assert ft_ext.value.node_name is None
+    assert ft_ext.value.step_path == "/safe/x[slow:wait]"

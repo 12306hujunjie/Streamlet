@@ -25,7 +25,6 @@ from streamlet import (
     Node,
     RetryPolicy,
     Runtime,
-    alias,
     current_context,
     node,
     parallel,
@@ -40,6 +39,7 @@ from streamlet.exceptions import (
 from streamlet.executors import LocalExecutor, NodeExecutor
 from streamlet.nodes import EMPTY_MAPPING
 from streamlet.plugins import (
+    FallbackMiddleware,
     LoggingMiddleware,
     NextCall,
     NodeCall,
@@ -140,11 +140,13 @@ async def test_middleware_onion_order_and_empty_stack_takeover(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     assert [type(m) for m in default_middlewares()] == [
+        FallbackMiddleware,
         RetryMiddleware,
         PydanticValidationMiddleware,
         TimeoutMiddleware,
     ]
     assert [type(m) for m in default_middlewares(validate=False)] == [
+        FallbackMiddleware,
         RetryMiddleware,
         TimeoutMiddleware,
     ]
@@ -438,7 +440,8 @@ def test_dynamic_subflow_digest_continuity() -> None:
             return await call_next(call)
 
     @node
-    def leaf(x: int) -> int:
+    def leaf() -> int:
+        x = int(current_context().state.get_sync("x", 0))
         return x * 2
 
     @node
@@ -451,9 +454,10 @@ def test_dynamic_subflow_digest_continuity() -> None:
 
     @node
     def plan(x: int) -> Flow[int]:
-        return leaf(x)
+        current_context().state.set_sync("x", x)
+        return leaf
 
-    sub_static_digest = leaf(0).compile().structure_hash
+    sub_static_digest = leaf.compile().structure_hash
     flow_a = (prefix_a >> plan).compile()
     flow_b = (prefix_b >> plan).compile()
     rt_sub = Runtime(middlewares=default_middlewares(before_retry=[RecordCallMW()]))
@@ -473,7 +477,7 @@ def test_dynamic_subflow_digest_continuity() -> None:
     assert run_a_records[2][1] != flow_a.structure_hash
     assert run_a_records[2][1] != sub_static_digest
     assert run_a_records[2][1] != run_b_records[2][1]
-    assert leaf(0).compile().structure_hash == sub_static_digest
+    assert leaf.compile().structure_hash == sub_static_digest
 
 
 async def test_tier1_flow_runner_composition_tracing_and_isolation_guards() -> None:
@@ -526,6 +530,7 @@ async def test_tier1_flow_runner_composition_tracing_and_isolation_guards() -> N
     wrapped = TracingFlowRunner(inner_lr)
     rt = Runtime(runner=wrapped)
     assert rt.default_executor is None and rt.middlewares == ()
+    assert rt.store is None
     assert rt.resources == EMPTY_MAPPING
     assert rt.executors == () and rt.concurrency is None and rt.strict_tags is False
 
@@ -537,8 +542,8 @@ async def test_tier1_flow_runner_composition_tracing_and_isolation_guards() -> N
     assert wrap_flow_name == "add_offset"
     assert seen_node_ctx[-1] == (wrap_run_id, wrap_flow_name)
 
-    assert await rt.arun(alias("custom_alias", add_offset), 1) == 101
-    assert seen_wrapper_opts[-1][1] == "custom_alias"
+    assert await rt.arun(add_offset.with_name("custom_name"), 1) == 101
+    assert seen_wrapper_opts[-1][1] == "custom_name"
     assert seen_node_ctx[-1] == seen_wrapper_opts[-1]
 
     assert await rt.arun(add_offset >> inc, 1) == 102

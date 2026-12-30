@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import math
 import pickle
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
@@ -19,11 +21,9 @@ import pytest
 from pydantic import BaseModel
 
 from streamlet import (
-    CAUGHT_ERROR,
     ErrorRecord,
     Flow,
     FlowDefinitionError,
-    Result,
     RetryPolicy,
     Runtime,
     StreamletError,
@@ -32,7 +32,6 @@ from streamlet import (
     loop,
     node,
     parallel,
-    safe,
 )
 from streamlet.exceptions import (
     FlowControlSignal,
@@ -160,173 +159,213 @@ def test_error_record_cause_chain_cycle_guard_and_sub_errors() -> None:
     assert rec_rt.matches(RoutingError, StreamletError)
 
 
-def test_result_invariants_and_structured_unwrap() -> None:
-    ok = Result.success(42)
-    assert ok.ok and ok.unwrap() == 42
+def test_node_fallback_validation_and_arity_variants() -> None:
+    def bad_two(a: Any, b: Any) -> Any:
+        return (a, b)
 
-    err = ErrorRecord.from_exception(ValueError("bad"))
-    fail = Result.failure(err)
-    assert not fail.ok
-    with pytest.raises(StreamletError, match="ValueError: bad"):
-        fail.unwrap()
+    def bad_kw(*, flag: bool) -> bool:
+        return flag
 
-    err_empty = ErrorRecord("builtins.ValueError", ("builtins.Exception",), "")
-    with pytest.raises(StreamletError, match="builtins.ValueError"):
-        Result.failure(err_empty).unwrap()
+    def bad_gen() -> Any:
+        yield 1
 
-    in_err = InputValidationError("bad input", node_name="parse_step")
-    rec_in = ErrorRecord.from_exception(in_err)
-    assert rec_in.retryable is False and rec_in.node_name == "parse_step"
-    with pytest.raises(StreamletError) as unwrapped:
-        Result.failure(rec_in).unwrap()
-    assert unwrapped.value.node_name == "parse_step"
-    assert unwrapped.value.retryable is False
-    assert unwrapped.value.context == {"error": rec_in}
+    async def bad_agen() -> Any:
+        yield 1
 
-    with pytest.raises(TypeError, match="ok must be a bool"):
-        Result(ok="false", value=1)  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="Result error must be ErrorRecord or None"):
-        Result(ok=False, error="not-a-record")  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="cannot carry an error"):
-        Result(ok=True, value=1, error=err)
-    with pytest.raises(ValueError, match="must carry an ErrorRecord"):
-        Result(ok=False, value=None, error=None)
-    with pytest.raises(ValueError, match="cannot carry a value"):
-        Result(ok=False, value=1, error=err)
-
-
-def test_catch_tuple_keys_retry_cause_matching_and_safe_isolation() -> None:
     @node
     def ok_node(x: int) -> int:
         return x
 
+    for invalid_fb in (123, bad_two, bad_kw, bad_gen, bad_agen, ok_node):
+        with pytest.raises(FlowDefinitionError):
+            ok_node.with_fallback(invalid_fb)  # type: ignore[call-overload]
+        with pytest.raises(FlowDefinitionError):
+            node(ok_node.fn, fallback=invalid_fb)
+
     @node
-    def fail_val(x: int) -> int:
+    def always_fail(x: int) -> int:
         raise ValueError(f"bad:{x}")
 
-    @node
-    def fail_key(x: int) -> int:
-        raise KeyError(f"miss:{x}")
+    def fb_zero() -> int:
+        return -1
 
+    def fb_opt(err: ErrorRecord | None = None) -> str:
+        return f"opt:{err.message if err else 'none'}"
+
+    def fb_varargs(*args: Any) -> str:
+        return f"var:{args[0].node_name}:{args[0].attempts}"
+
+    def fb_opt_kw(*, tag: str = "def") -> str:
+        return f"kw:{tag}"
+
+    async def fb_async_zero() -> str:
+        await anyio.lowlevel.checkpoint()
+        return "async-zero"
+
+    async def fb_async_err(err: ErrorRecord) -> str:
+        await anyio.lowlevel.checkpoint()
+        return f"async:{err.node_name}:{err.message}"
+
+    rt = Runtime()
+    assert rt.run(always_fail.with_fallback(fb_zero), 1) == -1
+    assert rt.run(always_fail.with_fallback(fb_opt), 2) == "opt:bad:2"
+    assert rt.run(always_fail.with_fallback(fb_varargs), 3) == "var:always_fail:1"
+    assert rt.run(always_fail.with_fallback(fb_opt_kw), 4) == "kw:def"
+    assert rt.run(always_fail.with_fallback(fb_async_zero), 5) == "async-zero"
+    assert (
+        rt.run(always_fail.with_fallback(fb_async_err), 6) == "async:always_fail:bad:6"
+    )
+    assert rt.run(ok_node.with_fallback(fb_zero), 9) == 9
+    with pytest.raises(ValueError, match="bad:7"):
+        rt.run(always_fail.with_fallback(fb_zero).with_fallback(None), 7)
+
+
+async def test_node_fallback_retry_timeout_validation_and_partial_failure() -> None:
+    @node(
+        retry=RetryPolicy(max_attempts=3, delay_seconds=0.0),
+        fallback=lambda err: (
+            err.attempts,
+            err.matches(RetryExhaustedError),
+            err.cause.matches(ValueError) if err.cause else False,
+            isinstance(err.exception, RetryExhaustedError),
+            err.node_name,
+            err.node_path,
+        ),
+    )
+    def flaky_fail(x: int) -> int:
+        raise ValueError(f"boom:{x}")
+
+    rt = Runtime()
+    assert await rt.arun(flaky_fail, 5) == (
+        3,
+        True,
+        True,
+        True,
+        "flaky_fail",
+        "/@flaky_fail",
+    )
+
+    # Non-retryable failure on attempt 2 reports actual attempts == 2
+    @node(
+        retry=RetryPolicy(max_attempts=4, delay_seconds=0.0, retry_on=(RuntimeError,)),
+        fallback=lambda err: (err.attempts, err.matches(ValueError)),
+    )
+    def second_attempt_non_retryable() -> int:
+        if current_context().node.attempt == 1:
+            raise RuntimeError("transient")
+        raise ValueError("fatal")
+
+    assert await rt.arun(second_attempt_non_retryable) == (2, True)
+
+    # Input & output validation failures trigger fallback, and fallback returning
+    # None or ErrorRecord is NOT rejected by main node's return-type validator
+    @node(fallback=lambda err: (err.matches(InputValidationError), None))
+    def strict_in(x: int) -> int:
+        return x
+
+    @node(fallback=lambda err: err)
+    def strict_out(x: int) -> int:
+        return f"bad:{x}"  # type: ignore[return-value]
+
+    assert await rt.arun(strict_in, "not-an-int") == (True, None)
+    out_fb = await rt.arun(strict_out, 1)
+    assert isinstance(out_fb, ErrorRecord) and out_fb.matches(OutputValidationError)
+
+    # Timeout triggers fallback
+    @node(timeout=0.02, fallback=lambda err: err.matches(NodeTimeoutError))
+    async def slow_fb() -> int:
+        await anyio.sleep(1.0)
+        return 1
+
+    assert await rt.arun(slow_fb) is True
+
+    # each() partial failure with fallback returning None or ErrorRecord
     @node
-    def fb_step(x: int) -> int:
+    def parse_pos(x: int) -> int:
+        if x < 0:
+            raise ValueError(f"neg:{x}")
         return x * 10
 
-    @node
-    def use_ref(val: int, prev: int, err: ErrorRecord) -> str:
-        return f"{val}+{prev}:{err.matches(ValueError, KeyError)}"
+    res_none = await rt.arun(each(parse_pos.with_fallback(lambda: None)), [1, -2, 3])
+    assert res_none == [10, None, 30]
+    res_err = await rt.arun(each(parse_pos.with_fallback(lambda err: err)), [1, -2])
+    assert res_err[0] == 10 and isinstance(res_err[1], ErrorRecord)
+    assert res_err[1].node_path == "/e1/@parse_pos"
 
-    handler_flow = fb_step >> use_ref(prev=fb_step.output, err=CAUGHT_ERROR)
+
+async def test_node_fallback_non_blocking_state_propagation_and_cancel_safety() -> None:
+    # Sync fallback runs off event loop thread and can access ctx.state sync bridge
+    loop_thread_id = threading.get_ident()
+    fb_thread_ids: list[int] = []
+
+    def sync_fb(err: ErrorRecord) -> str:
+        fb_thread_ids.append(threading.get_ident())
+        ctx = current_context()
+        ctx.state.set_sync("fb_seen", err.message)
+        return f"sync:{ctx.state.get_sync('fb_seen')}"
+
+    @node(fallback=sync_fb)
+    async def fail_for_sync_fb() -> int:
+        raise ValueError("from-main")
+
     rt = Runtime()
-    assert rt.run(ok_node | {(ValueError, KeyError): handler_flow}, 2) == 2
-    assert rt.run(fail_val | {(ValueError, KeyError): handler_flow}, 2) == "20+20:True"
-    assert rt.run(fail_key | {(ValueError, KeyError): handler_flow}, 3) == "30+30:True"
+    assert await rt.arun(fail_for_sync_fb) == "sync:from-main"
+    assert fb_thread_ids and fb_thread_ids[0] != loop_thread_id
 
-    with pytest.raises(ValueError, match="bad:1"):
-        rt.run(fail_val | {KeyError: fb_step}, 1)
+    # Fallback raising its own exception propagates cleanly
+    def broken_fb(err: ErrorRecord) -> int:
+        raise RuntimeError(f"fb-crashed:{err.message}")
 
-    @node(retry=RetryPolicy(max_attempts=2, delay_seconds=0.0))
-    def flaky_val(x: int) -> int:
-        raise ValueError("exhaust-me")
+    @node(fallback=broken_fb)
+    def fail_then_fb_crash() -> int:
+        raise ValueError("orig")
 
-    @node
-    def on_val(x: int, err: ErrorRecord) -> str:
-        assert err.matches(RetryExhaustedError)
-        assert err.cause is not None and err.cause.matches(ValueError)
-        return f"caught:{x}"
+    with pytest.raises(RuntimeError, match="fb-crashed:orig"):
+        await rt.arun(fail_then_fb_crash)
 
-    @node
-    def on_any(x: int) -> str:
-        return f"any:{x}"
+    # Sync fallback returning awaitable raises UnexpectedAwaitableError
+    def bad_sync_fb() -> Any:
+        async def _c() -> int:
+            return 1
 
-    @node
-    def on_retry(x: int) -> str:
-        return f"retry:{x}"
+        return _c()
 
-    assert (
-        rt.run(flaky_val | {ValueError: on_val(err=CAUGHT_ERROR), Exception: on_any}, 5)
-        == "caught:5"
-    )
-    assert (
-        rt.run(
-            flaky_val
-            | {RetryExhaustedError: on_retry, ValueError: on_val(err=CAUGHT_ERROR)},
-            5,
-        )
-        == "retry:5"
-    )
+    @node(fallback=bad_sync_fb)
+    def fail_for_awaitable_fb() -> int:
+        raise ValueError("x")
 
-    res_fail: Result[int] = rt.run(safe(fail_val), 9)
-    assert (
-        not res_fail.ok
-        and res_fail.error is not None
-        and res_fail.error.matches(ValueError)
-    )
+    with pytest.raises(UnexpectedAwaitableError):
+        await rt.arun(fail_for_awaitable_fb)
 
+    # Cancellation, FlowControlSignal, and FlowDefinitionError NEVER trigger fallback
+    fb_called = False
 
-def test_passthrough_errors_and_routing_map_isolation() -> None:
-    @node
-    def llm_classify(text: str) -> str:
-        return text
+    def spy_fb() -> str:
+        nonlocal fb_called
+        fb_called = True
+        return "swallowed"
 
-    @node
-    def ok_vip() -> str:
-        return "vip-ok"
+    @node(fallback=spy_fb)
+    async def slow_cancellable() -> str:
+        await anyio.sleep(5.0)
+        return "done"
 
-    @node
-    def fb_route(text: str, err: ErrorRecord) -> str:
-        return f"fallback:{text}:{err.matches(RoutingError)}:{err.node_path}"
-
-    @node
-    def bad_src(val: Any) -> Any:
-        return val
-
-    @node
-    def inc(x: int) -> int:
-        return x + 1
-
-    @node
-    def fb_map(val: Any, err: ErrorRecord) -> str:
-        return f"map-err:{type(val).__name__}:{err.matches(InputValidationError)}"
-
-    @node
+    @node(fallback=spy_fb)
     def raise_wiring() -> int:
         raise FlowDefinitionError("hard wire")
 
-    rt = Runtime()
-    route_flow = llm_classify >> {"vip": ok_vip}
-    safe_route = rt.run(safe(route_flow), "unknown")
-    assert not safe_route.ok and safe_route.error is not None
-    assert safe_route.error.matches(RoutingError)
-    assert safe_route.error.node_path == "/safe/s1/$route"
-    assert (
-        rt.run(route_flow | {RoutingError: fb_route(err=CAUGHT_ERROR)}, "unknown")
-        == "fallback:unknown:True:/try/s1/$route"
-    )
+    @node(fallback=spy_fb)
+    def raise_signal() -> int:
+        raise FlowControlSignal("suspend")
 
-    map_flow = bad_src >> [inc, ...]
-    for invalid in (None, 42, "str", b"bytes", bytearray(b"b"), {"k": 1}):
-        safe_map = rt.run(safe(map_flow), invalid)
-        assert not safe_map.ok and safe_map.error is not None
-        assert safe_map.error.matches(InputValidationError)
-        assert (
-            rt.run(map_flow | {InputValidationError: fb_map(err=CAUGHT_ERROR)}, invalid)
-            == f"map-err:{type(invalid).__name__}:True"
-        )
-
+    with anyio.move_on_after(0.02) as outer:
+        await rt.arun(slow_cancellable)
+    assert outer.cancelled_caught is True
     with pytest.raises(FlowDefinitionError, match="hard wire"):
-        rt.run(safe(raise_wiring))
-    with pytest.raises(FlowDefinitionError, match="hard wire"):
-        rt.run(raise_wiring | ok_vip)
-
-    class SubDefinitionError(FlowDefinitionError):
-        pass
-
-    for bad_exc in (FlowDefinitionError, SubDefinitionError):
-        with pytest.raises(FlowDefinitionError, match="uncatchable"):
-            _ = inc | {bad_exc: inc}
-        with pytest.raises(FlowDefinitionError, match="uncatchable"):
-            _ = inc | {(ValueError, bad_exc): inc}
+        await rt.arun(raise_wiring)
+    with pytest.raises(FlowControlSignal, match="suspend"):
+        await rt.arun(raise_signal)
+    assert fb_called is False
 
 
 def test_retry_policy_validation_should_retry_and_delay() -> None:
@@ -516,10 +555,10 @@ async def test_timeout_attribution_node_and_middleware_override() -> None:
         return "done"
 
     rt_inject = Runtime(middlewares=default_middlewares(before_retry=[ShortInjectMW()]))
-    injected_safe = await rt_inject.arun(safe(unconfigured_slow))
-    assert not injected_safe.ok and injected_safe.error is not None
-    assert injected_safe.error.matches(NodeTimeoutError)
-    assert injected_safe.error.node_name == "unconfigured_slow"
+    injected_fb = await rt_inject.arun(unconfigured_slow.with_fallback(lambda err: err))
+    assert isinstance(injected_fb, ErrorRecord)
+    assert injected_fb.matches(NodeTimeoutError)
+    assert injected_fb.node_name == "unconfigured_slow"
 
 
 async def test_business_timeout_and_swallowed_cancel() -> None:
@@ -575,11 +614,11 @@ async def test_outer_cancel_with_shielded_cleanup_penetrates_timeouts() -> None:
         await rt.arun(shielded_node)
     assert outer_node.cancelled_caught is True
 
-    safe_res: Any = "unset"
-    with anyio.move_on_after(0.02) as outer_safe:
-        safe_res = await rt.arun(safe(shielded_node))
-    assert outer_safe.cancelled_caught is True
-    assert safe_res == "unset"
+    fb_res: Any = "unset"
+    with anyio.move_on_after(0.02) as outer_fb:
+        fb_res = await rt.arun(shielded_node.with_fallback(lambda: "swallowed"))
+    assert outer_fb.cancelled_caught is True
+    assert fb_res == "unset"
 
     with anyio.move_on_after(0.02) as outer_retry:
         await rt.arun(shielded_retry_node)
@@ -844,20 +883,20 @@ async def test_broken_str_isolation_and_sync_async_exception_context_parity(
     def raise_broken() -> int:
         raise BrokenStrError()
 
-    @node
-    def recover(err: Any) -> str:
-        return err.message
-
     log_mw = LoggingMiddleware(logger_name="streamlet.broken_str", level=logging.INFO)
     rt_log = Runtime(middlewares=default_middlewares(before_retry=[log_mw]))
-    with caplog.at_level(logging.INFO, logger="streamlet.broken_str"):
-        res_safe = await rt_log.arun(safe(raise_broken))
-    assert not res_safe.ok and res_safe.error is not None
-    assert "BrokenStrError" in res_safe.error.message
-    assert "__str__ raised RuntimeError" in res_safe.error.message
+    with (
+        caplog.at_level(logging.INFO, logger="streamlet.broken_str"),
+        pytest.raises(RetryExhaustedError),
+    ):
+        await rt_log.arun(raise_broken)
     assert "Node failed:" in caplog.text
 
-    caught_msg = await rt_log.arun(raise_broken | recover(err=CAUGHT_ERROR))
+    res_err = await rt_log.arun(raise_broken.with_fallback(lambda err: err))
+    assert isinstance(res_err, ErrorRecord)
+    assert "BrokenStrError" in res_err.message
+    assert "__str__ raised RuntimeError" in res_err.message
+    caught_msg = await rt_log.arun(raise_broken.with_fallback(lambda err: err.message))
     assert "__str__ raised RuntimeError" in caught_msg
 
 
@@ -1186,14 +1225,15 @@ def test_last_error_self_healing_isolation_and_context_pickle() -> None:
         return {"title": title, "score": 98}  # type: ignore[return-value]
 
     @node
-    def child_check(score: int) -> int:
+    def child_check() -> int:
         subflow_last.append(current_context().node.last_error)
-        return score
+        return int(current_context().state.get_sync("score", 0))
 
     @node
     def after_heal(report: _ReportModel) -> Flow[int]:
         downstream_last.append(current_context().node.last_error)
-        return child_check(report.score)
+        current_context().state.set_sync("score", report.score)
+        return child_check
 
     rt = Runtime()
     assert rt.run(extract_report >> after_heal, "Q4") == 98
@@ -1295,79 +1335,54 @@ async def test_non_mutating_error_attribution_across_combinators() -> None:
     def step_a(x: int) -> int:
         return x + 1
 
-    @node
+    @node(fallback=lambda err: err)
     def step_b(x: int) -> int:
         if x < 0:
             raise KeyError("missing-key")
         raise ValueError("bad-val")
 
     @node
-    def step_c(x: int) -> int:
+    def step_c(x: Any) -> Any:
         return x
 
-    # safe(a >> b >> c)
-    res_seq = await rt.arun(safe(step_a >> step_b >> step_c), 1)
-    assert not res_seq.ok
-    seq_err = res_seq.unwrap_error()
-    assert seq_err.node_name == "step_b" and seq_err.node_path == "/safe/s1/@step_b"
+    seq_err = await rt.arun(step_a >> step_b >> step_c, 1)
+    assert isinstance(seq_err, ErrorRecord)
+    assert seq_err.node_name == "step_b" and seq_err.node_path == "/s1/@step_b"
+    assert seq_err.matches(ValueError)
 
-    # a | fallback
     captured: list[ErrorRecord] = []
 
-    @node
     def capture_err(err: ErrorRecord) -> str:
         captured.append(err)
         return f"{err.node_name}:{err.node_path}"
 
-    assert (
-        await rt.arun(step_b | {KeyError: capture_err(err=CAUGHT_ERROR)}, -1)
-        == "step_b:/try/@step_b"
-    )
+    assert await rt.arun(step_b.with_fallback(capture_err), -1) == "step_b:/@step_b"
     assert captured[0].matches(KeyError)
 
-    # each(safe(fn)) and safe(each(fn)) with ExceptionGroup sub_errors
-    res_each_safe = await rt.arun(each(safe(step_b), concurrency=2), [-1, 2])
-    assert res_each_safe[0].unwrap_error().node_path == "/e0/safe/@step_b"
-    assert res_each_safe[1].unwrap_error().node_path == "/e1/safe/@step_b"
-
-    ready = anyio.Event()
-    arrived = 0
-
-    @node
-    async def group_fail(x: int) -> int:
-        nonlocal arrived
-        arrived += 1
-        if arrived == 2:
-            ready.set()
-        await ready.wait()
-        raise ValueError(f"v-{x}")
-
-    res_eg = await rt.arun(safe(each(group_fail, concurrency=2)), [1, 2])
-    eg_err = res_eg.unwrap_error()
-    assert len(eg_err.sub_errors) == 2
-    assert {se.node_path for se in eg_err.sub_errors} == {
-        "/safe/e0/@group_fail",
-        "/safe/e1/@group_fail",
-    }
+    res_each_fb = await rt.arun(each(step_b, concurrency=2), [-1, 2])
+    assert isinstance(res_each_fb[0], ErrorRecord)
+    assert isinstance(res_each_fb[1], ErrorRecord)
+    assert res_each_fb[0].node_path == "/e0/@step_b"
+    assert res_each_fb[1].node_path == "/e1/@step_b"
 
 
 async def test_frozen_exception_singleton_notes_and_timeout_node_paths() -> None:
     rt = Runtime()
 
-    # Counter-example: frozen dataclass exception must not raise FrozenInstanceError
-    @node
+    @node(fallback=lambda err: err)
     def raise_frozen(x: int) -> int:
         raise _FrozenDomainError(f"E{x}")
 
-    res_frozen = await rt.arun(safe(raise_frozen), 7)
-    assert res_frozen.unwrap_error().node_name == "raise_frozen"
-    assert res_frozen.unwrap_error().node_path == "/safe/@raise_frozen"
-    res_each_frozen = await rt.arun(each(safe(raise_frozen), concurrency=2), [1, 2])
-    assert res_each_frozen[0].unwrap_error().node_name == "raise_frozen"
+    res_frozen = await rt.arun(raise_frozen, 7)
+    assert isinstance(res_frozen, ErrorRecord)
+    assert res_frozen.node_name == "raise_frozen"
+    assert res_frozen.node_path == "/@raise_frozen"
+    res_each_frozen = await rt.arun(each(raise_frozen, concurrency=2), [1, 2])
+    assert isinstance(res_each_frozen[0], ErrorRecord)
+    assert res_each_frozen[0].node_name == "raise_frozen"
     with pytest.raises(_FrozenDomainError, match="frozen:E9"):
-        await rt.arun(raise_frozen, 9)
+        await rt.arun(raise_frozen.with_fallback(None), 9)
 
-    # Singleton re-raised exception does not duplicate [streamlet] notes
     singleton_exc = ValueError("shared-singleton")
 
     @node
@@ -1385,7 +1400,6 @@ async def test_frozen_exception_singleton_notes_and_timeout_node_paths() -> None
         ]
         assert len(streamlet_notes) == 1
 
-    # NodeTimeoutError carries node_path and node_name
     @node
     def step_a(x: int) -> int:
         return x + 1
@@ -1412,115 +1426,77 @@ class _WeakrefableDomainError(Exception):
     pass
 
 
-def test_error_origins_survive_address_reuse_across_each_loop_and_sequence() -> None:
-    @node
+def test_fallback_error_attribution_survives_each_loop_singleton_and_zero_gc_leak() -> (
+    None
+):
+    @node(fallback=lambda err: err)
     def node_a(x: int) -> int:
         raise ValueError(f"a-{x}")
 
-    @node
+    @node(fallback=lambda err: err)
     def node_b(_prev: Any) -> int:
         raise ValueError("b")
 
-    res_b = (each(safe(node_a), concurrency=1) >> safe(node_b)).run(list(range(50)))
-    err_b = res_b.unwrap_error()
+    err_b = (each(node_a, concurrency=1) >> node_b).run(list(range(50)))
+    assert isinstance(err_b, ErrorRecord)
     assert err_b.node_name == "node_b"
-    assert err_b.node_path == "/s1/safe/@node_b"
+    assert err_b.node_path == "/s1/@node_b"
     assert err_b.message == "b"
 
-    @node
+    @node(fallback=lambda err: err)
     def fail_item(x: int) -> int:
         raise ValueError(f"item-{x}")
 
-    each_results = each(safe(fail_item), concurrency=1).run(list(range(200)))
+    each_results = each(fail_item, concurrency=1).run(list(range(200)))
     assert len(each_results) == 200
-    for idx, item_res in enumerate(each_results):
-        item_err = item_res.unwrap_error()
+    for idx, item_err in enumerate(each_results):
+        assert isinstance(item_err, ErrorRecord)
         assert item_err.node_name == "fail_item"
-        assert item_err.node_path == f"/e{idx}/safe/@fail_item"
+        assert item_err.node_path == f"/e{idx}/@fail_item"
 
     loop_errors: list[ErrorRecord] = []
 
-    @node
+    @node(fallback=lambda err: err)
     def fail_loop(x: int) -> int:
         raise ValueError(f"iter-{x}")
 
     @node
-    def record_loop(res: Result[int]) -> int:
-        loop_errors.append(res.unwrap_error())
+    def record_loop(err: ErrorRecord) -> int:
+        loop_errors.append(err)
         return len(loop_errors)
 
-    assert loop(safe(fail_loop) >> record_loop, max_steps=5).run(0) == 5
+    assert loop(fail_loop >> record_loop, max_steps=5).run(0) == 5
     assert [(e.node_name, e.node_path) for e in loop_errors] == [
-        ("fail_loop", f"/i{k}/s0/safe/@fail_loop") for k in range(5)
+        ("fail_loop", f"/i{k}/s0/@fail_loop") for k in range(5)
     ]
 
-    @node
+    @node(fallback=lambda err: err)
     def fail_frozen_slotted(x: int) -> int:
         raise _FrozenSlottedDomainError(f"FS{x}")
 
-    slotted_results = each(safe(fail_frozen_slotted), concurrency=1).run(
-        list(range(10))
-    )
+    slotted_results = each(fail_frozen_slotted, concurrency=1).run(list(range(10)))
     assert [
-        (r.unwrap_error().node_name, r.unwrap_error().node_path)
+        (r.node_name, r.node_path)
         for r in slotted_results
-    ] == [
-        ("fail_frozen_slotted", f"/e{i}/safe/@fail_frozen_slotted") for i in range(10)
+        if isinstance(r, ErrorRecord)
+    ] == [("fail_frozen_slotted", f"/e{i}/@fail_frozen_slotted") for i in range(10)]
+
+    # 0 GC leak: weakrefable exception raised inside fallback-handled node is reclaimed
+    exc_refs: list[weakref.ref[BaseException]] = []
+
+    @node(fallback=lambda err: err.message)
+    def raise_weakrefable(i: int) -> str:
+        err = _WeakrefableDomainError(f"ephemeral-{i}")
+        exc_refs.append(weakref.ref(err))
+        raise err
+
+    assert each(raise_weakrefable, concurrency=1).run([1, 2, 3]) == [
+        "ephemeral-1",
+        "ephemeral-2",
+        "ephemeral-3",
     ]
-
-
-def test_error_origins_cleanup_for_singleton_reuse_and_catch() -> None:
-    shared_val = ValueError("shared-value-error")
-    recorded_a: list[ErrorRecord] = []
-
-    @node
-    def raise_shared_a() -> int:
-        raise shared_val
-
-    @node
-    def raise_shared_b(prev: Result[int]) -> int:
-        recorded_a.append(prev.unwrap_error())
-        raise shared_val
-
-    res_second = (safe(raise_shared_a) >> safe(raise_shared_b)).run()
-    assert len(recorded_a) == 1
-    assert recorded_a[0].node_name == "raise_shared_a"
-    assert recorded_a[0].node_path == "/s0/safe/@raise_shared_a"
-    err_second = res_second.unwrap_error()
-    assert err_second.node_name == "raise_shared_b"
-    assert err_second.node_path == "/s1/safe/@raise_shared_b"
-
-    # Matched catch clears origin so fallback reusing the same weakrefable singleton
-    # gets attributed to the fallback node; unmatched catch keeps original origin.
-    shared_custom = _WeakrefableDomainError("shared-custom")
-
-    @node
-    def catch_try_shared() -> int:
-        raise shared_custom
-
-    @node
-    def catch_fb_shared() -> int:
-        raise shared_custom
-
-    res_catch_reuse = safe(
-        catch_try_shared | {_WeakrefableDomainError: catch_fb_shared}
-    ).run()
-    err_fb = res_catch_reuse.unwrap_error()
-    assert err_fb.node_name == "catch_fb_shared"
-    assert err_fb.node_path == "/safe/fb0/@catch_fb_shared"
-
-    @node
-    def unmatched_inner() -> int:
-        raise ValueError("pass-through")
-
-    @node
-    def unused_fb() -> int:
-        return 0
-
-    res_unmatched = safe(unmatched_inner | {KeyError: unused_fb}).run()
-    err_unmatched = res_unmatched.unwrap_error()
-    assert err_unmatched.node_name == "unmatched_inner"
-    assert err_unmatched.node_path == "/safe/try/@unmatched_inner"
+    gc.collect()
+    assert all(ref() is None for ref in exc_refs)
 
 
 def test_retry_middleware_notes_real_attempt_on_second_attempt_escape() -> None:
@@ -1576,9 +1552,8 @@ async def test_frozen_dataclass_exceptions_survive_node_timeouts() -> None:
     async def fail_slotted_timed(code: str) -> str:
         raise _FrozenSlottedDomainError(code)
 
-    @node
-    def recover(code: str, err: ErrorRecord) -> str:
-        return f"recovered:{code}:{err.type_name.split('.')[-1]}"
+    def recover(err: ErrorRecord) -> str:
+        return f"recovered:{err.type_name.split('.')[-1]}"
 
     for step, err_cls in (
         (fail_frozen_timed, _FrozenDomainError),
@@ -1588,11 +1563,11 @@ async def test_frozen_dataclass_exceptions_survive_node_timeouts() -> None:
             await rt.arun(step, "N1")
         assert node_to_err.value.code == "N1"
 
-        safe_res = await rt.arun(safe(step), "S1")
-        assert safe_res.unwrap_error().matches(err_cls)
+        fb_err = await rt.arun(step.with_fallback(lambda err: err), "S1")
+        assert isinstance(fb_err, ErrorRecord) and fb_err.matches(err_cls)
 
-        caught = await rt.arun(step | {err_cls: recover(err=CAUGHT_ERROR)}, "C1")
-        assert caught == f"recovered:C1:{err_cls.__name__}"
+        caught = await rt.arun(step.with_fallback(recover), "C1")
+        assert caught == f"recovered:{err_cls.__name__}"
 
 
 def test_custom_exception_with_non_exception_exceptions_tuple_is_not_group() -> None:
@@ -1605,9 +1580,8 @@ def test_custom_exception_with_non_exception_exceptions_tuple_is_not_group() -> 
     def fail_coded(x: str) -> str:
         raise _CodedTupleError(f"bad:{x}", ("code-1", "code-2"))
 
-    @node
-    def recover_coded(x: str, err: ErrorRecord) -> str:
-        return f"ok:{x}:{err.matches(_CodedTupleError)}:{len(err.sub_errors)}"
+    def recover_coded(err: ErrorRecord) -> str:
+        return f"ok:{err.matches(_CodedTupleError)}:{len(err.sub_errors)}"
 
     sample = _CodedTupleError("sample", ("code-1",))
     rec = ErrorRecord.from_exception(sample)
@@ -1618,15 +1592,9 @@ def test_custom_exception_with_non_exception_exceptions_tuple_is_not_group() -> 
     assert RetryPolicy(retry_on=(KeyError,)).should_retry(sample) is False
 
     rt = Runtime()
-    safe_res = rt.run(safe(fail_coded), "v1")
-    safe_err = safe_res.unwrap_error()
-    assert safe_err.matches(_CodedTupleError) and safe_err.sub_errors == ()
-    assert safe_err.node_name == "fail_coded"
+    fb_err = rt.run(fail_coded.with_fallback(lambda err: err), "v1")
+    assert isinstance(fb_err, ErrorRecord)
+    assert fb_err.matches(_CodedTupleError) and fb_err.sub_errors == ()
+    assert fb_err.node_name == "fail_coded"
 
-    assert (
-        rt.run(
-            fail_coded | {_CodedTupleError: recover_coded(err=CAUGHT_ERROR)},
-            "v2",
-        )
-        == "ok:v2:True:0"
-    )
+    assert rt.run(fail_coded.with_fallback(recover_coded), "v2") == "ok:True:0"

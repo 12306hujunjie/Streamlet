@@ -8,40 +8,33 @@ from typing import Any
 from typing_extensions import assert_never, assert_type
 
 from streamlet import (
-    CAUGHT_ERROR,
     ErrorRecord,
     Flow,
     FlowDefinitionError,
     InputValidationError,
     Node,
     OutputValidationError,
-    Result,
     RetryPolicy,
     RoutingError,
+    RunState,
     Runtime,
     StreamletError,
-    alias,
     current_context,
     each,
     loop,
     node,
     parallel,
     route,
-    safe,
 )
-from streamlet.compiler import CompiledFlow, PipeMode, ResolvedRef, compile_flow
+from streamlet.compiler import CompiledFlow, PipeMode, compile_flow
 from streamlet.exceptions import RetryExhaustedError
 from streamlet.executors import LocalExecutor, NodeExecutor
 from streamlet.nodes import (
-    Alias,
     AnyNode,
-    Bound,
-    Catch,
     Each,
     Loop,
     Parallel,
     Route,
-    Safe,
     Sequence,
     walk_nodes,
 )
@@ -49,6 +42,7 @@ from streamlet.plugins import (
     EMPTY_MAPPING,
     NO_PIPE,
     CheckpointMiddleware,
+    FallbackMiddleware,
     LoggingMiddleware,
     Middleware,
     NextCall,
@@ -72,6 +66,22 @@ from streamlet.serializers import (
 from streamlet.storage import MemoryStore, StateStore
 
 
+def _sync_fb_zero() -> int:
+    return 0
+
+
+def _sync_fb_err(err: ErrorRecord) -> str:
+    return err.message
+
+
+async def _async_fb_zero() -> None:
+    return None
+
+
+async def _async_fb_err(err: ErrorRecord) -> ErrorRecord:
+    return err
+
+
 @node
 def inc(x: int) -> int:
     return x + 1
@@ -89,15 +99,24 @@ def log_discard(x: int) -> str:
 
 @node
 def make_sub(x: int) -> Flow[str]:
-    return to_str(x)
+    del x
+    return to_str
+
+
+@node(fallback=_sync_fb_err)
+def inc_with_str_fb(x: int) -> int:
+    return x + 1
+
+
+@node(fallback=_async_fb_err)
+async def async_with_err_fb(x: int) -> int:
+    return x + 1
 
 
 def check_any_node_exhaustiveness(item: AnyNode) -> str:
     match item:
         case Node():
             return item.name
-        case Bound():
-            return item.format_expr()
         case Sequence():
             return str(len(item.nodes))
         case Parallel():
@@ -108,12 +127,6 @@ def check_any_node_exhaustiveness(item: AnyNode) -> str:
             return item.format_expr()
         case Loop():
             return str(item.max_steps)
-        case Safe():
-            return item.format_expr()
-        case Catch():
-            return item.format_expr()
-        case Alias():
-            return item.alias
         case _ as unreachable:
             assert_never(unreachable)
 
@@ -125,11 +138,26 @@ async def check_flow_inference() -> None:
     assert_type(await to_str.arun(1), str)
     assert_type(log_discard.run(1), None)
     assert_type(make_sub.run(1), str)
-    n_int: Node[[int], int] = inc
-    n_str: Node[[int], str] = to_str
-    n_discard: Node[[int], None] = log_discard
-    n_sub: Node[[int], str] = make_sub
-    del n_int, n_str, n_discard, n_sub
+    n_fb_dec_str: Node[[int], int | str] = inc_with_str_fb
+    assert_type(n_fb_dec_str.run(1), int | str)
+    n_fb_dec_err: Node[[int], int | ErrorRecord] = async_with_err_fb
+    assert_type(await n_fb_dec_err.arun(1), int | ErrorRecord)
+
+    n_named: Node[[int], int] = inc.with_name("inc_v2")
+    assert_type(n_named.run(1), int)
+
+    n_fb_zero: Node[[int], int] = inc.with_fallback(_sync_fb_zero)
+    assert_type(n_fb_zero.run(1), int)
+    n_fb_str: Node[[int], int | str] = inc.with_fallback(_sync_fb_err)
+    assert_type(n_fb_str.run(1), int | str)
+    n_fb_none: Node[[int], int | None] = inc.with_fallback(_async_fb_zero)
+    assert_type(n_fb_none.run(1), int | None)
+    n_fb_err: Node[[int], int | ErrorRecord] = inc.with_fallback(_async_fb_err)
+    assert_type(n_fb_err.run(1), int | ErrorRecord)
+    n_fb_lambda: Node[[int], int | str] = inc.with_fallback(lambda err: err.message)
+    assert_type(n_fb_lambda.run(1), int | str)
+    n_fb_clear: Node[[int], int] = inc.with_fallback(None)
+    assert_type(n_fb_clear.run(1), int)
 
     # Single-call node(fn, *, ...) and dynamic discard_output: bool fallback overloads
     def raw_sync(x: int) -> int:
@@ -139,18 +167,21 @@ async def check_flow_inference() -> None:
         return str(x)
 
     def raw_sub(x: int) -> Flow[str]:
-        return to_str(x)
+        del x
+        return to_str
 
     dynamic_flag: bool = False
     n_call_sync: Node[[int], int] = node(raw_sync, name="s", id="custom.s")
     n_call_async: Node[[int], str] = node(raw_async, name="a")
     n_call_sub: Node[[int], str] = node(raw_sub, name="sub")
+    n_call_fb: Node[[int], int | str] = node(raw_sync, fallback=_sync_fb_err)
     n_call_discard: Node[[int], None] = node(raw_sync, discard_output=True)
     n_call_dyn: Node[[int], Any] = node(raw_sync, discard_output=dynamic_flag)
     n_dec_dyn: Node[[int], Any] = node(discard_output=dynamic_flag)(raw_sync)
     assert_type(n_call_sync.run(1), int)
     assert_type(n_call_async.run(1), str)
     assert_type(n_call_sub.run(1), str)
+    assert_type(n_call_fb.run(1), int | str)
     assert_type(n_call_discard.run(1), None)
     assert_type(n_call_dyn.run(1), Any)
     assert_type(n_dec_dyn.run(1), Any)
@@ -162,7 +193,8 @@ async def check_flow_inference() -> None:
     assert_type(f_seq.run_with(args=(1,)), str)
     assert_type(await f_seq.arun_with(args=(1,)), str)
 
-    rt = Runtime(validate=None)
+    rt = Runtime(validate=None, store=MemoryStore())
+    assert_type(rt.store, StateStore | None)
     assert_type(rt.run(inc, 1), int)
     assert_type(await rt.arun(inc, 1), int)
     assert_type(rt.run(f_seq, 1), str)
@@ -170,7 +202,7 @@ async def check_flow_inference() -> None:
     assert_type(rt.run_with(f_seq, args=(1,)), str)
     assert_type(await rt.arun_with(inc, args=(1,)), int)
     assert_type(rt.run(log_discard, 1), None)
-    assert_type(rt.override(default_executor=None), Runtime)
+    assert_type(rt.override(default_executor=None, store=None), Runtime)
 
     c: CompiledFlow = f_seq.compile()
     assert_type(c, CompiledFlow)
@@ -181,8 +213,6 @@ async def check_flow_inference() -> None:
         _ = check_any_node_exhaustiveness(item)
     mode: PipeMode = PipeMode.UNPACK_PARALLEL
     assert_type(mode, PipeMode)
-    ref = ResolvedRef(target_static_path=("s0",), scope_depth=0, relative_path=("s0",))
-    assert_type(ref.relative_path, tuple[str, ...])
     assert_type(rt.run(compiled, 1), Any)
     assert_type(rt.run(c, 1), Any)
     assert_type(await rt.arun(compiled, 1), Any)
@@ -193,23 +223,7 @@ async def check_flow_inference() -> None:
     assert_type(await runner_proto.arun(f_seq.compile(), (1,)), Any)
 
 
-async def check_combinator_inference() -> None:
-    f_alias = alias("s", inc)
-    assert_type(f_alias, Flow[int])
-
-    f_safe = safe(to_str)
-    assert_type(f_safe, Flow[Result[str]])
-    res_str = f_safe.run(1)
-    assert_type(res_str, Result[str])
-    assert_type(res_str.unwrap_or("fallback"), str)
-    assert_type(res_str.unwrap_or(0), str | int)
-    assert_type(res_str.unwrap_error(), ErrorRecord)
-    res_int = safe(inc).run(1)
-    res_obj: Result[object] = res_int
-    assert_type(res_int.unwrap_or(0), int)
-    assert_type(res_int.unwrap_or("none"), int | str)
-    del res_obj
-
+async def check_combinator_and_state_inference() -> None:
     f_loop = loop(inc, until=lambda v: v.bit_length() > 3, max_steps=3)
     assert_type(f_loop, Flow[int])
 
@@ -233,6 +247,8 @@ async def check_combinator_inference() -> None:
     assert_type(f_each, Flow[list[int]])
     assert_type(f_each.run([1, 2]), list[int])
     assert_type(await f_each.arun([1, 2]), list[int])
+    f_each_fb = each(inc.with_fallback(_async_fb_zero))
+    assert_type(f_each_fb, Flow[list[int | None]])
     f_each_list = each([inc, to_str], concurrency=2)
     assert_type(f_each_list, Flow[list[Any]])
 
@@ -252,7 +268,6 @@ async def check_combinator_inference() -> None:
     f_route_list = route({"a": [inc, to_str]})
     assert_type(f_route_list, Flow[Any])
 
-    # Node.run / Node.arun preserve ParamSpec P
     @node
     def kw_node(a: int, *, flag: bool = False) -> str:
         return f"{a}:{flag}"
@@ -260,19 +275,31 @@ async def check_combinator_inference() -> None:
     assert_type(kw_node.run(1, flag=True), str)
     assert_type(await kw_node.arun(1, flag=True), str)
 
-    f_fb = inc | to_str
-    assert_type(f_fb, Flow[int | str])
-    f_fb_map = inc | {ValueError: to_str}
-    assert_type(f_fb_map, Flow[int | str])
     f_route_map = to_str >> {"a": inc, "b": inc}
     assert_type(f_route_map, Flow[int])
 
     _ = NO_PIPE
-    _ = CAUGHT_ERROR
-    assert_type(ErrorRecord.from_exception(ValueError("x")), ErrorRecord)
+    err_rec = ErrorRecord.from_exception(ValueError("x"))
+    assert_type(err_rec, ErrorRecord)
+    assert_type(err_rec.attempts, int)
+    assert_type(err_rec.exception, BaseException | None)
     assert_type(current_context().node.remaining_timeout(), float | None)
     assert_type(current_context().node.is_cancelled(), bool)
     assert_type(current_context().node.last_error, ErrorRecord | None)
+
+    state = current_context().state
+    assert_type(state, RunState)
+    assert_type(await state.get("k", 0), Any)
+    assert_type(await state.set("k", 1), None)
+    assert_type(await state.delete("k"), None)
+    assert_type(await state.keys(), list[str])
+    assert_type(await state.clear(), None)
+    assert_type(state.get_sync("k", 0), Any)
+    assert_type(state.set_sync("k", 1), None)
+    assert_type(state.delete_sync("k"), None)
+    assert_type(state.keys_sync(), list[str])
+    assert_type(state.clear_sync(), None)
+
     _ = RetryPolicy(
         delay_seconds=0.1,
         max_delay_seconds=5.0,
@@ -296,6 +323,7 @@ class _MyMiddleware:
         assert_type(call.remaining_timeout(), float | None)
         assert_type(call.is_cancelled(), bool)
         assert_type(call.last_error, ErrorRecord | None)
+        assert_type(call.state, RunState | None)
         return await call_next(call)
 
 
@@ -392,6 +420,7 @@ def check_plugin_conformance() -> None:
     exec_: NodeExecutor = LocalExecutor(tags="cpu")
     exec_gpu: NodeExecutor = LocalExecutor(tags={"gpu"})
     mw: Middleware = _MyMiddleware()
+    fb_mw: Middleware = FallbackMiddleware()
     log_mw: Middleware = LoggingMiddleware()
     retry_mw: Middleware = RetryMiddleware()
     val_mw: Middleware = PydanticValidationMiddleware()
@@ -401,13 +430,14 @@ def check_plugin_conformance() -> None:
         default_executor=LocalExecutor(),
         executors=(exec_, exec_gpu),
         middlewares=default_middlewares(before_retry=[log_mw, mw]),
+        store=MemoryStore(),
     )
     runner: FlowRunner = local
     wrapped: FlowRunner = _WrappedRunner(local)
 
     rt = Runtime(
         executors=[exec_],
-        middlewares=[retry_mw, val_mw, to_mw],
+        middlewares=[fb_mw, retry_mw, val_mw, to_mw],
     )
     assert_type(rt.runner, FlowRunner)
     assert_type(rt.override(validate=False), Runtime)

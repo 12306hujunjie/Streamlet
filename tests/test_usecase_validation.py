@@ -46,7 +46,7 @@ if sys.version_info >= (3, 12):
 else:
     from typing_extensions import TypedDict
 
-from streamlet import Flow, Node, RetryPolicy, Runtime, node
+from streamlet import Flow, Node, RetryPolicy, Runtime, current_context, node
 from streamlet.exceptions import InputValidationError, OutputValidationError
 from streamlet.plugins import NodeCall, dumps, loads
 from streamlet.plugins.validation import (
@@ -484,12 +484,13 @@ def test_validation_disable_opt_out_and_subflow_bypass() -> None:
         return x
 
     @node
-    def leaf(x: int) -> int:
-        return x + 1
+    def leaf() -> int:
+        return int(current_context().state.get_sync("x", 0)) + 1
 
     @node
     def make_subflow(x: int) -> Flow[int]:
-        return leaf(x)
+        current_context().state.set_sync("x", x)
+        return leaf
 
     @node
     def pass_int(x: int) -> int:
@@ -699,14 +700,6 @@ def test_posonly_optional_with_var_kwargs_validation_parity() -> None:
     def no_var_kw(x: int = 0, /) -> int:
         return x
 
-    @node
-    def src(v: int) -> int:
-        return v
-
-    @node(discard_output=True)
-    def void_src() -> None:
-        return None
-
     rt_val = Runtime(validate=True)
     rt_raw = Runtime(validate=False)
     expected_f = (10, 1, 2, {"x": 99, "y": 88})
@@ -725,11 +718,6 @@ def test_posonly_optional_with_var_kwargs_validation_parity() -> None:
     with pytest.raises(InputValidationError) as bad_kw:
         rt_val.run(g, x="bad")
     assert bad_kw.value.node_name == "g"
-
-    assert rt_val.run(src >> f(x=99, y=88), 10) == expected_f
-    assert rt_raw.run(src >> f(x=99, y=88), 10) == expected_f
-    assert rt_val.run(void_src >> g(x=99)) == (0, {"x": 99})
-    assert rt_raw.run(void_src >> g(x=99)) == (0, {"x": 99})
 
     with pytest.raises(InputValidationError, match="Invalid arguments for node"):
         rt_val.run(no_var_kw, x=99)
@@ -1139,9 +1127,8 @@ def test_validation_plan_complex_signatures_node_path_and_cache_lifecycle() -> N
     def bad_stream() -> Iterable[int]:
         return iter(["1", "oops"])  # type: ignore[arg-type]
 
-    flow_in = complex_sig(kw_only="ok")
     with pytest.raises(InputValidationError) as in_err:
-        rt.run(flow_in, "bad")
+        rt.run(complex_sig, "bad", kw_only="ok")
     assert in_err.value.node_path == "/@complex_sig"
 
     with pytest.raises(OutputValidationError) as out_err:

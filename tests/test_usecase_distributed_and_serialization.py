@@ -13,12 +13,12 @@ import subprocess
 import sys
 import threading
 import types
+from enum import Enum
 from typing import Any
 
 import pytest
 
 from streamlet import (
-    CAUGHT_ERROR,
     ErrorRecord,
     FlowDefinitionError,
     InputValidationError,
@@ -37,7 +37,6 @@ from streamlet.exceptions import (
 )
 from streamlet.nodes import (
     EMPTY_MAPPING,
-    Bound,
     Route,
     structure_hash,
 )
@@ -132,26 +131,37 @@ def test_cyclic_exception_and_signal_roundtrip() -> None:
 
 
 def test_compiled_flow_context_and_transient_field_serialization() -> None:
-    compiled = wf.build_ref_flow().compile()
+    compiled = wf.build_state_flow().compile()
     restored = loads(dumps(compiled))
     assert restored == compiled and hash(restored) == hash(compiled)
     assert restored.structure_hash == compiled.structure_hash
     assert restored.pipe_modes == compiled.pipe_modes
     assert restored.loop_repeat_modes == compiled.loop_repeat_modes
-    assert restored.resolved_refs == compiled.resolved_refs
-    assert restored.saved_output_paths == compiled.saved_output_paths
     assert restored.tags == compiled.tags
-    assert restored.node_specs[wf.double_value.id].fn is wf.double_value.fn
+    assert restored.node_specs[wf.save_and_double.id].fn is wf.save_and_double.fn
     assert Runtime().run(restored, 6) == 24
     assert copy.deepcopy(compiled) == compiled
 
-    restored_node = loads(dumps(wf.double_value))
-    assert restored_node == wf.double_value and hash(restored_node) == hash(
-        wf.double_value
-    )
-    assert restored_node.spec.fn is wf.double_value.fn
-    assert loads(dumps(wf.double_value >> wf.add_numbers(b=3))).run(5) == 13
+    named_fb = wf.fail_with_fallback.with_name("custom_fail")
+    for clone in (
+        lambda obj: pickle.loads(pickle.dumps(obj)),
+        lambda obj: loads(dumps(obj)),
+        copy.deepcopy,
+    ):
+        cloned = clone(named_fb)
+        assert cloned == named_fb
+        assert hash(cloned) == hash(named_fb)
+        assert cloned.spec.fn is wf.fail_with_fallback.fn
+        assert Runtime().run(cloned, 9) == "recovered:custom_fail:1:boom:9"
+
     assert loads(dumps(parallel(wf.double_value, wf.double_value))).run(4) == (8, 8)
+
+    # ErrorRecord strips live exception on pickle/cloudpickle while preserving equality
+    live_err = ErrorRecord.from_exception(ValueError("unpicklable-live"))
+    assert live_err.exception is not None
+    for cloned_err in (pickle.loads(pickle.dumps(live_err)), loads(dumps(live_err))):
+        assert cloned_err == live_err and hash(cloned_err) == hash(live_err)
+        assert cloned_err.exception is None
 
     fc = FlowContext(
         "r1", "f1", NodeContext("/@x", 2), metadata={"m": 1}, _resources={"k": 9}
@@ -162,7 +172,7 @@ def test_compiled_flow_context_and_transient_field_serialization() -> None:
     assert restored_nctx.remaining_timeout() is None
     assert restored_nctx.is_cancelled() is False
 
-    # NodeCall strips local-only resources & cancel_event, preserving timeout_seconds
+    # NodeCall strips local-only resources, state & cancel_event, preserving timeout
     call_transient = NodeCall(
         run_id="r-lock",
         flow_name="f-lock",
@@ -176,13 +186,14 @@ def test_compiled_flow_context_and_transient_field_serialization() -> None:
     restored_call = loads(dumps(call_transient))
     assert restored_call.resources == EMPTY_MAPPING
     assert restored_call.cancel_event is None
+    assert restored_call.state is None
     assert restored_call.timeout_seconds == 12.5
     assert restored_call.remaining_timeout() == 12.5
     assert restored_call.is_cancelled() is False
 
 
 def test_real_spawn_process_pool_cloudpickle_execution() -> None:
-    compiled = wf.build_ref_flow().compile()
+    compiled = wf.build_state_flow().compile()
     multiplier = 7
 
     @node
@@ -190,9 +201,14 @@ def test_real_spawn_process_pool_cloudpickle_execution() -> None:
         return x * multiplier
 
     closure_compiled = (closure_mul >> node(lambda x: x + 1)).compile()
+    fb_compiled = (
+        wf.fail_with_fallback.with_name("spawn_fb")
+        .with_fallback(lambda err: f"lambda:{err.node_name}:{err.message}")
+        .compile()
+    )
 
     ctx = multiprocessing.get_context("spawn")
-    with concurrent.futures.ProcessPoolExecutor(max_workers=2, mp_context=ctx) as pool:
+    with concurrent.futures.ProcessPoolExecutor(max_workers=1, mp_context=ctx) as pool:
         call1 = NodeCall(
             run_id="r1",
             flow_name="f1",
@@ -243,6 +259,12 @@ def test_real_spawn_process_pool_cloudpickle_execution() -> None:
             ).result(timeout=20)
             == 36
         )
+        assert (
+            pool.submit(
+                wf.worker_run_serialized_compiled, dumps(fb_compiled), 4
+            ).result(timeout=20)
+            == "lambda:spawn_fb:boom:4"
+        )
 
         orig = RetryExhaustedError(
             "exhausted",
@@ -272,7 +294,6 @@ def test_node_serialization_adversarial_identity_and_broken_ref_deserialization(
     assert copy.deepcopy(wrapped_node).run(5) == 105
     assert loads(dumps(wrapped_node)).run(5) == 105
 
-    # Same-module @node redefinition keeps distinct identities across dumps/loads
     temp_mod = types.ModuleType("_streamlet_redef_test_mod")
     temp_mod.__spec__ = types.SimpleNamespace(name=temp_mod.__name__)  # type: ignore[assignment]
     sys.modules[temp_mod.__name__] = temp_mod
@@ -297,7 +318,6 @@ def test_node_serialization_adversarial_identity_and_broken_ref_deserialization(
         assert loads(dumps(temp_mod.first)).run(5) == 6
         assert loads(dumps(temp_mod.second)).run(5) == 105
 
-        # By-reference serialization fails cleanly when module attribute is corrupted
         payload = dumps(temp_mod.target)
         monkeypatch.setattr(
             temp_mod,
@@ -307,7 +327,6 @@ def test_node_serialization_adversarial_identity_and_broken_ref_deserialization(
         with pytest.raises(AttributeError, match=r"callable \.spec\.fn"):
             loads(payload)
 
-        # Exploding descriptor falls back to by-value serialization without crashing
         class _ExplodingHolder:
             @property
             def spec(self) -> Any:
@@ -324,7 +343,6 @@ def test_node_serialization_adversarial_identity_and_broken_ref_deserialization(
     finally:
         sys.modules.pop(temp_mod.__name__, None)
 
-    # Dynamic module without __spec__ serializes safely by value
     nospec_mod = types.ModuleType("_streamlet_nospec_mod")
     sys.modules[nospec_mod.__name__] = nospec_mod
     try:
@@ -339,7 +357,6 @@ def test_node_serialization_adversarial_identity_and_broken_ref_deserialization(
     finally:
         sys.modules.pop(nospec_mod.__name__, None)
 
-    # exec(__main__) and deleted module attribute survive deepcopy & cloudpickle
     ns: dict[str, Any] = {"__name__": "__main__", "node": node}
     exec("@node\ndef repl_fn(x: int) -> int:\n    return x + 1\n", ns)
     assert copy.deepcopy(ns["repl_fn"]).run(4) == 5
@@ -381,30 +398,22 @@ def test_structure_hash_sensitivity_and_metadata_invariance() -> None:
     def s_b(x: int) -> int:
         return x
 
-    @node
-    def s_c(x: int, ref: int) -> int:
-        return x + ref
-
     assert structure_hash(f1) != structure_hash(f2)
+    assert structure_hash(f1.with_name("n2")) == structure_hash(f2)
+    assert structure_hash(f1.with_fallback(wf.default_fallback_zero)) != structure_hash(
+        f1
+    )
+    assert structure_hash(
+        f1.with_fallback(wf.default_fallback_zero).with_fallback(None)
+    ) == structure_hash(f1)
     tuned = node(
         id="same", name="n1", retry=3, timeout=5.0, tags="gpu", metadata={"k": 1}
     )(f1.fn)
     assert structure_hash(f1) == structure_hash(tuned)
-    assert structure_hash(s_a >> s_b >> s_c(ref=s_a.output)) != structure_hash(
-        s_a >> s_b >> s_c(ref=s_b.output)
-    )
-    assert structure_hash(s_a | s_c(ref=CAUGHT_ERROR)) != structure_hash(
-        s_a | s_c(ref=1)
-    )
     assert structure_hash(parallel(parallel(s_a), s_b)) != structure_hash(
         parallel(parallel(s_a, s_b))
     )
-    assert structure_hash(Bound(Bound(s_a, args=(1,)), args=(2,))) != structure_hash(
-        Bound(s_a, args=(1, 2))
-    )
     assert structure_hash(n_ab_c) != structure_hash(n_a_bc)
-
-    from enum import Enum
 
     class EnumA(Enum):
         OK = "ok"
@@ -417,26 +426,29 @@ def test_structure_hash_sensitivity_and_metadata_invariance() -> None:
     )
 
 
-def test_route_hash_and_error_formatting_determinism_across_pythonhashseed() -> None:
+def test_hash_and_error_formatting_determinism_across_4_pythonhashseed() -> None:
     probe_code = """
 import json
 from enum import Enum
-from streamlet import RoutingError, node, route
+from streamlet import ErrorRecord, RoutingError, node, route
 from streamlet.nodes import structure_hash
 
 class Mode(Enum):
     FAST = "fast"
     SLOW = "slow"
 
+def fb_default(err: ErrorRecord) -> int:
+    return err.attempts
+
 @node
 def target() -> int:
     return 1
 
 r = route({
-    "alpha": target,
-    42: target,
+    "alpha": target.with_name("t_alpha"),
+    42: target.with_fallback(fb_default),
     False: target,
-    Mode.FAST: target,
+    Mode.FAST: target.with_name("t_fast").with_fallback(fb_default),
 })
 try:
     r.run(Mode.SLOW)
@@ -448,7 +460,7 @@ print(json.dumps({
 }))
 """
     outputs = []
-    for seed in ("1", "42", "99999"):
+    for seed in ("1", "42", "12345", "99999"):
         env = {**os.environ, "PYTHONHASHSEED": seed}
         proc = subprocess.run(
             [sys.executable, "-c", probe_code],
@@ -459,6 +471,6 @@ print(json.dumps({
         )
         outputs.append(json.loads(proc.stdout))
 
-    assert outputs[0] == outputs[1] == outputs[2]
+    assert outputs[0] == outputs[1] == outputs[2] == outputs[3]
     assert "0x" not in outputs[0]["err"]
     assert "Mode.SLOW" in outputs[0]["err"]

@@ -4,8 +4,20 @@ from __future__ import annotations
 
 from typing import Any
 
-from streamlet import Flow, Runtime, alias, current_context, node
+from streamlet import ErrorRecord, Flow, Runtime, current_context, node
 from streamlet.plugins import NodeCall, dumps, loads, run_node_callable_sync
+
+
+def default_fallback_zero() -> int:
+    return 0
+
+
+def recover_with_error(err: ErrorRecord) -> str:
+    return f"recovered:{err.node_name}:{err.attempts}:{err.message}"
+
+
+async def async_recover_with_error(err: ErrorRecord) -> str:
+    return f"async:{err.node_name}:{err.attempts}:{err.message}"
 
 
 @node
@@ -13,7 +25,7 @@ def double_value(x: int) -> int:
     return x * 2
 
 
-@node(id="custom.alias", name="adder", metadata={"tier": "worker"})
+@node(id="custom.adder", name="adder", metadata={"tier": "worker"})
 def add_numbers(a: int, b: int) -> int:
     return a + b
 
@@ -25,13 +37,24 @@ def read_remaining_timeout(x: int) -> tuple[int, bool]:
 
 
 @node
-def combine_with_orig(x: int, orig: int) -> int:
-    return x + orig
+def save_and_double(x: int) -> int:
+    current_context().state.set_sync("orig", x * 2)
+    return x * 2
 
 
-def build_ref_flow() -> Flow[int]:
-    first = alias("first", double_value)
-    return first >> combine_with_orig(orig=first.output)
+@node
+def combine_with_state(x: int) -> int:
+    orig = current_context().state.get_sync("orig", 0)
+    return x + int(orig)
+
+
+@node(fallback=recover_with_error)
+def fail_with_fallback(x: int) -> int:
+    raise ValueError(f"boom:{x}")
+
+
+def build_state_flow() -> Flow[int]:
+    return save_and_double.with_name("first") >> combine_with_state
 
 
 def worker_run_serialized_call(payload: bytes) -> Any:

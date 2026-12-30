@@ -55,23 +55,22 @@ jobs:
         from immutables import Map as FrozenMap
         from pydantic import BaseModel
         from streamlet import (
-            CAUGHT_ERROR,
             ErrorRecord,
             FlowDefinitionError,
             InputValidationError,
             OutputValidationError,
             RetryPolicy,
             RoutingError,
+            RunState,
             Runtime,
-            alias,
             current_context,
             each,
+            loop,
             node,
             parallel,
             route,
-            safe,
         )
-        from streamlet.plugins import dumps, loads
+        from streamlet.plugins import FallbackMiddleware, dumps, loads
 
         pyproject_text = Path("pyproject.toml").read_text(encoding="utf-8")
         match = re.search(r"(?m)^version\s*=\s*\"([^\"]+)\"", pyproject_text)
@@ -81,7 +80,7 @@ jobs:
             f"streamlet.__version__={streamlet.__version__!r}"
         )
 
-        assert len(streamlet.__all__) == 20
+        assert len(streamlet.__all__) == 17
         for mod in (
             "streamlet",
             "streamlet.exceptions",
@@ -90,29 +89,26 @@ jobs:
             "streamlet.serializers.protocol",
             "streamlet.serializers.cloudpickle",
             "streamlet.serializers.json",
+            "streamlet.storage",
+            "streamlet.storage.protocol",
+            "streamlet.storage.memory",
             "streamlet.nodes",
             "streamlet.nodes.base",
             "streamlet.nodes.node",
-            "streamlet.nodes.bound",
-            "streamlet.nodes.alias",
             "streamlet.nodes.sequence",
             "streamlet.nodes.parallel",
             "streamlet.nodes.each",
             "streamlet.nodes.route",
             "streamlet.nodes.loop",
-            "streamlet.nodes.safe",
-            "streamlet.nodes.catch",
             "streamlet.nodes.tree",
             "streamlet.flow",
             "streamlet.compiler",
             "streamlet.executors",
             "streamlet.executors.protocol",
             "streamlet.executors.local",
-            "streamlet.storage",
-            "streamlet.storage.protocol",
-            "streamlet.storage.memory",
             "streamlet.plugins",
             "streamlet.plugins.protocols",
+            "streamlet.plugins.fallback",
             "streamlet.plugins.validation",
             "streamlet.plugins.timeout",
             "streamlet.plugins.retry",
@@ -132,16 +128,18 @@ jobs:
         import streamlet.serializers as _serializers
         import streamlet.storage as _storage
         from streamlet.runtime import default_middlewares
-        assert len(_nodes.__all__) == 31
-        assert len(_nodes.NODE_TYPES) == 10
+        assert len(_nodes.__all__) == 23
+        assert len(_nodes.NODE_TYPES) == 6
         assert len(_serializers.__all__) == 5
         assert len(_executors.__all__) == 2
         assert len(_storage.__all__) == 2
-        assert len(_plugins.__all__) == 24
+        assert len(_plugins.__all__) == 25
         assert len(_runners.__all__) == 2
+        mws = default_middlewares()
+        assert isinstance(mws[0], FallbackMiddleware)
         assert not any(
             isinstance(mw, (_plugins.RunTrackerMiddleware, _plugins.CheckpointMiddleware))
-            for mw in default_middlewares()
+            for mw in mws
         )
 
         class Score(BaseModel):
@@ -166,6 +164,9 @@ jobs:
 
         @node
         def extract(s: Score) -> int:
+            ctx = current_context()
+            assert isinstance(ctx.state, RunState)
+            ctx.state.set_sync("score", s.value)
             return s.value
 
         @node
@@ -173,17 +174,19 @@ jobs:
             return "high" if n >= 5 else "low"
 
         @node
-        def fmt(label: str, score: int) -> str:
-            return f"{label}:{score}"
+        def fmt_high() -> str:
+            return f"H:{current_context().state.get_sync(\"score\")}"
 
         @node
-        def handle_err(err: ErrorRecord) -> str:
-            return err.type_name
+        def fmt_low() -> str:
+            return f"L:{current_context().state.get_sync(\"score\")}"
 
-        scored = alias("scored", score_it >> extract)
-        routed = scored >> tag_label >> route(
-            {"high": fmt(label="H", score=scored.output)},
-            default=fmt(label="L", score=scored.output),
+        def recover_err(err: ErrorRecord) -> str:
+            return f"{err.type_name}:{err.attempts}"
+
+        routed = score_it.with_name("score") >> extract >> tag_label >> route(
+            {"high": fmt_high},
+            default=fmt_low,
         )
         flow = parallel(routed, each(node(lambda v: int(v) * 2, id="smoke.dbl")))
         compiled = flow.compile()
@@ -195,13 +198,22 @@ jobs:
         assert rt.run_with(routed, args=("4",), run_id="smoke-1") == "H:5"
         assert attempts == 2
         assert rt.run(each(node(lambda v: int(v) * 2, id="smoke.dbl2")), [2, 3]) == [4, 6]
+        assert rt.run(loop(node(lambda n: n + 1, id="smoke.inc"), max_steps=3), 1) == 4
 
-        miss = safe(route({"only": node(lambda: "ok", id="smoke.ok")})).run("other")
-        assert not miss.ok and miss.error is not None and miss.error.matches(RoutingError)
-        bad_in = safe(extract).run("not-a-score")
-        assert not bad_in.ok and bad_in.error is not None and bad_in.error.matches(InputValidationError)
-        caught = (node(lambda: (_ for _ in ()).throw(ValueError("x")), id="smoke.fail") | {ValueError: handle_err(err=CAUGHT_ERROR)}).run()
-        assert caught == "builtins.ValueError"
+        bad_in = extract.with_fallback(lambda err: err.matches(InputValidationError)).run("not-a-score")
+        assert bad_in is True
+        fail_node = node(
+            lambda: (_ for _ in ()).throw(ValueError("x")),
+            id="smoke.fail",
+            fallback=recover_err,
+        )
+        assert fail_node.run() == "builtins.ValueError:1"
+        try:
+            route({"only": node(lambda: "ok", id="smoke.ok")}).run("other")
+        except RoutingError:
+            pass
+        else:
+            raise AssertionError("route() must raise RoutingError")
         try:
             parallel()
         except FlowDefinitionError:
@@ -259,9 +271,7 @@ jobs:
 
     - name: Publish test results
       uses: EnricoMi/publish-unit-test-result-action@v2
-      if: >-
-        always()
-        && (github.event_name != 'pull_request' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+      if: always()
       with:
         files: reports/junit.xml
         check_name: "Unit Test Results (Python ${{ matrix.python-version }})"

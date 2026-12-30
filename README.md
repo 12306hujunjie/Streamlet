@@ -2,17 +2,17 @@
 
 [![Tests](https://github.com/12306hujunjie/Streamlet/actions/workflows/test.yml/badge.svg)](https://github.com/12306hujunjie/Streamlet/actions/workflows/test.yml) [![codecov](https://codecov.io/gh/12306hujunjie/Streamlet/branch/main/graph/badge.svg)](https://codecov.io/gh/12306hujunjie/Streamlet) [![PyPI](https://img.shields.io/pypi/v/streamlet-py.svg)](https://pypi.org/project/streamlet-py/) [![Python](https://img.shields.io/pypi/pyversions/streamlet-py.svg)](https://pypi.org/project/streamlet-py/) [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-**通用 Python 并发韧性流水线**——把普通 `def` / `async def` 函数拼成流程，自动接管同步/异步混排、并发限流、超时重试、Pydantic 输入输出校验与故障隔离。
+**通用 Python 并发韧性流水线**——把普通 `def` / `async def` 函数拼成流程，自动接管同步/异步混排、并发限流、超时重试、节点兜底、Pydantic 输入输出校验与运行期状态共享。
 
-写数据处理脚本、接口聚合或 AI Agent 流水线时，业务本身往往只有几十行函数，真正把代码写乱的是到处重复的并发限流、重试循环、超时取消、异常兜底和入参出参校验。Streamlet 让你直接用 `@node` 和几个直观组合函数把普通函数拼成流程，本地零服务依赖即可开箱运行，需要接入追踪日志、结果缓存或自定义执行器时也能按需扩展。
+写数据处理脚本、接口聚合或 AI Agent 流水线时，业务本身往往只有几十行函数，真正把代码写乱的是到处重复的并发限流、重试循环、超时取消、异常降级、跨步传值和入参出参校验。Streamlet 仅用 **6 个纯正交控制流节点**（`@node`、`>>`、`parallel`、`each`、`route`、`loop`）搭配 **`Node(fallback=...)` 节点级兜底**与 **`ctx.state` 运行期状态**，让你把普通 Python 函数直接拼成清晰可靠的流水线，本地零服务依赖即可开箱运行。
 
 ## 核心特色
 
-- **函数直接拼成流程**：用 `>>` 串联、`parallel()` / `[a, b]` 并行、`each()` / `[fn, ...]` 批量并发限流、`route()` / `{k: b}` 条件分支、`|` 异常兜底、`loop()` 循环，以及 `alias()` + `.output` 跨步引用前面步骤的结果。
-- **同步与异步无缝混排**：`def` 与 `async def` 函数随意混用，内置并发上限、单步超时与指数退避重试，不再手写信号量和重试样板代码。
-- **开箱即用的 Pydantic 校验与输出自愈**：直接根据函数类型注解自动校验和转换输入输出；配合 `RetryPolicy`，当模型返回格式不合法时自动重试直到输出合格。
-- **保留普通 Python 函数体验**：被 `@node` 装饰的函数保留完整类型提示，通过 `.fn` 随时独立做单元测试。
-- **按需扩展，不改业务代码**：本地直接运行；需要时通过中间件、执行器、存储或序列化插件即可挂载追踪日志、缓存断点或多进程/GPU 派发。
+- **6 个正交控制流节点**：`@node` 包装普通函数，用 `>>` 串联、`parallel()` / `[a, b]` 并行、`each()` / `[fn, ...]` 批量并发限流、`route()` / `{k: b}` 条件分支、`loop()` / `* n` 有界循环，概念极少、组合自由。
+- **节点级统一容错 `fallback`**：通过 `@node(fallback=...)` 或 `node.with_fallback(...)` 声明 0 参或 1 参（接收 `ErrorRecord`）同步/异步兜底函数；重试耗尽、超时、校验失败或业务异常都能平滑降级，批量处理时返回 `None` 或 `ErrorRecord` 即可轻松实现部分失败容忍。
+- **跨步状态 `ctx.state`**：通过 `current_context().state`（异步 `await ctx.state.get/set/...`，同步 `ctx.state.get_sync/set_sync/...`）在同一次运行的任意步骤与并发分支间安全共享数据，底层复用统一的 `StateStore`（默认有界 LRU `MemoryStore`），按 `run_id` 自动隔离。
+- **同步与异步无缝混排 + Pydantic 自愈**：`def` 与 `async def` 随意混排，自动按类型注解做入参/出参校验；配合 `RetryPolicy`，当模型返回格式不合法时自动读取 `ctx.node.last_error` 完成自愈重试。
+- **保留普通 Python 函数体验 & 按需扩展**：被 `@node` 装饰的函数保留完整类型提示，通过 `.fn` 随时独立单测；需要追踪、断点缓存、自定义存储或 GPU/多进程派发时通过 5 个 1 对 1 扩展包按需挂载。
 
 ## 30 秒快速开始
 
@@ -60,7 +60,7 @@ assert asyncio.run(batch.arun(["  Fast & Clean  ", "  Async Ready  "])) == [
 
 ### 1. 串联、并行与批量并发限流
 
-用 `parallel(a, b)`（或内联简写 `[a, b]`）同时跑多个分支：当下游必填参数个数刚好等于并行分支数时，Streamlet 会自动把结果拆开传给下游（**提示**：待解包接收并行结果的参数勿设默认值；如需整体接收结果 `tuple`，用单参或给后续参数设默认值即可）；用 `each(fn, concurrency=...)`（或简写 `[fn, ...]`）对列表里的每条数据并发处理并控制并发上限：
+用 `parallel(a, b)`（或内联简写 `[a, b]`）同时跑多个分支：当下游必填参数个数刚好等于并行分支数时，Streamlet 会自动把结果拆开传给下游（如需整体接收结果 `tuple`，用单参或给后续参数设默认值即可）；用 `each(fn, concurrency=...)`（或简写 `[fn, ...]`）对列表里的每条数据并发处理并控制并发上限：
 
 ```python
 from streamlet import Runtime, each, node, parallel
@@ -108,53 +108,50 @@ assert Runtime(concurrency=2).run(batch_ids >> [user_flow, ...]) == [
 ]
 ```
 
-### 2. 条件分支与跨步引用上游结果
+### 2. 条件分支与 `ctx.state` 跨步共享状态
 
-用 `route({key: branch}, default=...)` 按上一步返回值走不同分支；如果后面步骤还要用到前面某一步的结果，用 `alias()` 给步骤起个别名，再用 `.output` 直接传参即可：
+用 `route({key: branch}, default=...)` 按上一步返回值走不同分支；需要跨步共享数据时，在任意节点通过 `current_context().state` 读写当前运行的隔离状态（`async def` 用 `await ctx.state.get/set`，普通 `def` 用 `ctx.state.get_sync/set_sync`），并用 `.with_name(...)` 给复用节点起清晰路径名：
 
 ```python
-from streamlet import alias, node, route
+from streamlet import current_context, node, route
 
 
 @node
-def load_user(user_id: str) -> dict[str, str]:
-    return {"id": user_id, "tier": "vip" if user_id.startswith("v") else "std"}
-
-
-@node
-def classify(user: dict[str, str]) -> str:
+def load_user(user_id: str) -> str:
+    user = {"id": user_id, "tier": "vip" if user_id.startswith("v") else "std"}
+    current_context().state.set_sync("user", user)
     return user["tier"]
 
 
 @node
-def vip_channel(user: dict[str, str]) -> str:
+async def vip_channel() -> str:
+    user = await current_context().state.get("user")
     return f"priority:{user['id']}"
 
 
 @node
-def std_channel(user: dict[str, str]) -> str:
+def std_channel() -> str:
+    user = current_context().state.get_sync("user")
     return f"normal:{user['id']}"
 
 
-loaded = alias("user", load_user)
-route_flow = (
-    loaded
-    >> classify
-    >> route(
-        {"vip": vip_channel(user=loaded.output)},
-        default=std_channel(user=loaded.output),
-    )
+route_flow = load_user.with_name("load") >> route(
+    {"vip": vip_channel},
+    default=std_channel,
 )
 assert route_flow.run("v-01") == "priority:v-01"
 assert route_flow.run("u-99") == "normal:u-99"
 ```
 
-### 3. 故障隔离 `safe()`、异常兜底、条件重试与超时
+### 3. 节点级容错 `fallback`、条件重试、超时与批量部分失败
 
-用 `@node(retry=..., timeout=...)` 给不稳定接口加重试和超时，通过 `RetryPolicy(retry_if=...)` 按状态码等条件精准过滤可重试异常（例如只重试 429/503，400 立刻停止）；用 `|` 指定异常兜底并用 `CAUGHT_ERROR` 拿到出错详情；在批量处理中用 `safe()` 把单条失败包成 `Result`，搭配 `unwrap_or()` / `unwrap_error()` 简洁处理结果（如需显式捕获超时或重试耗尽异常，可从 `streamlet.exceptions` 导入 `NodeTimeoutError`、`RetryExhaustedError`）：
+用 `@node(retry=..., timeout=..., fallback=...)` 或 `.with_fallback(...)` 把重试、超时与降级收口在节点上：
+- `RetryPolicy(retry_if=...)` 按状态码精准过滤可重试异常（例如只重试 429/503，400 立刻停止）；
+- `fallback` 支持 0 参默认值或 1 参 `ErrorRecord`（同步或 `async def` 均可），处于重试与校验最外层，重试耗尽/超时/校验失败均可平滑兜底；
+- 在 `each()` / `parallel()` 批量场景下，`with_fallback(lambda err: err)` 或 `with_fallback(lambda: None)` 即可实现优雅的部分失败隔离：
 
 ```python
-from streamlet import CAUGHT_ERROR, ErrorRecord, Result, RetryPolicy, node, safe
+from streamlet import ErrorRecord, RetryPolicy, each, node
 
 
 class ApiError(RuntimeError):
@@ -181,32 +178,23 @@ def flaky_api(x: int) -> int:
     return x * 2
 
 
-@node
+def recover_parse(err: ErrorRecord) -> str:
+    return f"fallback({err.node_name}):{err.matches(ValueError)}"
+
+
+@node(fallback=recover_parse)
 def parse_positive(x: int) -> int:
     if x < 0:
         raise ValueError(f"negative: {x}")
     return x * 10
 
 
-@node
-def fallback(x: int, err: ErrorRecord) -> str:
-    return f"fallback({x}):{err.matches(ValueError)}"
-
-
 assert flaky_api.run(5) == 10
-assert (
-    (parse_positive | {ValueError: fallback(err=CAUGHT_ERROR)}).run(-3)
-    == "fallback(-3):True"
-)
+assert parse_positive.run(-3) == "fallback(parse_positive):True"
 
-# safe() 把成功或失败都包装成 Result，用 unwrap_or() / unwrap_error() 处理
-results: list[Result[int]] = [
-    safe(parse_positive).run(-1),
-    safe(parse_positive).run(4),
-]
-assert results[0].unwrap_or(0) == 0
-assert results[0].unwrap_error().matches(ValueError)
-assert results[1].unwrap_or(0) == 40
+# 批量场景通过 with_fallback 隔离单条失败（返回 None 或 ErrorRecord）
+safe_batch = each(parse_positive.with_fallback(lambda: None))
+assert safe_batch.run([2, -1, 4]) == [20, None, 40]
 ```
 
 ### 4. Pydantic 校验与输出自愈重试
@@ -252,10 +240,10 @@ assert isinstance(res, Summary) and res.score == 95
 
 ### 5. 循环迭代与动态子流
 
-用 `loop(body, until=..., max_steps=...)` 或 `body * n` 做有上限的循环；如果下一步流程要在运行时临时决定（例如 Agent 按条件规划后续步骤），节点直接返回一个新的 `Flow` 即可自动衔接执行：
+用 `loop(body, until=..., max_steps=...)` 或 `body * n` 做有上限的循环；如果下一步流程要在运行时临时决定（例如 Agent 按条件规划后续步骤），节点先写入 `ctx.state` 再直接返回一个新的 `Flow` 即可自动衔接执行（同一次运行共享 `run_id` 与 `ctx.state`）：
 
 ```python
-from streamlet import Flow, loop, node
+from streamlet import Flow, current_context, loop, node
 
 
 @node
@@ -269,14 +257,16 @@ assert (improve * 3).run(0) == 75
 
 
 @node
-def notify(msg: str) -> str:
+def notify() -> str:
+    msg = str(current_context().state.get_sync("msg"))
     return f"sent:{msg}"
 
 
 @node
 def dynamic_plan(urgent: bool) -> Flow[str]:
     tag = "SMS" if urgent else "EMAIL"
-    return notify(msg=f"[{tag}] done")
+    current_context().state.set_sync("msg", f"[{tag}] done")
+    return notify
 
 
 assert dynamic_plan.run(True) == "sent:[SMS] done"
@@ -284,7 +274,7 @@ assert dynamic_plan.run(True) == "sent:[SMS] done"
 
 ### 6. 运行时配置、覆盖、测试与自定义中间件
 
-用 `Runtime` 统一注入共享资源、并发上限与中间件，用 `rt.override(...)` 派生不同环境配置，用 `with rt:` + `flow.run_with(...)`（或 `rt.run_with(...)`）传入 `run_id` 与 `metadata`；编写单元测试时，优先通过 `Runtime(resources=...)` 注入假依赖，如需无侵入替换已有节点（含远端/GPU 标签节点），可使用 [插件开发指南中的 `MockExecutor` 测试配方](docs/插件开发指南.md#4-实用插件配方业务流单元测试依赖注入与-mockexecutor)：
+用 `Runtime` 统一注入共享资源、存储后端（`store=`）、并发上限与中间件，用 `rt.override(...)` 派生不同环境配置，用 `with rt:` + `flow.run_with(...)`（或 `rt.run_with(...)`）传入 `run_id` 与 `metadata`；编写单元测试时，优先通过 `Runtime(resources=...)` 注入假依赖，如需无侵入替换已有节点（含远端/GPU 标签节点），可使用 [插件开发指南中的 `MockExecutor` 测试配方](docs/插件开发指南.md#4-实用插件配方业务流单元测试依赖注入与-mockexecutor)：
 
 ```python
 from typing import Any
@@ -328,12 +318,20 @@ assert trace == ["req-1:format_order"]
 
 ## 完整示例：订单风控与批量履约流水线
 
-下面用一个完整示例串起常见业务流程：接收原始订单字典做 Pydantic 校验 → 并行计算风控分与 VIP 资格 → 按规则分流审批 → 并发履约每个商品并隔离单件缺货错误：
+下面用一个完整示例串起常见业务流程：接收原始订单字典做 Pydantic 校验并存入 `ctx.state` → 并行计算风控分与 VIP 资格 → 按规则分流审批 → 并发履约每个商品并用 `with_fallback(lambda err: err)` 隔离单件缺货错误：
 
 ```python
 from pydantic import BaseModel
 
-from streamlet import Result, Runtime, alias, each, node, parallel, route, safe
+from streamlet import (
+    ErrorRecord,
+    Runtime,
+    current_context,
+    each,
+    node,
+    parallel,
+    route,
+)
 
 
 class Order(BaseModel):
@@ -345,6 +343,7 @@ class Order(BaseModel):
 
 @node
 def parse_order(order: Order) -> Order:
+    current_context().state.set_sync("order", order)
     return order
 
 
@@ -359,12 +358,13 @@ def check_vip(order: Order) -> bool:
 
 
 @node
-def decide(score: int, is_vip: bool, order: Order) -> str:
+def decide(score: int, is_vip: bool) -> str:
     return "approve" if score < 50 or is_vip else "reject"
 
 
 @node
-def extract_items(order: Order) -> list[str]:
+def extract_items() -> list[str]:
+    order: Order = current_context().state.get_sync("order")
     return order.items
 
 
@@ -376,33 +376,36 @@ def fulfill_item(sku: str) -> str:
 
 
 @node
-def build_receipt(results: list[Result[str]], order: Order) -> dict[str, object]:
+def build_receipt(outcomes: list[str | ErrorRecord]) -> dict[str, object]:
+    order: Order = current_context().state.get_sync("order")
     return {
         "order_id": order.order_id,
-        "shipped": [r.unwrap() for r in results if r.ok],
-        "failed": [r.error.message for r in results if not r.ok and r.error],
+        "shipped": [item for item in outcomes if isinstance(item, str)],
+        "failed": [
+            item.message for item in outcomes if isinstance(item, ErrorRecord)
+        ],
     }
 
 
 @node
-def reject_order(order: Order) -> dict[str, object]:
+def reject_order() -> dict[str, object]:
+    order: Order = current_context().state.get_sync("order")
     return {"order_id": order.order_id, "status": "manual_review"}
 
 
-parsed = alias("order", parse_order)
 order_pipeline = (
-    parsed
+    parse_order
     >> parallel(risk_score, check_vip)
-    >> decide(order=parsed.output)
+    >> decide
     >> route(
         {
             "approve": (
-                extract_items(order=parsed.output)
-                >> each(safe(fulfill_item), concurrency=4)
-                >> build_receipt(order=parsed.output)
+                extract_items
+                >> each(fulfill_item.with_fallback(lambda err: err), concurrency=4)
+                >> build_receipt
             ),
         },
-        default=reject_order(order=parsed.output),
+        default=reject_order,
     )
 )
 
@@ -428,9 +431,9 @@ assert rt.run(
 
 ## 文档导航
 
-- **[API 参考手册](docs/API参考.md)**：全部 20 个顶层导出与日常接口速查——`@node`、流程编排、`Runtime` 与上下文、重试/超时/校验、完整异常表。
-- **[插件开发指南](docs/插件开发指南.md)**：手把手使用 5 大 1 对 1 扩展包——中间件（含内置 `RunTrackerMiddleware`/`CheckpointMiddleware`）、存储后端（`StateStore`）、序列化器（`Serializer`）、自定义执行器（多进程/GPU 标签路由）与整图运行器（`FlowRunner`）。
-- **[核心架构设计文档](docs/核心架构设计文档.md)**：46 文件（L0–L9 无环反转分层、13 文件一类一文件纯净 `nodes/` 包与 10 核心节点、5 个 1 对 1 对称扩展包与纯 DIP 装配）统一 `Flow + Node` 节点树设计、代码阅读顺序规范、统一领域语言与并发/超时内部机制（供维护者与深度定制者查阅）。
+- **[API 参考手册](docs/API参考.md)**：全部 17 个顶层导出与日常接口速查——`@node` / `with_name` / `with_fallback`、6 节点编排、`ctx.state`、`Runtime`、重试/超时/校验与完整异常表。
+- **[插件开发指南](docs/插件开发指南.md)**：手把手使用 5 大 1 对 1 扩展包——中间件（含内置 `FallbackMiddleware`、`RunTrackerMiddleware`、`CheckpointMiddleware`）、存储后端（`StateStore`）、序列化器（`Serializer`）、自定义执行器（多进程/GPU 标签路由）与整图运行器（`FlowRunner`）。
+- **[核心架构设计文档](docs/核心架构设计文档.md)**：42 文件 L0–L9 无环分层架构、9 文件 0 `Protocol` 纯净 `nodes/` 包与 6 个纯正交节点、`ctx.state` + `FallbackMiddleware` 与纯 DIP 装配设计（供维护者与深度定制者查阅）。
 
 ## 本地开发与测试
 

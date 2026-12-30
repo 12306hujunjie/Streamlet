@@ -27,20 +27,17 @@ import streamlet.executors.local as executors_local_mod
 import streamlet.executors.protocol as executors_protocol_mod
 import streamlet.flow as flow_mod
 import streamlet.nodes as nodes_mod
-import streamlet.nodes.alias as nodes_alias_mod
 import streamlet.nodes.base as nodes_base_mod
-import streamlet.nodes.bound as nodes_bound_mod
-import streamlet.nodes.catch as nodes_catch_mod
 import streamlet.nodes.each as nodes_each_mod
 import streamlet.nodes.loop as nodes_loop_mod
 import streamlet.nodes.node as nodes_node_mod
 import streamlet.nodes.parallel as nodes_parallel_mod
 import streamlet.nodes.route as nodes_route_mod
-import streamlet.nodes.safe as nodes_safe_mod
 import streamlet.nodes.sequence as nodes_sequence_mod
 import streamlet.nodes.tree as nodes_tree_mod
 import streamlet.plugins as plugins_mod
 import streamlet.plugins.checkpoint as plugins_checkpoint_mod
+import streamlet.plugins.fallback as plugins_fallback_mod
 import streamlet.plugins.logging as plugins_logging_mod
 import streamlet.plugins.protocols as plugins_protocols_mod
 import streamlet.plugins.retry as plugins_retry_mod
@@ -60,8 +57,6 @@ import streamlet.storage as storage_mod
 import streamlet.storage.memory as storage_memory_mod
 import streamlet.storage.protocol as storage_protocol_mod
 from streamlet import (
-    CAUGHT_ERROR,
-    ErrorRecord,
     Flow,
     FlowDefinitionError,
     Node,
@@ -73,15 +68,10 @@ from streamlet import (
 from streamlet.compiler import compile_flow, to_static_path
 from streamlet.nodes import (
     NODE_TYPES,
-    Alias,
-    Bound,
-    Catch,
     Each,
     Loop,
-    OutputRef,
     Parallel,
     Route,
-    Safe,
     Sequence,
     format_node_path,
     parse_node_path,
@@ -98,9 +88,6 @@ from tests import _worker_fixtures as wf
 
 
 def test_public_nodes_deep_freezing_tuple_normalization_and_walk() -> None:
-    assert repr(CAUGHT_ERROR) == "CAUGHT_ERROR"
-    assert pickle.loads(pickle.dumps(CAUGHT_ERROR)) is CAUGHT_ERROR
-
     raw_meta: dict[str, Any] = {
         "items": [1, 2],
         "nested": {"k": [3]},
@@ -113,6 +100,7 @@ def test_public_nodes_deep_freezing_tuple_normalization_and_walk() -> None:
         fn=wf.double_value.fn,
         is_async=False,
         metadata=raw_meta,
+        fallback=wf.default_fallback_zero,
     )
     raw_meta["items"].append(99)
     raw_meta["nested"]["k"].append(99)
@@ -121,6 +109,7 @@ def test_public_nodes_deep_freezing_tuple_normalization_and_walk() -> None:
     assert spec.metadata["nested"]["k"] == (3,)
     assert spec.metadata["s"] == frozenset({4})
     assert spec.metadata["buf"] == b"hi"
+    assert spec.fallback is wf.default_fallback_zero
     assert hash(spec) == hash(copy.deepcopy(spec))
 
     nested_fm = FrozenMap({"a": FrozenMap({"b": {"c": 1}, "items": [1, 2]})})
@@ -128,14 +117,13 @@ def test_public_nodes_deep_freezing_tuple_normalization_and_walk() -> None:
     assert isinstance(fc.metadata["a"]["b"], FrozenMap)
     assert isinstance(fc.metadata["a"]["items"], list)
 
-    lock = threading.Lock()
     leaf: Node[Any, Any] = Node(spec)
     assert isinstance(leaf, Flow)
-    bound = Bound(leaf, args=([1, 2],), kwargs={"items": [3, 4], "lock": lock})
-    assert isinstance(bound.kwargs, FrozenMap) and isinstance(
-        bound.kwargs["items"], list
-    )
-    assert bound.kwargs["lock"] is lock and isinstance(hash(bound), int)
+    assert leaf.fallback is wf.default_fallback_zero
+    renamed = leaf.with_name("m_renamed")
+    assert renamed.name == "m_renamed" and renamed.id == leaf.id
+    cleared = leaf.with_fallback(None)
+    assert cleared.fallback is None
 
     par_list = [leaf, leaf]
     par_node = Parallel(branches=par_list)  # type: ignore[arg-type]
@@ -152,17 +140,15 @@ def test_public_nodes_deep_freezing_tuple_normalization_and_walk() -> None:
 
     full_flow = Sequence(
         (
-            Alias("n", Bound(leaf, args=(1,), kwargs={"k": CAUGHT_ERROR})),
+            renamed,
             Parallel((leaf, leaf)),
             Each(body=leaf, concurrency=2),
             Route(branches=((1, leaf),), default=leaf),
-            Catch(primary=leaf, handlers=(((ValueError,), leaf),), default=leaf),
-            Safe(leaf),
             Loop(body=leaf, max_steps=2),
         )
     )
-    assert len(NODE_TYPES) == 10
-    assert len(list(walk_nodes(full_flow))) >= 15
+    assert len(NODE_TYPES) == 6
+    assert len(list(walk_nodes(full_flow))) == 12
 
 
 def test_public_nodes_and_plugins_construction_boundary_guards() -> None:
@@ -207,19 +193,13 @@ def test_public_nodes_and_plugins_construction_boundary_guards() -> None:
     with pytest.raises(FlowDefinitionError):
         Route(branches=(), default=None)
     with pytest.raises(FlowDefinitionError):
-        Catch(primary=leaf, handlers=(), default=None)
-    with pytest.raises(FlowDefinitionError):
-        Catch(primary=leaf, handlers=(((BaseException,), leaf),))  # type: ignore[arg-type]
-    with pytest.raises(FlowDefinitionError):
         Loop(body=leaf, max_steps=0)
     with pytest.raises(FlowDefinitionError):
         Loop(body=leaf, max_steps=2, until=123)  # type: ignore[arg-type]
-    with pytest.raises(FlowDefinitionError):
-        Alias(alias=" ", target=leaf)
-    with pytest.raises(FlowDefinitionError):
-        Alias(alias=123, target=leaf)  # type: ignore[arg-type]
-    with pytest.raises(FlowDefinitionError, match=r"wrap with alias\('name', flow\)"):
-        OutputRef(Sequence((leaf, leaf)))
+    with pytest.raises(FlowDefinitionError, match="non-empty string"):
+        leaf.with_name("   ")
+    with pytest.raises(FlowDefinitionError, match="not a Flow/Node"):
+        leaf.with_fallback(leaf)  # type: ignore[call-overload]
     with pytest.raises(FlowDefinitionError) as comp_exc:
         compile_flow(Node(NodeSpec("b.int", "int", int, False)))
     assert comp_exc.value.node_name == "int"
@@ -274,15 +254,18 @@ def test_public_route_scalar_keys_validation_hashing_and_dispatch() -> None:
         R = 1
         W = 2
 
+    def _emit_label(label: str) -> Node[[], str]:
+        @node(id=f"route.emit.{label}", name=f"emit_{label}")
+        def _leaf() -> str:
+            return label
+
+        return _leaf
+
     @node
     def identity(k: Any) -> Any:
         return k
 
-    @node
-    def leaf(label: str = "ok") -> str:
-        return label
-
-    # Reject unsupported route key types (None, float/NaN, containers, custom objects)
+    leaf_ok = _emit_label("ok")
     for bad_key in (
         None,
         1.5,
@@ -294,23 +277,21 @@ def test_public_route_scalar_keys_validation_hashing_and_dispatch() -> None:
         object(),
     ):
         with pytest.raises(FlowDefinitionError, match="str, int, bool, or Enum"):
-            Route(branches=((bad_key, leaf),))  # type: ignore[arg-type]
+            Route(branches=((bad_key, leaf_ok),))  # type: ignore[arg-type]
 
-    # Reject duplicate route keys
     with pytest.raises(FlowDefinitionError, match="Duplicate route key"):
-        Route(branches=(("dup", leaf("a")), ("dup", leaf("b"))))
+        Route(branches=(("dup", _emit_label("a")), ("dup", _emit_label("b"))))
 
-    # Valid str, int, bool, Enum/IntEnum/Flag keys hash, pickle, and dispatch cleanly
     rich_route = Route(
         branches=(
-            ("vip", leaf("vip")),
-            (42, leaf("num")),
-            (False, leaf("no")),
-            (Color.RED, leaf("red")),
-            (Code.OK, leaf("ok200")),
-            (Perm.R | Perm.W, leaf("rw")),
+            ("vip", _emit_label("vip")),
+            (42, _emit_label("num")),
+            (False, _emit_label("no")),
+            (Color.RED, _emit_label("red")),
+            (Code.OK, _emit_label("ok200")),
+            (Perm.R | Perm.W, _emit_label("rw")),
         ),
-        default=leaf("fallback"),
+        default=_emit_label("fallback"),
     )
     assert structure_hash(rich_route) == structure_hash(rich_route)
     assert hash(rich_route) == hash(copy.deepcopy(rich_route))
@@ -332,53 +313,70 @@ def test_public_route_scalar_keys_validation_hashing_and_dispatch() -> None:
     assert rt.run(flow, "other") == "fallback"
     assert rt.run(flow, {"unhashable": 1}) == "fallback"
 
-    strict_route: Route[str] = Route(branches=(("only", leaf),))
+    strict_route: Route[str] = Route(branches=(("only", leaf_ok),))
     with pytest.raises(RoutingError, match="Color.BLUE"):
         rt.run(identity >> strict_route, Color.BLUE)
     with pytest.raises(RoutingError, match="available keys: 'only'"):
         rt.run(identity >> strict_route, [1, 2])
 
 
-def test_top_level_exports_exact_20() -> None:
+def test_top_level_exports_exact_17() -> None:
     expected = [
         "node",
         "Node",
         "Flow",
         "Runtime",
         "RetryPolicy",
-        "Result",
         "ErrorRecord",
         "parallel",
         "each",
         "route",
         "loop",
-        "safe",
-        "alias",
-        "CAUGHT_ERROR",
         "current_context",
+        "RunState",
         "StreamletError",
         "FlowDefinitionError",
         "InputValidationError",
         "OutputValidationError",
         "RoutingError",
     ]
-    assert len(streamlet.__all__) == 20
+    assert len(streamlet.__all__) == 17
     assert streamlet.__all__ == expected
     for name in expected:
         assert hasattr(streamlet, name)
+    for removed in (
+        "Result",
+        "Ok",
+        "Err",
+        "Bound",
+        "Alias",
+        "Catch",
+        "Safe",
+        "OutputRef",
+        "CAUGHT_ERROR",
+        "ErrorSentinel",
+        "safe",
+        "alias",
+        "bind",
+    ):
+        assert not hasattr(streamlet, removed)
+    assert not hasattr(Flow, "output")
+    assert "__or__" not in Flow.__dict__
+    assert "__call__" not in Flow.__dict__
     assert not hasattr(Flow, "to_mermaid")
     assert not hasattr(plugins_mod, "FlowCompiler")
 
 
 def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
-    assert len(exceptions_mod.__all__) == 9
-    assert len(spec_mod.__all__) == 6
-    assert len(nodes_mod.__all__) == 31
-    assert len(nodes_mod.NODE_TYPES) == 10
-    for internal_sym in ("EvalContext", "RunSession", "SavedOutputs", "register_hooks"):
+    assert len(exceptions_mod.__all__) == 10
+    assert "ErrorRecord" in exceptions_mod.__all__
+    assert len(spec_mod.__all__) == 4
+    assert len(nodes_mod.__all__) == 23
+    assert len(nodes_mod.NODE_TYPES) == 6
+    for internal_sym in ("EvalContext", "RunSession", "register_hooks"):
         assert internal_sym not in nodes_mod.__all__
-    assert len(flow_mod.__all__) == 9
-    assert len(compiler_mod.__all__) == 5
+    assert len(flow_mod.__all__) == 7
+    assert len(compiler_mod.__all__) == 4
     assert serializers_mod.__all__ == [
         "CloudPickleSerializer",
         "JsonSerializer",
@@ -399,10 +397,13 @@ def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
     assert storage_mod.__all__ == ["MemoryStore", "StateStore"]
     assert storage_protocol_mod.__all__ == ["StateStore"]
     assert storage_memory_mod.__all__ == ["MemoryStore"]
-    assert len(plugins_mod.__all__) == 24
+    assert len(plugins_mod.__all__) == 25
+    assert "FallbackMiddleware" in plugins_mod.__all__
+    assert "RunState" in plugins_mod.__all__
+    assert "Result" not in plugins_mod.__all__
     assert "FlowRunner" not in plugins_mod.__all__
-    assert "ExtensionHandler" not in plugins_mod.__all__
     assert len(plugins_protocols_mod.__all__) == 4
+    assert plugins_fallback_mod.__all__ == ["FallbackMiddleware"]
     assert len(plugins_validation_mod.__all__) == 4
     assert plugins_timeout_mod.__all__ == ["TimeoutMiddleware"]
     assert plugins_retry_mod.__all__ == ["RetryMiddleware"]
@@ -418,11 +419,6 @@ def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
     assert runners_local_mod.__all__ == ["LocalRunner"]
     assert runtime_mod.__all__ == ["Runtime", "current_runtime", "default_middlewares"]
 
-    assert not hasattr(runners_mod, "toggle_validation_middleware")
-    assert "freeze_mapping" not in nodes_mod.__all__
-    assert "EMPTY_MAPPING" in plugins_mod.__all__
-    assert "_seen" not in inspect.signature(ErrorRecord.from_exception).parameters
-
     expected_rt_kw = [
         "concurrency",
         "resources",
@@ -431,6 +427,7 @@ def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
         "executors",
         "default_executor",
         "strict_tags",
+        "store",
     ]
     assert list(inspect.signature(Runtime.__init__).parameters)[2:] == expected_rt_kw
     assert list(inspect.signature(Runtime.override).parameters)[2:] == expected_rt_kw
@@ -467,40 +464,7 @@ def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
     assert timed_call.is_cancelled() is True
 
 
-def test_weak_flow_cache_zero_gc_leak_and_bound_identity_isolation() -> None:
-    @node
-    def add_one(x: int) -> int:
-        return x + 1
-
-    @node
-    def pair_sum(x: int, orig: int) -> int:
-        return x + orig
-
-    rt = Runtime()
-
-    # 1. Temporary compiled/executed flows must be reclaimed by GC with 0 leaks
-    refs: list[weakref.ref[Flow[Any]]] = []
-    for i in range(5):
-        tmp_flow = add_one(i) >> add_one
-        refs.append(weakref.ref(tmp_flow))
-        assert rt.run(tmp_flow) == i + 2
-        del tmp_flow
-    gc.collect()
-    assert all(ref() is None for ref in refs)
-
-    # 2. Value-equal Bound nodes with distinct identity must never share cache
-    b1 = add_one(1)
-    b2 = add_one(1)
-    assert b1 == b2 and b1 is not b2
-    valid_flow = b1 >> pair_sum(orig=b1.output)
-    invalid_flow = b2 >> pair_sum(orig=b1.output)
-    assert valid_flow == invalid_flow and hash(valid_flow) == hash(invalid_flow)
-    assert rt.run(valid_flow) == 4
-    with pytest.raises(FlowDefinitionError, match="outside this workflow"):
-        rt.run(invalid_flow)
-
-
-def test_weak_flow_cache_reclaims_self_capturing_closures_and_bounds_size() -> None:
+def test_weak_flow_cache_zero_gc_leak_and_bounds_size() -> None:
     rt = Runtime()
 
     def _run_self_capturing_rec(idx: int) -> weakref.ref[Flow[Any]]:
@@ -508,9 +472,9 @@ def test_weak_flow_cache_reclaims_self_capturing_closures_and_bounds_size() -> N
         def rec(n: int) -> Any:
             if n <= 0:
                 return 0
-            return rec(n - 1)
+            return rec.with_name(f"rec_{n}")
 
-        assert rt.run(rec, 2) == 0
+        assert rt.run(rec, 0) == 0
         return weakref.ref(rec)
 
     def _run_root_capturing_seq(idx: int) -> weakref.ref[Flow[Any]]:
@@ -535,12 +499,11 @@ def test_weak_flow_cache_reclaims_self_capturing_closures_and_bounds_size() -> N
     assert all(ref() is None for ref in rec_refs)
     assert all(ref() is None for ref in seq_refs)
 
-    # 3. Bounded capacity evicts oldest live entries once maxsize (4096) is exceeded
     @node
     def bump(x: int) -> int:
         return x + 1
 
-    live_flows = [bump(i) >> bump for i in range(4100)]
+    live_flows = [bump.with_name(f"b_{i}") >> bump for i in range(4100)]
     first_c = live_flows[0].compile()
     for flow_item in live_flows[1:]:
         flow_item.compile()
@@ -577,7 +540,12 @@ def _assert_no_dunder_all(mod: str, tree: ast.Module) -> None:
 def _inspect_module_purity(py_file: Path, mod: str, actual_mods: set[str]) -> set[str]:
     forbidden_imports = ("asyncio", "pydantic_core", "typing_extensions")
     forbidden_tokens = ("<locals>", "__tracebackhide__")
-    tree = ast.parse(py_file.read_text(encoding="utf-8"))
+    raw_text = py_file.read_text(encoding="utf-8")
+    for banned_comment in ("# noqa", "# nosec", "# type: ignore", "print("):
+        assert banned_comment not in raw_text, (
+            f"Forbidden directive {banned_comment!r} in {py_file}"
+        )
+    tree = ast.parse(raw_text)
     if any(part.startswith("_") for part in mod.split(".")[1:]):
         _assert_no_dunder_all(mod, tree)
     deps: set[str] = set()
@@ -637,23 +605,13 @@ def _inspect_module_purity(py_file: Path, mod: str, actual_mods: set[str]) -> se
 
 
 def test_nodes_package_purity_and_zero_protocols() -> None:
-    assert nodes_base_mod.__all__ == [
-        "CompiledFlow",
-        "Flow",
-        "OutputRef",
-        "PipeMode",
-        "ResolvedRef",
-    ]
+    assert nodes_base_mod.__all__ == ["CompiledFlow", "Flow", "PipeMode"]
     assert nodes_node_mod.__all__ == ["Node"]
-    assert nodes_bound_mod.__all__ == ["Bound"]
-    assert nodes_alias_mod.__all__ == ["Alias"]
     assert nodes_sequence_mod.__all__ == ["Sequence", "flatten_sequence"]
     assert nodes_parallel_mod.__all__ == ["Parallel"]
     assert nodes_each_mod.__all__ == ["Each"]
     assert nodes_route_mod.__all__ == ["Route", "RouteKey"]
     assert nodes_loop_mod.__all__ == ["Loop"]
-    assert nodes_safe_mod.__all__ == ["Safe"]
-    assert nodes_catch_mod.__all__ == ["Catch"]
     assert nodes_tree_mod.__all__ == [
         "NODE_TYPES",
         "AnyNode",
@@ -665,7 +623,7 @@ def test_nodes_package_purity_and_zero_protocols() -> None:
 
     nodes_dir = Path(__file__).resolve().parents[1] / "src" / "streamlet" / "nodes"
     node_files = sorted(nodes_dir.glob("*.py"))
-    assert len(node_files) == 13
+    assert len(node_files) == 9
     for py_file in node_files:
         tree = ast.parse(py_file.read_text(encoding="utf-8"))
         for ast_node in ast.walk(tree):
@@ -686,7 +644,7 @@ def test_nodes_package_purity_and_zero_protocols() -> None:
                     )
 
 
-def test_architecture_46_file_dag_layers_dip_and_purity() -> None:
+def test_architecture_42_file_dag_layers_dip_and_purity() -> None:
     pkg_dir = Path(__file__).resolve().parents[1] / "src" / "streamlet"
     py_files = sorted(pkg_dir.rglob("*.py"))
     layers: dict[str, tuple[int, int]] = {
@@ -694,25 +652,23 @@ def test_architecture_46_file_dag_layers_dip_and_purity() -> None:
         "streamlet._helpers": (1, 0),
         "streamlet._node_path": (1, 1),
         "streamlet.spec": (1, 2),
-        "streamlet._results": (2, 0),
         "streamlet.serializers.protocol": (2, 0),
         "streamlet.serializers.cloudpickle": (2, 0),
         "streamlet.serializers.json": (2, 0),
+        "streamlet.storage.protocol": (2, 0),
+        "streamlet.storage.memory": (2, 0),
         "streamlet._context": (2, 1),
         "streamlet.serializers": (2, 1),
+        "streamlet.storage": (2, 1),
         "streamlet._session": (2, 2),
         "streamlet._concurrency": (3, 0),
         "streamlet.nodes.base": (4, 0),
         "streamlet.nodes.node": (4, 1),
-        "streamlet.nodes.bound": (4, 1),
-        "streamlet.nodes.alias": (4, 1),
         "streamlet.nodes.sequence": (4, 1),
         "streamlet.nodes.parallel": (4, 1),
         "streamlet.nodes.each": (4, 1),
         "streamlet.nodes.route": (4, 1),
         "streamlet.nodes.loop": (4, 1),
-        "streamlet.nodes.safe": (4, 1),
-        "streamlet.nodes.catch": (4, 1),
         "streamlet.nodes.tree": (4, 2),
         "streamlet.nodes": (4, 3),
         "streamlet.flow": (4, 4),
@@ -720,10 +676,8 @@ def test_architecture_46_file_dag_layers_dip_and_purity() -> None:
         "streamlet.executors.protocol": (5, 0),
         "streamlet.executors.local": (5, 0),
         "streamlet.executors": (5, 1),
-        "streamlet.storage.protocol": (5, 0),
-        "streamlet.storage.memory": (5, 0),
-        "streamlet.storage": (5, 1),
         "streamlet.plugins.protocols": (6, 0),
+        "streamlet.plugins.fallback": (6, 0),
         "streamlet.plugins.validation": (6, 0),
         "streamlet.plugins.timeout": (6, 0),
         "streamlet.plugins.retry": (6, 0),
@@ -739,7 +693,7 @@ def test_architecture_46_file_dag_layers_dip_and_purity() -> None:
     }
     actual_mods = {_dotted_module_name(pkg_dir, p) for p in py_files}
     assert actual_mods == set(layers)
-    assert len(py_files) == 46
+    assert len(py_files) == 42
     assert (pkg_dir / "py.typed").is_file()
 
     deps_by_mod: dict[str, set[str]] = {}
@@ -753,24 +707,28 @@ def test_architecture_46_file_dag_layers_dip_and_purity() -> None:
                 f"{dep} (L{layers[dep]})"
             )
 
-    concrete_mws = {
+    forbidden_local_deps = {
         "streamlet.plugins",
+        "streamlet.plugins.fallback",
         "streamlet.plugins.timeout",
         "streamlet.plugins.retry",
         "streamlet.plugins.logging",
         "streamlet.plugins.validation",
         "streamlet.plugins.tracker",
         "streamlet.plugins.checkpoint",
+        "streamlet.storage",
+        "streamlet.storage.memory",
     }
-    assert deps_by_mod["streamlet.runners.local"].isdisjoint(concrete_mws)
+    assert deps_by_mod["streamlet.runners.local"].isdisjoint(forbidden_local_deps)
+    assert "streamlet.storage.protocol" in deps_by_mod["streamlet.runners.local"]
     assert "streamlet.storage" in deps_by_mod["streamlet.plugins.tracker"]
     assert "streamlet.storage" in deps_by_mod["streamlet.plugins.checkpoint"]
 
 
-def test_all_46_modules_cold_import_cleanly() -> None:
+def test_all_42_modules_cold_import_cleanly() -> None:
     pkg_dir = Path(__file__).resolve().parents[1] / "src" / "streamlet"
     mods = sorted(_dotted_module_name(pkg_dir, p) for p in pkg_dir.rglob("*.py"))
-    assert len(mods) == 46
+    assert len(mods) == 42
     cold_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     for mod in mods:
         proc = subprocess.run(

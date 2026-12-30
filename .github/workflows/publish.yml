@@ -82,8 +82,8 @@ jobs:
           WHEEL=$(ls dist/*.whl)
           uv run --no-project --isolated --with "$WHEEL" python -W error -c '
           import streamlet
-          from streamlet import CAUGHT_ERROR, Runtime, alias, current_context, each, node, parallel, route, safe
-          assert len(streamlet.__all__) == 20
+          from streamlet import ErrorRecord, RunState, Runtime, current_context, each, loop, node, parallel, route
+          assert len(streamlet.__all__) == 17
           assert Runtime().run(node(lambda x: x + 1, id="wheel.inc"), 41) == 42
           print(streamlet.__version__)
           '

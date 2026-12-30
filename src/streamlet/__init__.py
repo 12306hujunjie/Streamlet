@@ -3,9 +3,9 @@
 Compose plain sync and async functions into concurrent, resilient pipelines.
 Top-level package facade: exports the 20 everyday symbols for defining,
 composing, and running workflows. Advanced building blocks live in
-``streamlet.steps``, ``streamlet.compiler``, ``streamlet.plugins``,
-``streamlet.validation``, ``streamlet.runner``, ``streamlet.runtime``,
-``streamlet.flow``, and ``streamlet.exceptions``.
+``streamlet.nodes``, ``streamlet.spec``, ``streamlet.compiler``,
+``streamlet.plugins``, ``streamlet.validation``, ``streamlet.runner``,
+``streamlet.runtime``, ``streamlet.flow``, and ``streamlet.exceptions``.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ from streamlet.flow import (
 )
 from streamlet.plugins import ErrorRecord, Result, current_context
 from streamlet.runtime import Runtime
-from streamlet.steps import CAUGHT_ERROR, RetryPolicy
+from streamlet.spec import CAUGHT_ERROR, RetryPolicy
 
 __version__ = "3.0.0a1"
 

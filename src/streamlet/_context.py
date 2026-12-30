@@ -1,4 +1,4 @@
-"""Layer 4b: Execution context, invocation envelopes, and node call helpers."""
+"""Layer 2b (internal): Execution context, NodeCall envelope, and call helpers."""
 
 from __future__ import annotations
 
@@ -10,13 +10,13 @@ from contextlib import AbstractContextManager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field, fields
 from types import TracebackType
-from typing import Any, Final, Protocol, TypeAlias
+from typing import Any, Final, TypeAlias
 
 from streamlet import _helpers
 from streamlet._helpers import EMPTY_MAPPING
+from streamlet._results import ErrorRecord
 from streamlet.exceptions import UnexpectedAwaitableError
-from streamlet.plugins.outcomes import ErrorRecord
-from streamlet.steps import CustomStep, NodeSpec, RetryPolicy
+from streamlet.spec import NodeSpec, RetryPolicy
 
 NextCall: TypeAlias = Callable[["NodeCall"], Awaitable[Any]]
 
@@ -32,13 +32,6 @@ class _NoPipeType:
 
 
 NO_PIPE: Final[_NoPipeType] = _NoPipeType()
-
-
-class ChildEvaluator(Protocol):
-    """Protocol for ``ExtensionContext.eval_child`` child-flow evaluation callback."""
-
-    async def __call__(self, index: int, pipe_override: Any = NO_PIPE) -> Any:
-        """Evaluate child ``index`` with optional ``pipe_override``."""
 
 
 # --- Execution Context ---
@@ -112,7 +105,7 @@ class FlowContext:
         return self._resources[key]
 
 
-# --- Invocation Envelopes ---
+# --- Leaf Invocation Envelope ---
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,7 +114,7 @@ class NodeCall:
 
     run_id: str
     flow_name: str
-    step_path: str
+    node_path: str
     spec: NodeSpec
     args: tuple[Any, ...] = ()
     kwargs: Mapping[str, Any] = EMPTY_MAPPING
@@ -168,57 +161,6 @@ class NodeCall:
         return (_reconstruct_node_call, (state,))
 
 
-@dataclass(frozen=True, slots=True)
-class ExtensionContext:
-    """Context supplied to an :class:`ExtensionHandler` for a :class:`CustomStep`."""
-
-    step: CustomStep
-    step_path: str
-    run_id: str
-    flow_name: str
-    pipe: Any
-    has_pipe: bool
-    entry_args: tuple[Any, ...]
-    entry_kwargs: Mapping[str, Any]
-    metadata: Mapping[str, Any]
-    resources: Mapping[str, Any]
-    eval_child: ChildEvaluator = field(repr=False, compare=False)
-    structure_hash: str = ""
-    active_error: ErrorRecord | None = None
-    _remaining_timeout: Callable[[], float | None] | None = field(
-        default=None, repr=False, compare=False
-    )
-    _is_cancelled: Callable[[], bool] | None = field(
-        default=None, repr=False, compare=False
-    )
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "entry_args", tuple(self.entry_args))
-        object.__setattr__(
-            self,
-            "entry_kwargs",
-            _helpers.freeze_mapping(self.entry_kwargs, recursive=False),
-        )
-        object.__setattr__(self, "metadata", _helpers.freeze_mapping(self.metadata))
-        object.__setattr__(
-            self,
-            "resources",
-            _helpers.freeze_mapping(self.resources, recursive=False),
-        )
-
-    def remaining_timeout(self) -> float | None:
-        """Return remaining workflow timeout in seconds, or ``None`` if unbounded."""
-        if self._remaining_timeout is None:
-            return None
-        return self._remaining_timeout()
-
-    def is_cancelled(self) -> bool:
-        """Return ``True`` when an enclosing cancellation or timeout scope fired."""
-        if self._is_cancelled is None:
-            return False
-        return self._is_cancelled()
-
-
 # --- Node Invocation Helpers ---
 
 
@@ -231,7 +173,7 @@ def run_node_callable_sync(call: NodeCall) -> Any:
         )
     with use_flow_context(_build_flow_context(call)):
         return _check_sync_result(
-            call.spec, call.spec.fn(*call.args, **call.kwargs), step_path=call.step_path
+            call.spec, call.spec.fn(*call.args, **call.kwargs), node_path=call.node_path
         )
 
 
@@ -241,7 +183,7 @@ async def run_node_callable(call: NodeCall) -> Any:
         if call.spec.is_async:
             return await call.spec.fn(*call.args, **call.kwargs)
         return _check_sync_result(
-            call.spec, call.spec.fn(*call.args, **call.kwargs), step_path=call.step_path
+            call.spec, call.spec.fn(*call.args, **call.kwargs), node_path=call.node_path
         )
 
 
@@ -325,7 +267,7 @@ def _build_flow_context(call: NodeCall) -> FlowContext:
         return cancel_event is not None and cancel_event.is_set()
 
     node_context = NodeContext(
-        path=call.step_path,
+        path=call.node_path,
         attempt=call.attempt,
         last_error=call.last_error,
         _remaining_timeout=_remaining_timeout,
@@ -341,7 +283,7 @@ def _build_flow_context(call: NodeCall) -> FlowContext:
 
 
 def _check_sync_result(
-    spec: NodeSpec, raw: Any, *, step_path: str | None = None
+    spec: NodeSpec, raw: Any, *, node_path: str | None = None
 ) -> Any:
     if inspect.isawaitable(raw):
         if inspect.iscoroutine(raw):
@@ -350,21 +292,6 @@ def _check_sync_result(
             f"Sync node {spec.name!r} returned awaitable ({type(raw).__name__!r}); "
             "declare the node with 'async def'",
             node_name=spec.name,
-            step_path=step_path,
+            node_path=node_path,
         )
     return raw
-
-
-__all__ = [
-    "ChildEvaluator",
-    "ExtensionContext",
-    "FlowContext",
-    "NO_PIPE",
-    "NextCall",
-    "NodeCall",
-    "NodeContext",
-    "current_context",
-    "run_node_callable",
-    "run_node_callable_sync",
-    "use_flow_context",
-]

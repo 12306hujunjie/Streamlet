@@ -1,4 +1,4 @@
-"""Layer 5 (internal): AnyIO parallel task-group, cancel-scope, and timeout helpers."""
+"""Layer 3 (internal): AnyIO parallel task-group, cancel-scope, and timeout helpers."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import anyio
 import anyio.abc
 import anyio.lowlevel
 
+from streamlet._context import NodeCall
 from streamlet._helpers import UNCATCHABLE_ERRORS, flatten_exception_group
 from streamlet.exceptions import (
     FlowControlSignal,
@@ -21,7 +22,6 @@ from streamlet.exceptions import (
     FlowTimeoutError,
     StreamletError,
 )
-from streamlet.plugins import NodeCall
 
 _T = TypeVar("_T")
 _UNSET: Final[object] = object()
@@ -164,10 +164,10 @@ class _FlowTimeoutTracker:
     timed_out_node: str | None = None
     timed_out_path: str | None = None
 
-    def record_node(self, node_name: str | None, step_path: str | None = None) -> None:
+    def record_node(self, node_name: str | None, node_path: str | None = None) -> None:
         if self.timed_out_node is None and self.timed_out_path is None:
             self.timed_out_node = node_name
-            self.timed_out_path = step_path
+            self.timed_out_path = node_path
 
 
 def cap_timeout_to_flow_deadline(
@@ -178,7 +178,7 @@ def cap_timeout_to_flow_deadline(
     run_id: str,
     node_name: str,
     detail: str,
-    step_path: str | None = None,
+    node_path: str | None = None,
 ) -> float | None:
     """Cap a node attempt timeout to the remaining flow deadline."""
     if flow_deadline_mono is None:
@@ -190,7 +190,7 @@ def cap_timeout_to_flow_deadline(
             flow_timeout_seconds,
             detail=detail,
             node_name=node_name,
-            step_path=step_path,
+            node_path=node_path,
         )
     if node_timeout_seconds is None:
         return remaining_seconds
@@ -280,16 +280,16 @@ async def _check_not_cancelled(
         raise _build_flow_timeout_error(
             call.run_id,
             call._flow_timeout_seconds,
-            detail=f"before {call.step_path!r}",
+            detail=f"before {call.node_path!r}",
             node_name=call.spec.name,
-            step_path=call.step_path,
+            node_path=call.node_path,
         )
     effective_event = call.cancel_event if cancel_event is None else cancel_event
     if effective_event is not None and effective_event.is_set():
         raise StreamletError(
-            f"Task {call.step_path!r} cancelled",
+            f"Task {call.node_path!r} cancelled",
             node_name=call.spec.name,
-            step_path=call.step_path,
+            node_path=call.node_path,
             retryable=False,
         )
 
@@ -300,14 +300,14 @@ def _build_flow_timeout_error(
     *,
     detail: str,
     node_name: str | None,
-    step_path: str | None = None,
+    node_path: str | None = None,
 ) -> FlowTimeoutError:
     suffix = f" while running {node_name!r}" if node_name else ""
     return FlowTimeoutError(
         f"Flow {run_id!r} exceeded flow_timeout {detail}{suffix}",
         timeout_seconds=timeout_seconds,
         node_name=node_name,
-        step_path=step_path,
+        node_path=node_path,
     )
 
 

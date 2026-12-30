@@ -1,4 +1,4 @@
-"""Layer 6 (internal): Built-in timeout, retry, and logging middlewares."""
+"""Layer 8b (internal): Built-in timeout, retry, and logging middlewares."""
 
 from __future__ import annotations
 

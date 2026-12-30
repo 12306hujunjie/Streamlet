@@ -1,4 +1,4 @@
-"""Layer 1 (internal): Shared freezing, validation, signature, and error helpers."""
+"""Layer 1a (internal): Shared freezing, validation, signature, and error helpers."""
 
 from __future__ import annotations
 
@@ -35,17 +35,7 @@ _NEVER_RETRYABLE_ERRORS: Final[tuple[type[BaseException], ...]] = (
 )
 
 
-# --- Dispatch Verification & Formatting ---
-
-
-def assert_all_step_types_covered(
-    table: Mapping[type[Any], Any], expected: tuple[type[Any], ...], label: str
-) -> None:
-    """Verify at import time that a step dispatch table covers every step type."""
-    if set(table) != set(expected):
-        raise AssertionError(
-            f"{label} dispatch table mismatch: expected {len(expected)} types"
-        )
+# --- Formatting Helpers ---
 
 
 def safe_str(obj: Any) -> str:
@@ -242,7 +232,7 @@ def attach_streamlet_note(
     exc: BaseException,
     *,
     node_name: str | None,
-    step_path: str,
+    node_path: str,
     attempt: int | None = None,
     run_id: str,
 ) -> None:
@@ -254,10 +244,10 @@ def attach_streamlet_note(
     if any(isinstance(note, str) and note.startswith("[streamlet]") for note in notes):
         return
     if node_name is None:
-        note = f"[streamlet] path={step_path!r} (run_id={run_id})"
+        note = f"[streamlet] path={node_path!r} (run_id={run_id})"
     else:
         note = (
-            f"[streamlet] node={node_name!r} path={step_path!r} "
+            f"[streamlet] node={node_name!r} path={node_path!r} "
             f"(attempt={attempt}, run_id={run_id})"
         )
     try:

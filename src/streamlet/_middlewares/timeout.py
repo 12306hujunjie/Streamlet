@@ -1,4 +1,4 @@
-"""Layer 6a (internal): Built-in per-attempt timeout middleware."""
+"""Layer 8a (internal): Built-in per-attempt timeout middleware."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from typing import Any, NoReturn
 import anyio
 import anyio.lowlevel
 
-from streamlet import _helpers, plugins
+from streamlet import _helpers
 from streamlet._concurrency import (
     _ACTIVE_CANCEL_SCOPES,
     _FLOW_TIMEOUT_TRACKER,
@@ -18,15 +18,14 @@ from streamlet._concurrency import (
     _ScopedCancelEvent,
     _with_cancel_scope,
 )
+from streamlet._context import NextCall, NodeCall
 from streamlet.exceptions import FlowTimeoutError, NodeTimeoutError
 
 
 class TimeoutMiddleware:
     """Built-in :class:`~streamlet.plugins.Middleware` enforcing per-attempt timeout."""
 
-    async def __call__(
-        self, call: plugins.NodeCall, call_next: plugins.NextCall
-    ) -> Any:
+    async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
         """Enforce ``call.timeout_seconds`` via ``anyio.CancelScope``."""
         if (
             call.timeout_seconds is None
@@ -48,7 +47,7 @@ class TimeoutMiddleware:
             and call._flow_deadline_mono is not None
             and effective_deadline >= call._flow_deadline_mono
         ):
-            # _RunSession.eval_root exclusively owns flow_timeout via its outer
+            # _LocalRunSession.eval_root exclusively owns flow_timeout via its outer
             # CancelScope; skip creating a competing inner scope here.
             return await call_next(call)
         return await self._run_with_scope(
@@ -57,8 +56,8 @@ class TimeoutMiddleware:
 
     async def _run_with_scope(
         self,
-        call: plugins.NodeCall,
-        call_next: plugins.NextCall,
+        call: NodeCall,
+        call_next: NextCall,
         effective_timeout: float,
         effective_deadline: float,
     ) -> Any:
@@ -103,9 +102,7 @@ class TimeoutMiddleware:
 # --- Internal Budget and Cancellation Helpers ---
 
 
-def _resolve_timeout_budget(
-    call: plugins.NodeCall, now: float
-) -> tuple[float, float] | None:
+def _resolve_timeout_budget(call: NodeCall, now: float) -> tuple[float, float] | None:
     requested_timeout = (
         _helpers.validate_positive_finite("timeout_seconds", call.timeout_seconds)
         if call.timeout_seconds is not None
@@ -127,7 +124,7 @@ def _resolve_timeout_budget(
     return best_timeout, best_deadline
 
 
-def _build_timeout_error(call: plugins.NodeCall, timeout_seconds: float) -> Exception:
+def _build_timeout_error(call: NodeCall, timeout_seconds: float) -> Exception:
     flow_deadline = call._flow_deadline_mono
     node_name = call.spec.name
     if flow_deadline is not None and (
@@ -142,15 +139,15 @@ def _build_timeout_error(call: plugins.NodeCall, timeout_seconds: float) -> Exce
         return _build_flow_timeout_error(
             call.run_id,
             flow_timeout,
-            detail=f"at {call.step_path!r}",
+            detail=f"at {call.node_path!r}",
             node_name=node_name,
-            step_path=call.step_path,
+            node_path=call.node_path,
         )
     return NodeTimeoutError(
         f"Node {node_name!r} timed out ({timeout_seconds}s, attempt {call.attempt})",
         timeout_seconds=timeout_seconds,
         node_name=node_name,
-        step_path=call.step_path,
+        node_path=call.node_path,
     )
 
 
@@ -164,8 +161,8 @@ def _mark_cancelled(
 
 
 async def _raise_timeout_error(
-    call: plugins.NodeCall,
-    attempt_call: plugins.NodeCall,
+    call: NodeCall,
+    attempt_call: NodeCall,
     timeout_seconds: float,
 ) -> NoReturn:
     err = _build_timeout_error(attempt_call, timeout_seconds)

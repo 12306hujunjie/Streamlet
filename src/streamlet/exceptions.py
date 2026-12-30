@@ -16,12 +16,12 @@ class StreamletError(Exception):
         message: str,
         *,
         node_name: str | None = None,
-        step_path: str | None = None,
+        node_path: str | None = None,
         retryable: bool | None = None,
         context: Mapping[str, Any] | None = None,
     ) -> None:
         self.node_name = node_name
-        self.step_path = step_path
+        self.node_path = node_path
         if retryable is not None:
             self.retryable = retryable
         self.context: dict[str, Any] = dict(context) if context else {}
@@ -51,7 +51,7 @@ class _TimeoutError(StreamletError, TimeoutError):
         *,
         timeout_seconds: float | None = None,
         node_name: str | None = None,
-        step_path: str | None = None,
+        node_path: str | None = None,
         retryable: bool | None = None,
         context: Mapping[str, Any] | None = None,
     ) -> None:
@@ -59,7 +59,7 @@ class _TimeoutError(StreamletError, TimeoutError):
         super().__init__(
             message,
             node_name=node_name,
-            step_path=step_path,
+            node_path=node_path,
             retryable=retryable,
             context=context,
         )
@@ -86,7 +86,7 @@ class RetryExhaustedError(StreamletError):
         last_exception: Exception | None = None,
         attempt_errors: tuple[str, ...] = (),
         node_name: str | None = None,
-        step_path: str | None = None,
+        node_path: str | None = None,
         retryable: bool | None = None,
         context: Mapping[str, Any] | None = None,
     ) -> None:
@@ -96,7 +96,7 @@ class RetryExhaustedError(StreamletError):
         super().__init__(
             message,
             node_name=node_name,
-            step_path=step_path,
+            node_path=node_path,
             retryable=retryable,
             context=context,
         )
@@ -107,8 +107,8 @@ class RetryExhaustedError(StreamletError):
         super().__setstate__(state)
         if not hasattr(self, "attempt_errors"):
             self.attempt_errors = ()
-        if not hasattr(self, "step_path"):
-            self.step_path = None
+        if not hasattr(self, "node_path"):
+            self.node_path = None
         if self.last_exception is not None and self.__cause__ is None:
             self.__cause__ = self.last_exception
 
@@ -121,9 +121,9 @@ class FlowControlSignal(BaseException):
     """Non-error control signal (e.g. human approval suspend) bypassing catch/safe."""
 
     def __init__(
-        self, message: str = "", *, step_path: str | None = None, payload: Any = None
+        self, message: str = "", *, node_path: str | None = None, payload: Any = None
     ) -> None:
-        self.step_path = step_path
+        self.node_path = node_path
         self.payload = payload
         super().__init__(message)
 

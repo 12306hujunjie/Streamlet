@@ -1,4 +1,4 @@
-"""Layer 5: Built-in Pydantic v2 runtime input/output validation middleware."""
+"""Layer 7: Built-in Pydantic v2 runtime input/output validation middleware."""
 
 from __future__ import annotations
 
@@ -17,8 +17,8 @@ from pydantic import ConfigDict, PydanticUserError, TypeAdapter, ValidationError
 
 from streamlet import _helpers
 from streamlet.exceptions import InputValidationError, OutputValidationError
+from streamlet.nodes import Flow
 from streamlet.plugins import NextCall, NodeCall
-from streamlet.steps import extract_subflow_step
 
 # --- Public Validation API ---
 
@@ -36,7 +36,7 @@ class PydanticValidationMiddleware:
         if call.spec.metadata.get("validate") is False:
             return await call_next(call)
         node_name = call.spec.name
-        step_path = call.step_path
+        node_path = call.node_path
         plan = _get_validation_plan(call.spec.fn, node_name=node_name)
         if (
             not call.kwargs
@@ -47,7 +47,7 @@ class PydanticValidationMiddleware:
                 plan.pos_validators,
                 call.args,
                 node_name=node_name,
-                step_path=step_path,
+                node_path=node_path,
             )
             next_call = (
                 call
@@ -60,7 +60,7 @@ class PydanticValidationMiddleware:
                 call.args,
                 call.kwargs,
                 node_name=node_name,
-                step_path=step_path,
+                node_path=node_path,
             )
             next_call = (
                 replace(call, args=validated_args, kwargs=validated_kwargs)
@@ -71,7 +71,7 @@ class PydanticValidationMiddleware:
         if (
             not self._validate_outputs
             or plan.return_validator is None
-            or extract_subflow_step(result) is not None
+            or isinstance(result, Flow)
         ):
             return result
         return _run_validator(
@@ -80,7 +80,7 @@ class PydanticValidationMiddleware:
             error_cls=OutputValidationError,
             context=f"{node_name} -> return",
             node_name=node_name,
-            step_path=step_path,
+            node_path=node_path,
         )
 
 
@@ -91,7 +91,7 @@ def validate_value(
     is_output: bool = False,
     context: str = "",
     node_name: str | None = None,
-    step_path: str | None = None,
+    node_path: str | None = None,
 ) -> Any:
     """Validate and coerce ``value`` against ``annotation`` using Pydantic v2."""
     validator = _get_validator(annotation)
@@ -106,7 +106,7 @@ def validate_value(
         error_cls=error_cls,
         context=context,
         node_name=node_name,
-        step_path=step_path,
+        node_path=node_path,
     )
 
 
@@ -144,13 +144,13 @@ def _run_validator(
     error_cls: type[InputValidationError | OutputValidationError],
     context: str,
     node_name: str | None,
-    step_path: str | None = None,
+    node_path: str | None = None,
 ) -> Any:
     try:
         validated = adapter.validate_python(value)
     except ValidationError as exc:
         message = f"{context}: {exc}" if context else str(exc)
-        raise error_cls(message, node_name=node_name, step_path=step_path) from exc
+        raise error_cls(message, node_name=node_name, node_path=node_path) from exc
     if (
         _LAZY_VALIDATOR_ITERATOR_TYPE is not None
         and type(validated) is _LAZY_VALIDATOR_ITERATOR_TYPE
@@ -160,7 +160,7 @@ def _run_validator(
             error_cls=error_cls,
             context=context,
             node_name=node_name,
-            step_path=step_path,
+            node_path=node_path,
         )
     return validated
 
@@ -170,7 +170,7 @@ def _validate_positional_fast(
     args: tuple[Any, ...],
     *,
     node_name: str,
-    step_path: str | None = None,
+    node_path: str | None = None,
 ) -> tuple[Any, ...]:
     new_args: list[Any] | None = None
     for index, raw in enumerate(args):
@@ -185,7 +185,7 @@ def _validate_positional_fast(
             error_cls=InputValidationError,
             context=f"{node_name}({param_name})",
             node_name=node_name,
-            step_path=step_path,
+            node_path=node_path,
         )
         if validated is not raw:
             if new_args is None:
@@ -202,7 +202,7 @@ def _validate_inputs(
     kwargs: Mapping[str, Any],
     *,
     node_name: str,
-    step_path: str | None = None,
+    node_path: str | None = None,
 ) -> tuple[tuple[Any, ...], Mapping[str, Any], bool]:
     signature = plan.signature
     try:
@@ -211,7 +211,7 @@ def _validate_inputs(
         raise InputValidationError(
             f"Invalid arguments for node {node_name!r}: {exc}",
             node_name=node_name,
-            step_path=step_path,
+            node_path=node_path,
         ) from exc
     changed = False
     for name, raw_value in list(bound.arguments.items()):
@@ -220,7 +220,7 @@ def _validate_inputs(
             continue
         param = signature.parameters[name]
         validated, item_changed = _validate_bound_param(
-            validator, param, raw_value, node_name=node_name, step_path=step_path
+            validator, param, raw_value, node_name=node_name, node_path=node_path
         )
         if item_changed:
             bound.arguments[name] = validated
@@ -236,7 +236,7 @@ def _validate_bound_param(
     raw_value: Any,
     *,
     node_name: str,
-    step_path: str | None = None,
+    node_path: str | None = None,
 ) -> tuple[Any, bool]:
     if param.kind is inspect.Parameter.VAR_POSITIONAL:
         validated_items = tuple(
@@ -246,7 +246,7 @@ def _validate_bound_param(
                 error_cls=InputValidationError,
                 context=f"{node_name}(*{param.name}[{index}])",
                 node_name=node_name,
-                step_path=step_path,
+                node_path=node_path,
             )
             for index, item in enumerate(raw_value)
         )
@@ -265,7 +265,7 @@ def _validate_bound_param(
                 error_cls=InputValidationError,
                 context=f"{node_name}(**{param.name}[{key!r}])",
                 node_name=node_name,
-                step_path=step_path,
+                node_path=node_path,
             )
             if coerced is not val:
                 changed = True
@@ -277,7 +277,7 @@ def _validate_bound_param(
         error_cls=InputValidationError,
         context=f"{node_name}({param.name})",
         node_name=node_name,
-        step_path=step_path,
+        node_path=node_path,
     )
     return coerced, coerced is not raw_value
 
@@ -549,7 +549,7 @@ def _build_validator(annotation: Any) -> TypeAdapter[Any] | None:
 class _ValidatingIterator(Iterator[Any]):
     """Lazy proxy translating Pydantic validation errors during iteration."""
 
-    __slots__ = ("_inner", "_error_cls", "_context", "_node_name", "_step_path")
+    __slots__ = ("_inner", "_error_cls", "_context", "_node_name", "_node_path")
 
     def __init__(
         self,
@@ -558,13 +558,13 @@ class _ValidatingIterator(Iterator[Any]):
         error_cls: type[InputValidationError | OutputValidationError],
         context: str,
         node_name: str | None,
-        step_path: str | None = None,
+        node_path: str | None = None,
     ) -> None:
         self._inner = inner
         self._error_cls = error_cls
         self._context = context
         self._node_name = node_name
-        self._step_path = step_path
+        self._node_path = node_path
 
     def __iter__(self) -> _ValidatingIterator:
         return self
@@ -575,7 +575,7 @@ class _ValidatingIterator(Iterator[Any]):
         except ValidationError as exc:
             message = f"{self._context}: {exc}" if self._context else str(exc)
             raise self._error_cls(
-                message, node_name=self._node_name, step_path=self._step_path
+                message, node_name=self._node_name, node_path=self._node_path
             ) from exc
         if (
             _LAZY_VALIDATOR_ITERATOR_TYPE is not None
@@ -586,7 +586,7 @@ class _ValidatingIterator(Iterator[Any]):
                 error_cls=self._error_cls,
                 context=self._context,
                 node_name=self._node_name,
-                step_path=self._step_path,
+                node_path=self._node_path,
             )
         return item
 

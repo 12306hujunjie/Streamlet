@@ -1,4 +1,4 @@
-"""Layer 6a (internal): Built-in node lifecycle logging middleware."""
+"""Layer 8a (internal): Built-in node lifecycle logging middleware."""
 
 from __future__ import annotations
 
@@ -8,7 +8,8 @@ from typing import Any
 
 import anyio
 
-from streamlet import _helpers, plugins
+from streamlet import _helpers
+from streamlet._context import NextCall, NodeCall
 from streamlet.exceptions import FlowControlSignal
 
 
@@ -21,9 +22,7 @@ class LoggingMiddleware:
         self._logger = logging.getLogger(logger_name)
         self._level = level
 
-    async def __call__(
-        self, call: plugins.NodeCall, call_next: plugins.NextCall
-    ) -> Any:
+    async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
         """Log node start, completion duration, suspension, cancellation, or failure."""
         if not self._logger.isEnabledFor(self._level):
             return await call_next(call)
@@ -32,7 +31,7 @@ class LoggingMiddleware:
             self._level,
             "Node started: run_id=%s path=%s node=%s attempt=%d",
             call.run_id,
-            call.step_path,
+            call.node_path,
             call.spec.name,
             call.attempt,
         )
@@ -53,7 +52,7 @@ class LoggingMiddleware:
     def _log_outcome(
         self,
         label: str,
-        call: plugins.NodeCall,
+        call: NodeCall,
         start_ns: int,
         error: BaseException | None = None,
     ) -> None:
@@ -64,7 +63,7 @@ class LoggingMiddleware:
                 "Node %s: run_id=%s path=%s node=%s attempt=%d ms=%.2f",
                 label,
                 call.run_id,
-                call.step_path,
+                call.node_path,
                 call.spec.name,
                 call.attempt,
                 duration_ms,
@@ -75,7 +74,7 @@ class LoggingMiddleware:
             "Node %s: run_id=%s path=%s node=%s attempt=%d ms=%.2f error=%s",
             label,
             call.run_id,
-            call.step_path,
+            call.node_path,
             call.spec.name,
             call.attempt,
             duration_ms,

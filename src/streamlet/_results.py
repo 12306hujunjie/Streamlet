@@ -1,4 +1,4 @@
-"""Layer 4a: Immutable outcome and error snapshot records."""
+"""Layer 2a (internal): Immutable outcome and error snapshot records."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ _U = TypeVar("_U")
 _DefaultT = TypeVar("_DefaultT")
 
 
-# --- Public Error & Result Snapshots ---
+# --- Public Error & Result Snapshots (re-exported by plugins and root) ---
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,7 +27,7 @@ class ErrorRecord:
     retryable: bool = False
     cause: ErrorRecord | None = None
     node_name: str | None = None
-    step_path: str | None = None
+    node_path: str | None = None
     sub_errors: tuple[ErrorRecord, ...] = ()
 
     def matches(self, *exc_types: type[BaseException]) -> bool:
@@ -94,7 +94,7 @@ class Result(Generic[_T_co]):
             raise StreamletError(
                 detail,
                 node_name=self.error.node_name,
-                step_path=self.error.step_path,
+                node_path=self.error.node_path,
                 retryable=self.error.retryable,
                 context={"error": self.error},
             )
@@ -206,10 +206,10 @@ def _error_record_from_exception(
         if isinstance(raw_node_name, str)
         else (fallback[0] if fallback is not None else None)
     )
-    raw_step_path = getattr(exc, "step_path", None)
-    step_path = (
-        raw_step_path
-        if isinstance(raw_step_path, str)
+    raw_node_path = getattr(exc, "node_path", None)
+    node_path = (
+        raw_node_path
+        if isinstance(raw_node_path, str)
         else (fallback[1] if fallback is not None else None)
     )
     if _helpers.exception_group_children(exc) is not None:
@@ -234,12 +234,6 @@ def _error_record_from_exception(
         retryable=resolved_retryable,
         cause=cause_record,
         node_name=node_name,
-        step_path=step_path,
+        node_path=node_path,
         sub_errors=sub_errors,
     )
-
-
-__all__ = [
-    "ErrorRecord",
-    "Result",
-]

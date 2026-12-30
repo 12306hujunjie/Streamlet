@@ -1,4 +1,4 @@
-"""Layer 6a (internal): Built-in retry middleware with backoff and history notes."""
+"""Layer 8a (internal): Built-in retry middleware with backoff and history notes."""
 
 from __future__ import annotations
 
@@ -9,23 +9,23 @@ from typing import Any, Final
 
 import anyio
 
-from streamlet import _concurrency, _helpers, plugins
+from streamlet import _concurrency, _helpers
 from streamlet._concurrency import (
     _ACTIVE_CANCEL_SCOPES,
     _build_flow_timeout_error,
     _check_not_cancelled,
     _ScopedCancelEvent,
 )
+from streamlet._context import NextCall, NodeCall
+from streamlet._results import ErrorRecord, _error_record_from_exception
 from streamlet.exceptions import RetryExhaustedError
-from streamlet.steps import RetryPolicy
+from streamlet.spec import RetryPolicy
 
 
 class RetryMiddleware:
     """Built-in :class:`~streamlet.plugins.Middleware` enforcing ``RetryPolicy``."""
 
-    async def __call__(
-        self, call: plugins.NodeCall, call_next: plugins.NextCall
-    ) -> Any:
+    async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
         """Retry failing attempts with capped exponential backoff and budget checks."""
         await _check_not_cancelled(call)
         policy = call.retry
@@ -33,7 +33,7 @@ class RetryMiddleware:
             return await _invoke_attempt(call, call_next)
         started_at = time.monotonic()
         attempt = 1
-        last_error: plugins.ErrorRecord | None = None
+        last_error: ErrorRecord | None = None
         summaries: list[str] = []
         while True:
             await _check_not_cancelled(call)
@@ -45,7 +45,7 @@ class RetryMiddleware:
                     run_id=call.run_id,
                     node_name=call.spec.name,
                     detail="before retry",
-                    step_path=call.step_path,
+                    node_path=call.node_path,
                 )
                 attempt_call = replace(
                     call,
@@ -68,17 +68,17 @@ class RetryMiddleware:
                     _helpers.attach_streamlet_note(
                         escaping,
                         node_name=call.spec.name,
-                        step_path=call.step_path,
+                        node_path=call.node_path,
                         attempt=attempt,
                         run_id=call.run_id,
                     )
                     raise
-                last_error = plugins._error_record_from_exception(
-                    plugins.ErrorRecord,
+                last_error = _error_record_from_exception(
+                    ErrorRecord,
                     exc,
                     retryable=None,
                     seen=frozenset(),
-                    default_origin=(call.spec.name, call.step_path),
+                    default_origin=(call.spec.name, call.node_path),
                 )
                 if delay_seconds > 0.0:
                     await anyio.sleep(delay_seconds)
@@ -117,7 +117,7 @@ def _attach_attempt_history_note(
 
 
 def _check_retry_budgets(
-    call: plugins.NodeCall,
+    call: NodeCall,
     policy: RetryPolicy,
     attempt: int,
     started_at: float,
@@ -135,7 +135,7 @@ def _check_retry_budgets(
             last_exception=exc,
             attempt_errors=tuple(summaries),
             node_name=node_name,
-            step_path=call.step_path,
+            node_path=call.node_path,
         )
         _attach_attempt_history_note(err, summaries)
         raise err from exc
@@ -152,7 +152,7 @@ def _check_retry_budgets(
             last_exception=exc,
             attempt_errors=tuple(summaries),
             node_name=node_name,
-            step_path=call.step_path,
+            node_path=call.node_path,
         )
         _attach_attempt_history_note(err, summaries)
         raise err from exc
@@ -165,12 +165,12 @@ def _check_retry_budgets(
             call._flow_timeout_seconds,
             detail="during retry backoff",
             node_name=node_name,
-            step_path=call.step_path,
+            node_path=call.node_path,
         ) from exc
     return delay_seconds
 
 
-async def _invoke_attempt(call: plugins.NodeCall, call_next: plugins.NextCall) -> Any:
+async def _invoke_attempt(call: NodeCall, call_next: NextCall) -> Any:
     attempt_event = _ScopedCancelEvent(
         parent=call.cancel_event,
         scopes=_ACTIVE_CANCEL_SCOPES.get(),

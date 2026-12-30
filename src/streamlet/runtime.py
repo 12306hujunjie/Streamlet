@@ -1,23 +1,25 @@
-"""Layer 8: Immutable Runtime facade hosting a FlowRunner and active context stack."""
+"""Layer 10: Immutable Runtime facade, identity weak cache, and active stack."""
 
 from __future__ import annotations
 
 import functools
+import threading
 import uuid
+import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar, Token
 from dataclasses import replace
 from types import EllipsisType, TracebackType
-from typing import Any, Protocol, TypeAlias, TypeVar, overload
+from typing import Any, Final, TypeAlias, TypeVar, overload
 
 import anyio
 
-from streamlet import _helpers, _middlewares, plugins, steps
+from streamlet import _helpers, _middlewares, compiler, nodes, plugins
 from streamlet._helpers import EMPTY_MAPPING
-from streamlet.compiler import CompiledFlow, compile_flow
+from streamlet.compiler import CompiledFlow, _CachedPlan
 from streamlet.exceptions import FlowDefinitionError
+from streamlet.nodes import AnyNode, CompiledFlowLike, Flow
 from streamlet.runner import LocalExecutor, LocalRunner
-from streamlet.steps import FlowStep
 
 OutT_co = TypeVar("OutT_co", covariant=True)
 
@@ -112,9 +114,7 @@ class Runtime:
         object.__setattr__(self, "_runner", local_runner)
 
     @overload
-    def run(
-        self, flow: _TypedFlow[OutT_co], /, *args: Any, **kwargs: Any
-    ) -> OutT_co: ...
+    def run(self, flow: Flow[OutT_co], /, *args: Any, **kwargs: Any) -> OutT_co: ...
 
     @overload
     def run(self, flow: FlowLike, /, *args: Any, **kwargs: Any) -> Any: ...
@@ -125,7 +125,7 @@ class Runtime:
 
     @overload
     async def arun(
-        self, flow: _TypedFlow[OutT_co], /, *args: Any, **kwargs: Any
+        self, flow: Flow[OutT_co], /, *args: Any, **kwargs: Any
     ) -> OutT_co: ...
 
     @overload
@@ -138,7 +138,7 @@ class Runtime:
     @overload
     def run_with(
         self,
-        flow: _TypedFlow[OutT_co],
+        flow: Flow[OutT_co],
         args: Sequence[Any] = (),
         kwargs: Mapping[str, Any] | None = None,
         *,
@@ -188,7 +188,7 @@ class Runtime:
     @overload
     async def arun_with(
         self,
-        flow: _TypedFlow[OutT_co],
+        flow: Flow[OutT_co],
         args: Sequence[Any] = (),
         kwargs: Mapping[str, Any] | None = None,
         *,
@@ -234,7 +234,7 @@ class Runtime:
             )
         compiled = _ensure_compiled(flow)
         effective_run_id = run_id or uuid.uuid4().hex
-        effective_flow_name = flow_name or steps.default_flow_name(compiled.step)
+        effective_flow_name = flow_name or nodes.default_flow_name(compiled.root)
         call_kwargs = _helpers.freeze_mapping(kwargs, recursive=False)
         call_metadata = _helpers.freeze_mapping(metadata)
         return await self._runner.arun(
@@ -403,17 +403,51 @@ def current_runtime() -> Runtime:
     return _DEFAULT_RUNTIME
 
 
-# --- Internal Types, ContextVars & Configuration Helpers ---
+# --- Identity-Keyed Weak Flow Compile Cache & Internal Helpers ---
 
 
-class _TypedFlow(Protocol[OutT_co]):
-    @property
-    def step(self) -> FlowStep: ...
-
-    def run(self, /, *args: Any, **kwargs: Any) -> OutT_co: ...
+FlowLike: TypeAlias = Flow[Any] | CompiledFlow | CompiledFlowLike
 
 
-FlowLike: TypeAlias = FlowStep | CompiledFlow | _TypedFlow[Any]
+class _WeakFlowCache:
+    """Thread-safe identity-keyed weak cache holding detached ``_CachedPlan``s.
+
+    Keying by ``id(root)`` with a ``weakref.ref`` identity check avoids two
+    ``WeakKeyDictionary[Flow, CompiledFlow]`` traps:
+    1. Storing ``CompiledFlow`` (which holds ``root``) creates a strong cycle
+       preventing GC reclamation; caching detached ``_CachedPlan`` breaks it.
+    2. Value-equal ``Bound`` trees (e.g. ``b1 = f(1); b2 = f(1)``) would collide
+       under ``__eq__`` and bypass lexical ``OutputRef`` scoping checks.
+    """
+
+    __slots__ = ("_entries", "_lock")
+
+    def __init__(self) -> None:
+        self._entries: dict[int, tuple[weakref.ref[AnyNode], _CachedPlan]] = {}
+        self._lock = threading.RLock()
+
+    def get_or_compile(self, flow: Flow[Any]) -> CompiledFlow:
+        root = nodes._as_node(flow)
+        key = id(root)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None and entry[0]() is root:
+                return entry[1].materialize(root)
+        plan = compiler._compile_plan(root)
+
+        def _evict(dead_ref: weakref.ref[AnyNode], entry_key: int = key) -> None:
+            with self._lock:
+                current = self._entries.get(entry_key)
+                if current is not None and current[0] is dead_ref:
+                    self._entries.pop(entry_key, None)
+
+        ref = weakref.ref(root, _evict)
+        with self._lock:
+            self._entries[key] = (ref, plan)
+        return plan.materialize(root)
+
+
+_COMPILE_CACHE: Final[_WeakFlowCache] = _WeakFlowCache()
 
 _CURRENT_RUNTIME: ContextVar[Runtime | None] = ContextVar(
     "streamlet_runtime", default=None
@@ -427,21 +461,17 @@ _DEFAULT_RUNTIME: Runtime | None = None
 def _ensure_compiled(flow: Any) -> CompiledFlow:
     if isinstance(flow, CompiledFlow):
         return flow
-    if isinstance(flow, steps._FlowBase):
-        compiled: CompiledFlow = flow.compile()
-        return compiled
-    step = steps.extract_subflow_step(flow)
-    if step is None:
-        if callable(flow):
-            name = getattr(flow, "__name__", None) or type(flow).__name__
-            raise FlowDefinitionError(
-                f"Expected Flow/CompiledFlow/FlowStep; got plain callable {name!r} "
-                "(hint: wrap it with @node first)"
-            )
+    if isinstance(flow, Flow):
+        return _COMPILE_CACHE.get_or_compile(flow)
+    if callable(flow):
+        name = getattr(flow, "__name__", None) or type(flow).__name__
         raise FlowDefinitionError(
-            f"Expected Flow/CompiledFlow/FlowStep; got {type(flow).__name__}"
+            f"Expected Flow or CompiledFlow; got plain callable {name!r} "
+            "(hint: wrap it with @node first)"
         )
-    return compile_flow(step)
+    raise FlowDefinitionError(
+        f"Expected Flow or CompiledFlow; got {type(flow).__name__}"
+    )
 
 
 def _run_sync(func: Callable[[], Awaitable[Any]]) -> Any:
@@ -506,6 +536,12 @@ def _build_local_updates(
         if not isinstance(value, EllipsisType):
             updates[key] = normalizers[key](value)
     return updates
+
+
+nodes.register_hooks(
+    get_runtime=current_runtime,
+    compile_flow=_COMPILE_CACHE.get_or_compile,
+)
 
 
 __all__ = ["Runtime", "current_runtime"]

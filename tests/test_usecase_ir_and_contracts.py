@@ -21,6 +21,9 @@ import streamlet.compiler as compiler_mod
 import streamlet.exceptions as exceptions_mod
 import streamlet.flow as flow_mod
 import streamlet.plugins as plugins_mod
+import streamlet.plugins.context as plugins_context_mod
+import streamlet.plugins.outcomes as plugins_outcomes_mod
+import streamlet.plugins.protocols as plugins_protocols_mod
 import streamlet.runner as runner_mod
 import streamlet.runtime as runtime_mod
 import streamlet.steps as steps_mod
@@ -503,6 +506,20 @@ def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
     assert len(runtime_mod.__all__) == 2
     assert len(flow_mod.__all__) == 10
     assert len(steps_mod.__all__) == 27
+    assert plugins_outcomes_mod.__all__ == ["ErrorRecord", "Result"]
+    assert plugins_protocols_mod.__all__ == [
+        "ExtensionHandler",
+        "FlowRunner",
+        "Middleware",
+        "NodeExecutor",
+    ]
+    assert len(plugins_context_mod.__all__) == 11
+    assert set(plugins_mod.__all__) == (
+        set(plugins_outcomes_mod.__all__)
+        | set(plugins_context_mod.__all__)
+        | set(plugins_protocols_mod.__all__)
+        | {"EMPTY_MAPPING", "dumps", "loads"}
+    )
 
     assert not hasattr(runner_mod, "toggle_validation_middleware")
     assert "freeze_mapping" not in steps_mod.__all__
@@ -555,75 +572,138 @@ def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
     assert timed_call.is_cancelled() is True
 
 
-def test_architecture_15_module_dag_layers_and_zero_asyncio() -> None:
+def _dotted_module_name(pkg_dir: Path, py_file: Path) -> str:
+    rel = py_file.relative_to(pkg_dir)
+    parts = rel.parts[:-1] if rel.name == "__init__.py" else (*rel.parts[:-1], rel.stem)
+    return ".".join(("streamlet", *parts))
+
+
+def _assert_no_dunder_all(mod: str, tree: ast.Module) -> None:
+    for stmt in tree.body:
+        targets = (
+            stmt.targets
+            if isinstance(stmt, ast.Assign)
+            else ([stmt.target] if isinstance(stmt, ast.AnnAssign) else [])
+        )
+        for target in targets:
+            assert not (isinstance(target, ast.Name) and target.id == "__all__"), (
+                f"Private module {mod} must not define __all__"
+            )
+
+
+def _inspect_module_purity(
+    py_file: Path, mod: str, actual_mods: set[str]
+) -> tuple[set[str], int]:
+    forbidden_imports = ("asyncio", "pydantic_core", "typing_extensions")
+    forbidden_tokens = ("<locals>", "__tracebackhide__")
+    tree = ast.parse(py_file.read_text(encoding="utf-8"))
+    if mod.startswith("streamlet._middlewares"):
+        _assert_no_dunder_all(mod, tree)
+    deps: set[str] = set()
+    guards = 0
+    for ast_node in ast.walk(tree):
+        if isinstance(ast_node, ast.Import):
+            for item in ast_node.names:
+                for banned in forbidden_imports:
+                    assert item.name != banned and not item.name.startswith(
+                        f"{banned}."
+                    ), f"Forbidden {banned} import in {py_file}"
+                if item.name in actual_mods:
+                    deps.add(item.name)
+        elif isinstance(ast_node, ast.ImportFrom):
+            if ast_node.level > 0:
+                pkg_parts = (
+                    mod.split(".")
+                    if py_file.name == "__init__.py"
+                    else mod.split(".")[:-1]
+                )
+                base_parts = pkg_parts[: len(pkg_parts) - (ast_node.level - 1)]
+                extra = ast_node.module.split(".") if ast_node.module else []
+                target_mod = ".".join((*base_parts, *extra))
+            else:
+                target_mod = ast_node.module or ""
+            for banned in forbidden_imports:
+                assert target_mod != banned and not target_mod.startswith(
+                    f"{banned}."
+                ), f"Forbidden {banned} import in {py_file}"
+            if target_mod == "streamlet":
+                deps.update(
+                    f"streamlet.{item.name}"
+                    for item in ast_node.names
+                    if f"streamlet.{item.name}" in actual_mods
+                )
+            elif target_mod.startswith("streamlet."):
+                for item in ast_node.names:
+                    candidate = f"{target_mod}.{item.name}"
+                    if candidate in actual_mods:
+                        deps.add(candidate)
+                    elif target_mod in actual_mods:
+                        deps.add(target_mod)
+        elif isinstance(ast_node, ast.Constant) and isinstance(ast_node.value, str):
+            for token in forbidden_tokens:
+                assert token not in ast_node.value, (
+                    f"Forbidden token {token!r} in {py_file}"
+                )
+        elif isinstance(ast_node, ast.Call):
+            if (
+                isinstance(ast_node.func, ast.Name)
+                and ast_node.func.id == "assert_all_step_types_covered"
+            ) or (
+                isinstance(ast_node.func, ast.Attribute)
+                and ast_node.func.attr == "assert_all_step_types_covered"
+            ):
+                guards += 1
+            if (
+                isinstance(ast_node.func, ast.Call)
+                and isinstance(ast_node.func.func, ast.Attribute)
+                and ast_node.func.func.attr == "get_cancelled_exc_class"
+            ):
+                raise AssertionError(
+                    f"Forbidden get_cancelled_exc_class() call in {py_file}"
+                )
+    return deps, guards
+
+
+def test_architecture_21_file_dag_layers_and_purity() -> None:
     pkg_dir = Path(__file__).resolve().parents[1] / "src" / "streamlet"
     py_files = sorted(pkg_dir.rglob("*.py"))
     layers: dict[str, tuple[int, int]] = {
-        "exceptions": (0, 0),
-        "_route_key": (0, 0),
-        "_helpers": (1, 0),
-        "_step_ops": (2, 0),
-        "steps": (2, 1),
-        "compiler": (3, 0),
-        "plugins": (4, 0),
-        "validation": (5, 0),
-        "_concurrency": (5, 0),
-        "_middlewares": (6, 0),
-        "_evaluator": (7, 0),
-        "runner": (7, 1),
-        "runtime": (8, 0),
-        "flow": (9, 0),
+        "streamlet.exceptions": (0, 0),
+        "streamlet._route_key": (0, 0),
+        "streamlet._helpers": (1, 0),
+        "streamlet._step_ops": (2, 0),
+        "streamlet.steps": (2, 1),
+        "streamlet.compiler": (3, 0),
+        "streamlet.plugins.outcomes": (4, 0),
+        "streamlet.plugins.context": (4, 1),
+        "streamlet.plugins.protocols": (4, 2),
+        "streamlet.plugins": (4, 3),
+        "streamlet.validation": (5, 0),
+        "streamlet._concurrency": (5, 0),
+        "streamlet._middlewares.timeout": (6, 0),
+        "streamlet._middlewares.retry": (6, 0),
+        "streamlet._middlewares.logging": (6, 0),
+        "streamlet._middlewares": (6, 1),
+        "streamlet._evaluator": (7, 0),
+        "streamlet.runner": (7, 1),
+        "streamlet.runtime": (8, 0),
+        "streamlet.flow": (9, 0),
         "streamlet": (10, 0),
     }
-    actual_mods = {"streamlet" if p.stem == "__init__" else p.stem for p in py_files}
+    actual_mods = {_dotted_module_name(pkg_dir, p) for p in py_files}
     assert actual_mods == set(layers)
-    assert len(py_files) == 15
-    assert len([m for m in actual_mods if m.startswith("_")]) == 6
-    assert len([m for m in actual_mods if not m.startswith("_")]) == 9
+    assert len(py_files) == 21
+    top_level_units = {m.split(".")[1] for m in actual_mods if m != "streamlet"} | {
+        "streamlet"
+    }
+    assert len([m for m in top_level_units if m.startswith("_")]) == 6
+    assert len([m for m in top_level_units if not m.startswith("_")]) == 9
 
     dispatch_guards = 0
     for py_file in py_files:
-        mod = "streamlet" if py_file.stem == "__init__" else py_file.stem
-        source = py_file.read_text(encoding="utf-8")
-        tree = ast.parse(source)
-        deps: set[str] = set()
-        for ast_node in ast.walk(tree):
-            if isinstance(ast_node, ast.Import):
-                for item in ast_node.names:
-                    assert item.name != "asyncio" and not item.name.startswith(
-                        "asyncio."
-                    ), f"Forbidden asyncio import in {py_file}"
-                    if item.name == "streamlet":
-                        deps.add("streamlet")
-                    elif item.name.startswith("streamlet."):
-                        deps.add(item.name.split(".")[1])
-            elif isinstance(ast_node, ast.ImportFrom) and ast_node.module:
-                assert ast_node.module != "asyncio" and not ast_node.module.startswith(
-                    "asyncio."
-                ), f"Forbidden asyncio import in {py_file}"
-                if ast_node.module == "streamlet":
-                    for item in ast_node.names:
-                        if item.name in actual_mods:
-                            deps.add(item.name)
-                elif ast_node.module.startswith("streamlet."):
-                    deps.add(ast_node.module.split(".")[1])
-            elif isinstance(ast_node, ast.Call):
-                if (
-                    isinstance(ast_node.func, ast.Name)
-                    and ast_node.func.id == "assert_all_step_types_covered"
-                ) or (
-                    isinstance(ast_node.func, ast.Attribute)
-                    and ast_node.func.attr == "assert_all_step_types_covered"
-                ):
-                    dispatch_guards += 1
-                if (
-                    isinstance(ast_node.func, ast.Call)
-                    and isinstance(ast_node.func.func, ast.Attribute)
-                    and ast_node.func.func.attr == "get_cancelled_exc_class"
-                ):
-                    raise AssertionError(
-                        f"Forbidden get_cancelled_exc_class() call in {py_file}"
-                    )
+        mod = _dotted_module_name(pkg_dir, py_file)
+        deps, guards = _inspect_module_purity(py_file, mod, actual_mods)
+        dispatch_guards += guards
         for dep in deps:
             assert layers[dep] < layers[mod], (
                 f"Layer violation: {mod} (L{layers[mod]}) imports "
@@ -634,7 +714,7 @@ def test_architecture_15_module_dag_layers_and_zero_asyncio() -> None:
 
 def test_suite_hygiene_imports_monkeypatch_and_compact_tests() -> None:
     tests_dir = Path(__file__).resolve().parents[1] / "tests"
-    for py_file in sorted(tests_dir.glob("test_usecase_*.py")):
+    for py_file in sorted(tests_dir.glob("*.py")):
         tree = ast.parse(py_file.read_text(encoding="utf-8"))
         for ast_node in ast.walk(tree):
             if isinstance(ast_node, ast.Import):

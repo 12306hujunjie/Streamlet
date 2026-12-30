@@ -3,7 +3,7 @@
 本手册面向日常使用 Streamlet 编写业务的开发者，按**功能维度**完整列出全部顶层接口、常用参数、异常行为与可直接运行的示例。
 
 > 需要编写追踪/缓存中间件、多进程/GPU 执行器、整图运行器或自定义步骤？请移步 **[插件开发指南](插件开发指南.md)**。
-> 想了解内部 15 模块分层与实现机制？请查阅 **[核心架构设计文档](核心架构设计文档.md)**。
+> 想了解内部 21 文件（9 公开 + 6 私有模块/包）分层与实现机制？请查阅 **[核心架构设计文档](核心架构设计文档.md)**。
 
 ---
 
@@ -719,6 +719,7 @@ class RetryPolicy:
   - 只校验入参、不校验出参：`PydanticValidationMiddleware(validate_outputs=False)`；
   - 动态重定义类型后清空校验缓存：`streamlet.validation.clear_validation_cache()`。
 - **校验边界与自定义对象容器**：运行时校验完全遵循 Pydantic v2 公开 `TypeAdapter` 契约；超出原生 `TypeAdapter` 支持范围的注解（如 `typing.Self`、含任意自定义对象字段的裸 `dataclass`/`TypedDict`，或无法解析的局部前向引用）会安全跳过校验而不中断执行；需要严格校验自定义对象容器时，请使用 `BaseModel`（配置 `model_config = ConfigDict(arbitrary_types_allowed=True)`）或为 `dataclass`/`TypedDict` 声明 `__pydantic_config__ = ConfigDict(arbitrary_types_allowed=True)`。
+- **惰性迭代器边界**：懒迭代器错误转译覆盖顶层及递归嵌套的 `Iterable`/`Generator` 参数与返回值；嵌入急切容器或模型字段内部（如 `list[Iterable[int]]`、`BaseModel` 字段）的惰性迭代器遵循 Pydantic 原生行为（如需输入期校验失败拦截，建议使用具体容器如 `list[list[int]]` 或顶层 `Iterable[T]`）。
 
 ### 4.3 内置中间件速查
 
@@ -853,3 +854,5 @@ else:
 | `streamlet.compiler` | `CompiledFlow`、`PipeMode`（`NONE`/`SINGLE`/`UNPACK_PARALLEL`/`DISCARD`）、`ResolvedRef`（含 `relative_path`）、`compile_flow`、`to_static_path` | 编写整图运行器或静态分析工具 |
 | `streamlet.steps` | `EMPTY_MAPPING`、`STEP_TYPES`、`FlowStep`（11 种步骤数据类：`NodeStep`/`BoundStep`/`SequenceStep`/`ParallelStep`/`EachStep`/`RouteStep`/`CatchStep`/`SafeStep`/`LoopStep`/`AliasStep`/`CustomStep`）、`NodeSpec`、`RetryPolicy`、`OutputRef`、`CAUGHT_ERROR`、`ErrorSentinel`、`StepPath`、`structure_hash`、`format_step_path`、`parse_step_path`、`iter_children_with_segments`、`walk_steps`、`extract_subflow_step`、`default_flow_name` | 遍历流程步骤树、计算结构哈希与路径 |
 | `streamlet.exceptions` | 全部 9 个框架异常 + `FlowControlSignal` | 精确捕获异常或编写暂停挂起类插件 |
+
+> **`streamlet.plugins` 子包分工**：内部按无环分层拆为 `protocols`（4 个 `@runtime_checkable` 核心扩展协议，**无需继承基类**）、`context`（`FlowContext`/`NodeContext`/`NodeCall`/`ExtensionContext`/`NO_PIPE`/`NextCall`/`ChildEvaluator` 与执行助手）和 `outcomes`（`Result`/`ErrorRecord`）。日常仍推荐统一 `from streamlet.plugins import ...`（20 个公开符号全部在包顶层精确重导出）。

@@ -2173,3 +2173,43 @@ async def test_wrapped_ephemeral_exceptions_release_refs_in_concurrent_each() ->
     )
     assert len(payload_refs) == 32
     assert retained == 0
+
+
+async def test_extension_reused_singleton_origin_overwritten_by_later_leaf() -> None:
+    @dataclass(frozen=True, slots=True)
+    class _FrozenBoom(Exception):
+        code: int
+
+    async def fallback_ext(ctx: ExtensionContext) -> Any:
+        try:
+            return await ctx.eval_child(0)
+        except Exception:
+            return await ctx.eval_child(1)
+
+    async def retry_child_ext(ctx: ExtensionContext) -> Any:
+        try:
+            return await ctx.eval_child(0)
+        except Exception:
+            return await ctx.eval_child(0)
+
+    rt = Runtime(extensions={"fallback": fallback_ext, "retry2": retry_child_ext})
+
+    for shared_exc in (ValueError("singleton"), _FrozenBoom(99)):
+
+        @node
+        def child_a(exc: Exception = shared_exc) -> int:
+            raise exc
+
+        @node
+        def child_b(exc: Exception = shared_exc) -> int:
+            raise exc
+
+        fb_step = custom_step("fallback", "fb", children=[child_a, child_b])
+        fb_err = (await rt.arun(safe(fb_step))).unwrap_error()
+        assert fb_err.node_name == "child_b"
+        assert fb_err.step_path == "/safe/x[fallback:fb]/c1/@child_b"
+
+        retry_step = custom_step("retry2", "r2", children=[child_a])
+        retry_err = (await rt.arun(safe(retry_step))).unwrap_error()
+        assert retry_err.node_name == "child_a"
+        assert retry_err.step_path == "/safe/x[retry2:r2]/c0#2/@child_a"

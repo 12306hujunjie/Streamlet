@@ -12,6 +12,7 @@ from streamlet import _helpers
 from streamlet._context import NO_PIPE, NextCall, NodeCall
 from streamlet._helpers import EMPTY_MAPPING
 from streamlet._results import ErrorRecord
+from streamlet.executors import NodeExecutor as NodeExecutor
 from streamlet.nodes import CompiledFlow, Extension
 
 # --- Extension Context & Child Evaluator ---
@@ -109,35 +110,6 @@ class FlowRunner(Protocol):
         flow_timeout: float | None = None,
     ) -> Any:
         """Execute ``compiled`` asynchronously and return its final value."""
-
-
-@runtime_checkable
-class NodeExecutor(Protocol):
-    """Execute leaf node invocations matched by capability ``tags``.
-
-    Structural ``Protocol``: no base class inheritance is required (optional
-    explicit inheritance lets ``mypy``/IDEs verify signatures at definition
-    time). Implement as a class and register via ``Runtime(executors=...)``
-    or ``Runtime(default_executor=...)``.
-
-    Required members:
-        - ``tags`` property returning ``frozenset[str]`` (or ``set[str]``).
-          Executors registered in ``Runtime(executors=...)`` must advertise a
-          non-empty tag set; use ``default_executor=`` for an untagged fallback.
-        - ``async def execute(self, call: NodeCall) -> Any``
-
-    Note:
-        ``@runtime_checkable`` only verifies attribute names at runtime; it
-        does not check ``async`` or parameter signatures. Run ``mypy --strict``
-        to validate conformance statically.
-    """
-
-    @property
-    def tags(self) -> frozenset[str]:
-        """Capability tags advertised by this executor."""
-
-    async def execute(self, call: NodeCall) -> Any:
-        """Execute a single leaf task attempt."""
 
 
 @runtime_checkable

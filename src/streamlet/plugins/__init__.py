@@ -10,10 +10,11 @@ inheritance is required** (explicit inheritance is optional for static checks):
 
 Built-in middleware plugins shipped in ``streamlet.plugins``:
 
-- :class:`PydanticValidationMiddleware` (``streamlet.plugins.validation``)
-- :class:`TimeoutMiddleware` (``streamlet.plugins.timeout``)
-- :class:`RetryMiddleware` (``streamlet.plugins.retry``)
-- :class:`LoggingMiddleware` (``streamlet.plugins.logging``)
+- Default stack (4): :class:`PydanticValidationMiddleware`,
+  :class:`TimeoutMiddleware`, :class:`RetryMiddleware`,
+  :class:`LoggingMiddleware`
+- Opt-in stateful plugins (2, backed by :class:`~streamlet.storage.StateStore`):
+  :class:`RunTrackerMiddleware`, :class:`CheckpointMiddleware`
 """
 
 from __future__ import annotations
@@ -48,6 +49,9 @@ from streamlet._context import (
 from streamlet._helpers import EMPTY_MAPPING as EMPTY_MAPPING
 from streamlet._results import ErrorRecord as ErrorRecord
 from streamlet._results import Result as Result
+from streamlet.plugins.checkpoint import (
+    CheckpointMiddleware as CheckpointMiddleware,
+)
 from streamlet.plugins.logging import LoggingMiddleware as LoggingMiddleware
 from streamlet.plugins.protocols import (
     ChildEvaluator as ChildEvaluator,
@@ -75,6 +79,15 @@ from streamlet.plugins.protocols import (
 )
 from streamlet.plugins.retry import RetryMiddleware as RetryMiddleware
 from streamlet.plugins.timeout import TimeoutMiddleware as TimeoutMiddleware
+from streamlet.plugins.tracker import (
+    NodeState as NodeState,
+)
+from streamlet.plugins.tracker import (
+    NodeStatus as NodeStatus,
+)
+from streamlet.plugins.tracker import (
+    RunTrackerMiddleware as RunTrackerMiddleware,
+)
 from streamlet.plugins.validation import (
     PydanticValidationMiddleware as PydanticValidationMiddleware,
 )
@@ -104,9 +117,14 @@ __all__ = [
     "loads",
     "run_node_callable",
     "run_node_callable_sync",
-    # 4 built-in middleware plugins (4)
+    # 4 default middleware plugins (4)
     "PydanticValidationMiddleware",
     "TimeoutMiddleware",
     "RetryMiddleware",
     "LoggingMiddleware",
+    # 2 opt-in stateful middleware plugins & records (4)
+    "RunTrackerMiddleware",
+    "NodeState",
+    "NodeStatus",
+    "CheckpointMiddleware",
 ]

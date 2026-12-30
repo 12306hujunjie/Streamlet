@@ -20,7 +20,7 @@ import hashlib
 import time
 import uuid
 import weakref
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Final, TypeAlias
 
@@ -37,6 +37,7 @@ from streamlet.exceptions import (
     FlowTimeoutError,
     RetryExhaustedError,
 )
+from streamlet.executors import LocalExecutor as LocalExecutor
 from streamlet.nodes import AnyNode, EvalContext, Extension, Flow, SavedOutputs
 from streamlet.plugins import (
     LoggingMiddleware as LoggingMiddleware,
@@ -99,7 +100,7 @@ def _toggle_validation_middleware(
     return tuple(items)
 
 
-# --- Public Local Runner & Local Executor ---
+# --- Public Local Runner ---
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,28 +233,6 @@ class LocalRunner:
             lambda next_call, mw: functools.partial(_invoke_middleware, mw, next_call),
             reversed(self.middlewares),
             _dispatch_to_executor,
-        )
-
-
-class LocalExecutor:
-    """Default in-process :class:`~streamlet.plugins.NodeExecutor` backed by anyio."""
-
-    def __init__(self, tags: Iterable[str] | str | None = None) -> None:
-        self._tags = _helpers.normalize_tags(tags)
-
-    @property
-    def tags(self) -> frozenset[str]:
-        """Capability tags advertised by this executor."""
-        return self._tags
-
-    async def execute(self, call: plugins.NodeCall) -> Any:
-        """Execute ``call`` locally with :func:`current_context` mounted."""
-        if call.spec.is_async:
-            return await plugins.run_node_callable(call)
-        return await anyio.to_thread.run_sync(
-            plugins.run_node_callable_sync,
-            call,
-            abandon_on_cancel=True,
         )
 
 

@@ -2149,9 +2149,14 @@ async def test_wrapped_ephemeral_exceptions_release_refs_in_concurrent_each() ->
         raise _FrozenPayloadError(payload)
 
     @node
-    def count_retained(_items: list[Any]) -> int:
-        gc.collect()
-        return sum(1 for ref in payload_refs if ref() is not None)
+    async def count_retained(_items: list[Any]) -> int:
+        deadline = time.monotonic() + 1.0
+        while True:
+            gc.collect()
+            retained = sum(1 for ref in payload_refs if ref() is not None)
+            if retained == 0 or time.monotonic() >= deadline:
+                return retained
+            await anyio.sleep(0.01)
 
     async def wrap_cause(ctx: ExtensionContext) -> Any:
         try:

@@ -91,6 +91,18 @@ jobs:
             "streamlet.serializers.cloudpickle",
             "streamlet.serializers.json",
             "streamlet.nodes",
+            "streamlet.nodes.base",
+            "streamlet.nodes.node",
+            "streamlet.nodes.bound",
+            "streamlet.nodes.alias",
+            "streamlet.nodes.sequence",
+            "streamlet.nodes.parallel",
+            "streamlet.nodes.each",
+            "streamlet.nodes.route",
+            "streamlet.nodes.loop",
+            "streamlet.nodes.safe",
+            "streamlet.nodes.catch",
+            "streamlet.nodes.tree",
             "streamlet.flow",
             "streamlet.compiler",
             "streamlet.executors",
@@ -114,11 +126,14 @@ jobs:
         ):
             __import__(mod)
         import streamlet.executors as _executors
+        import streamlet.nodes as _nodes
         import streamlet.plugins as _plugins
         import streamlet.runners as _runners
         import streamlet.serializers as _serializers
         import streamlet.storage as _storage
         from streamlet.runtime import default_middlewares
+        assert len(_nodes.__all__) == 31
+        assert len(_nodes.NODE_TYPES) == 10
         assert len(_serializers.__all__) == 5
         assert len(_executors.__all__) == 2
         assert len(_storage.__all__) == 2

@@ -6,6 +6,7 @@ import ast
 import copy
 import gc
 import inspect
+import os
 import pickle
 import subprocess
 import sys
@@ -26,6 +27,18 @@ import streamlet.executors.local as executors_local_mod
 import streamlet.executors.protocol as executors_protocol_mod
 import streamlet.flow as flow_mod
 import streamlet.nodes as nodes_mod
+import streamlet.nodes.alias as nodes_alias_mod
+import streamlet.nodes.base as nodes_base_mod
+import streamlet.nodes.bound as nodes_bound_mod
+import streamlet.nodes.catch as nodes_catch_mod
+import streamlet.nodes.each as nodes_each_mod
+import streamlet.nodes.loop as nodes_loop_mod
+import streamlet.nodes.node as nodes_node_mod
+import streamlet.nodes.parallel as nodes_parallel_mod
+import streamlet.nodes.route as nodes_route_mod
+import streamlet.nodes.safe as nodes_safe_mod
+import streamlet.nodes.sequence as nodes_sequence_mod
+import streamlet.nodes.tree as nodes_tree_mod
 import streamlet.plugins as plugins_mod
 import streamlet.plugins.checkpoint as plugins_checkpoint_mod
 import streamlet.plugins.logging as plugins_logging_mod
@@ -360,8 +373,10 @@ def test_top_level_exports_exact_20() -> None:
 def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
     assert len(exceptions_mod.__all__) == 9
     assert len(spec_mod.__all__) == 6
-    assert len(nodes_mod.__all__) == 35
+    assert len(nodes_mod.__all__) == 31
     assert len(nodes_mod.NODE_TYPES) == 10
+    for internal_sym in ("EvalContext", "RunSession", "SavedOutputs", "register_hooks"):
+        assert internal_sym not in nodes_mod.__all__
     assert len(flow_mod.__all__) == 9
     assert len(compiler_mod.__all__) == 5
     assert serializers_mod.__all__ == [
@@ -621,7 +636,57 @@ def _inspect_module_purity(py_file: Path, mod: str, actual_mods: set[str]) -> se
     return deps
 
 
-def test_architecture_33_file_dag_layers_dip_and_purity() -> None:
+def test_nodes_package_purity_and_zero_protocols() -> None:
+    assert nodes_base_mod.__all__ == [
+        "CompiledFlow",
+        "Flow",
+        "OutputRef",
+        "PipeMode",
+        "ResolvedRef",
+    ]
+    assert nodes_node_mod.__all__ == ["Node"]
+    assert nodes_bound_mod.__all__ == ["Bound"]
+    assert nodes_alias_mod.__all__ == ["Alias"]
+    assert nodes_sequence_mod.__all__ == ["Sequence", "flatten_sequence"]
+    assert nodes_parallel_mod.__all__ == ["Parallel"]
+    assert nodes_each_mod.__all__ == ["Each"]
+    assert nodes_route_mod.__all__ == ["Route", "RouteKey"]
+    assert nodes_loop_mod.__all__ == ["Loop"]
+    assert nodes_safe_mod.__all__ == ["Safe"]
+    assert nodes_catch_mod.__all__ == ["Catch"]
+    assert nodes_tree_mod.__all__ == [
+        "NODE_TYPES",
+        "AnyNode",
+        "default_flow_name",
+        "iter_children_with_segments",
+        "structure_hash",
+        "walk_nodes",
+    ]
+
+    nodes_dir = Path(__file__).resolve().parents[1] / "src" / "streamlet" / "nodes"
+    node_files = sorted(nodes_dir.glob("*.py"))
+    assert len(node_files) == 13
+    for py_file in node_files:
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        for ast_node in ast.walk(tree):
+            if isinstance(ast_node, ast.ClassDef):
+                for base in ast_node.bases:
+                    base_name = (
+                        base.id
+                        if isinstance(base, ast.Name)
+                        else (base.attr if isinstance(base, ast.Attribute) else "")
+                    )
+                    assert base_name != "Protocol", (
+                        f"Protocol class {ast_node.name!r} forbidden in {py_file.name}"
+                    )
+            elif isinstance(ast_node, ast.ImportFrom):
+                for item in ast_node.names:
+                    assert item.name != "Protocol", (
+                        f"Protocol import forbidden in {py_file.name}"
+                    )
+
+
+def test_architecture_46_file_dag_layers_dip_and_purity() -> None:
     pkg_dir = Path(__file__).resolve().parents[1] / "src" / "streamlet"
     py_files = sorted(pkg_dir.rglob("*.py"))
     layers: dict[str, tuple[int, int]] = {
@@ -635,9 +700,22 @@ def test_architecture_33_file_dag_layers_dip_and_purity() -> None:
         "streamlet.serializers.json": (2, 0),
         "streamlet._context": (2, 1),
         "streamlet.serializers": (2, 1),
+        "streamlet._session": (2, 2),
         "streamlet._concurrency": (3, 0),
-        "streamlet.nodes": (4, 0),
-        "streamlet.flow": (4, 1),
+        "streamlet.nodes.base": (4, 0),
+        "streamlet.nodes.node": (4, 1),
+        "streamlet.nodes.bound": (4, 1),
+        "streamlet.nodes.alias": (4, 1),
+        "streamlet.nodes.sequence": (4, 1),
+        "streamlet.nodes.parallel": (4, 1),
+        "streamlet.nodes.each": (4, 1),
+        "streamlet.nodes.route": (4, 1),
+        "streamlet.nodes.loop": (4, 1),
+        "streamlet.nodes.safe": (4, 1),
+        "streamlet.nodes.catch": (4, 1),
+        "streamlet.nodes.tree": (4, 2),
+        "streamlet.nodes": (4, 3),
+        "streamlet.flow": (4, 4),
         "streamlet.compiler": (5, 0),
         "streamlet.executors.protocol": (5, 0),
         "streamlet.executors.local": (5, 0),
@@ -661,7 +739,7 @@ def test_architecture_33_file_dag_layers_dip_and_purity() -> None:
     }
     actual_mods = {_dotted_module_name(pkg_dir, p) for p in py_files}
     assert actual_mods == set(layers)
-    assert len(py_files) == 33
+    assert len(py_files) == 46
     assert (pkg_dir / "py.typed").is_file()
 
     deps_by_mod: dict[str, set[str]] = {}
@@ -675,7 +753,6 @@ def test_architecture_33_file_dag_layers_dip_and_purity() -> None:
                 f"{dep} (L{layers[dep]})"
             )
 
-    # Pure DIP guards: LocalRunner imports zero concrete middleware modules
     concrete_mws = {
         "streamlet.plugins",
         "streamlet.plugins.timeout",
@@ -690,15 +767,17 @@ def test_architecture_33_file_dag_layers_dip_and_purity() -> None:
     assert "streamlet.storage" in deps_by_mod["streamlet.plugins.checkpoint"]
 
 
-def test_all_33_modules_cold_import_cleanly() -> None:
+def test_all_46_modules_cold_import_cleanly() -> None:
     pkg_dir = Path(__file__).resolve().parents[1] / "src" / "streamlet"
     mods = sorted(_dotted_module_name(pkg_dir, p) for p in pkg_dir.rglob("*.py"))
-    assert len(mods) == 33
+    assert len(mods) == 46
+    cold_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     for mod in mods:
         proc = subprocess.run(
             [sys.executable, "-W", "error", "-c", f"import {mod}"],
             capture_output=True,
             text=True,
+            env=cold_env,
             check=False,
         )
         assert proc.returncode == 0, f"Cold import failed for {mod}: {proc.stderr}"

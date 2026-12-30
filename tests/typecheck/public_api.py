@@ -43,6 +43,7 @@ from streamlet.nodes import (
     Route,
     Safe,
     Sequence,
+    walk_nodes,
 )
 from streamlet.plugins import (
     EMPTY_MAPPING,
@@ -175,8 +176,9 @@ async def check_flow_inference() -> None:
     assert_type(c, CompiledFlow)
     compiled = compile_flow(f_seq)
     assert_type(compiled, CompiledFlow)
-    assert_type(compiled.root, AnyNode)
-    _ = check_any_node_exhaustiveness(compiled.root)
+    assert_type(compiled.root, Flow[Any])
+    for item in walk_nodes(compiled.root):
+        _ = check_any_node_exhaustiveness(item)
     mode: PipeMode = PipeMode.UNPACK_PARALLEL
     assert_type(mode, PipeMode)
     ref = ResolvedRef(target_static_path=("s0",), scope_depth=0, relative_path=("s0",))

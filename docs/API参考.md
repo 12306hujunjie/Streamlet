@@ -3,7 +3,7 @@
 本手册面向日常使用 Streamlet 编写业务的开发者，按**功能维度**完整列出全部顶层接口、常用参数、异常行为与可直接运行的示例。
 
 > 需要编写追踪/缓存中间件、对接外部存储、切换序列化器、多进程/GPU 执行器或整图运行器？请移步 **[插件开发指南](插件开发指南.md)**。
-> 想了解内部 33 文件（L0–L9 无环反转分层、10 核心节点、5 个 1 对 1 对称扩展包与纯 DIP 装配）与统一 `Flow + Node` 实现机制？请查阅 **[核心架构设计文档](核心架构设计文档.md)**。
+> 想了解内部 46 文件（L0–L9 无环反转分层、13 文件纯净 `nodes/` 包与 10 核心节点、5 个 1 对 1 对称扩展包与纯 DIP 装配）与统一 `Flow + Node` 实现机制？请查阅 **[核心架构设计文档](核心架构设计文档.md)**。
 
 ---
 
@@ -861,7 +861,7 @@ anyio.run(_with_outer_timeout)
 |---|---|---|
 | `streamlet` | 20 个顶层日常符号（`node`、`Node`、`Flow`、`Runtime`、`RetryPolicy`、`Result`、`ErrorRecord`、`parallel`、`each`、`route`、`loop`、`safe`、`alias`、`CAUGHT_ERROR`、`current_context` 及 5 个常用异常） | 日常业务编排与运行 |
 | `streamlet.flow` | 9 个流程定义符号（`Flow`、`Node`、`node`、`parallel`、`each`、`route`、`loop`、`safe`、`alias`） | 定义节点与 7 对对称流程组合器 |
-| `streamlet.nodes` | `Flow`、`Node`、`Bound`、`Sequence`、`Parallel`、`Each`、`Route`、`RouteKey`、`Loop`、`Safe`、`Catch`、`Alias`、`AnyNode`、`NODE_TYPES`（精确 10 核心节点）、`OutputRef`、`EvalContext`、`RunSession`（5 方法 + 1 属性）、`SavedOutputs`、`CompiledFlow`、`PipeMode`、`ResolvedRef`、`walk_nodes`、`iter_children_with_segments`、`flatten_sequence`、`structure_hash`、`default_flow_name`、`format_node_path`、`parse_node_path`、`register_hooks`（并重导出 `NodeSpec`、`RetryPolicy`、`CAUGHT_ERROR`、`ErrorSentinel`、`EMPTY_MAPPING`、`NodePath`） | 遍历统一节点树、做穷尽 `match` 分析、计算结构哈希与路径 |
+| `streamlet.nodes` | 13 文件一类一文件纯净节点包（零 `Protocol`，精确 31 公开导出）：`Flow`、10 个具体节点类（`Node`/`Bound`/`Alias`/`Sequence`/`Parallel`/`Each`/`Route`/`Loop`/`Safe`/`Catch`）、`RouteKey`、`AnyNode`、`NODE_TYPES`（精确 10 核心节点）、`OutputRef`、`CompiledFlow`、`PipeMode`、`ResolvedRef`、`walk_nodes`、`iter_children_with_segments`、`flatten_sequence`、`structure_hash`、`default_flow_name`、`format_node_path`、`parse_node_path`（并重导出 `NodeSpec`、`RetryPolicy`、`CAUGHT_ERROR`、`ErrorSentinel`、`EMPTY_MAPPING`、`NodePath`） | 遍历统一节点树、做穷尽 `match` 分析、计算结构哈希与路径 |
 | `streamlet.spec` | `NodeSpec`、`RetryPolicy`、`CAUGHT_ERROR`、`ErrorSentinel`、`EMPTY_MAPPING`、`NodePath` | 纯值节点配置规格与哨兵定义 |
 | `streamlet.compiler` | `CompiledFlow`（含 `.root`）、`PipeMode`（`NONE`/`SINGLE`/`UNPACK_PARALLEL`/`DISCARD`）、`ResolvedRef`（含 `relative_path`）、`compile_flow`、`to_static_path` | 编写整图运行器或静态分析工具 |
 | `streamlet.serializers` | 专门的序列化包（精确 5 导出）：`Serializer`（零继承 2 方法 `@runtime_checkable Protocol`：`dumps`/`loads`）、`CloudPickleSerializer`（默认，支持闭包/`lambda`/`@node`）、`JsonSerializer`（纯 stdlib 安全可读 UTF-8 JSON，默认拒 `NaN`），以及便捷函数 `dumps`/`loads` | 跨进程传输或持久化存储时灵活切换 `cloudpickle` 与安全 JSON 序列化 |

@@ -36,9 +36,9 @@ from streamlet.exceptions import (
     RoutingError,
     UnexpectedAwaitableError,
 )
-from streamlet.flow import custom_step
+from streamlet.flow import extension
+from streamlet.nodes import Route
 from streamlet.plugins import dumps, loads
-from streamlet.steps import RouteStep
 from tests import _worker_fixtures as wf
 
 
@@ -200,21 +200,19 @@ def test_flow_and_node_immutability_serialization_and_unhashable_meta() -> None:
     def meta_node(x: int) -> int:
         return x + 1
 
-    ext_flow = custom_step("k", "e", config={"box": UnhashableBox(1)})
-    as_flow = Flow(meta_node.step)
-    assert meta_node == as_flow
-    assert hash(meta_node) == hash(as_flow)
-
+    ext_flow = extension("k", "e", config={"box": UnhashableBox(1)})
     composed = meta_node >> ext_flow
     compiled = composed.compile()
     assert {composed, meta_node, compiled} == {composed, meta_node, compiled}
 
-    flow_obj = Flow(wf.double_value.step)
-    for target in (flow_obj, wf.double_value):
-        with pytest.raises(AttributeError, match="immutable"):
-            target.step = wf.double_value.step  # type: ignore[misc]
-        with pytest.raises(AttributeError, match="immutable"):
-            del target.step  # type: ignore[misc]
+    seq_flow = wf.double_value >> wf.double_value
+    with pytest.raises(AttributeError):
+        wf.double_value.spec = wf.double_value.spec  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        del wf.double_value.spec  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        seq_flow.nodes = ()  # type: ignore[attr-defined]
+    for target in (seq_flow, wf.double_value):
         for clone in (
             copy.copy,
             copy.deepcopy,
@@ -242,11 +240,9 @@ def test_route_combinator_bool_int_distinction_and_default_handling() -> None:
     flow_bool = identity >> {True: emit("true"), ...: emit("default")}
     flow_tuple_bool = identity >> {(True, "a"): emit("true"), ...: emit("default")}
     flow_tuple_int = identity >> {(1, "a"): emit("one"), ...: emit("default")}
-    flow_tuple_both = identity >> Flow(
-        RouteStep(
-            branches=(((True, "a"), emit("true").step), ((1, "a"), emit("one").step)),
-            default=emit("default").step,
-        )
+    flow_tuple_both = identity >> Route(
+        branches=(((True, "a"), emit("true")), ((1, "a"), emit("one"))),
+        default=emit("default"),
     )
     assert rt.run(flow_int, 1) == "one"
     assert rt.run(flow_int, True) == "default"
@@ -273,7 +269,7 @@ def test_route_combinator_bool_int_distinction_and_default_handling() -> None:
     assert loop(route({"go": emit("go")}), max_steps=2).run("go") == "go"
     with pytest.raises(RoutingError, match="no branch matching") as route_err:
         (identity >> {"a": emit("A")}).run("z")
-    assert route_err.value.step_path == "/s1/$route"
+    assert route_err.value.node_path == "/s1/$route"
     assert (strict_route | {RoutingError: on_route_err(err=CAUGHT_ERROR)}).run(
         "guest"
     ) == "missed:guest:True"
@@ -388,7 +384,7 @@ async def test_loop_until_max_steps_void_and_nested_repeat_wiring() -> None:
     assert (
         await rt.arun(
             loop(tick, until=lambda _v: True, max_steps=3)
-            >> custom_step("probe", "early")
+            >> extension("probe", "early")
         )
         == "probed"
     )
@@ -396,7 +392,7 @@ async def test_loop_until_max_steps_void_and_nested_repeat_wiring() -> None:
     assert (
         await rt.arun(
             loop(tick, until=lambda _v: False, max_steps=2)
-            >> custom_step("probe", "full")
+            >> extension("probe", "full")
         )
         == "probed"
     )
@@ -461,9 +457,9 @@ def test_lexical_out_scoping_reuse_ambiguity_and_void_rejections() -> None:
             _ = bad_void_expr.output
 
     with pytest.raises(FlowDefinitionError, match="pipe_out='empty'"):
-        _ = custom_step("k", "e", pipe_out="empty").output
+        _ = extension("k", "e", pipe_out="empty").output
     with pytest.raises(FlowDefinitionError, match="pipe_out='empty'"):
-        _ = alias("ne", custom_step("k", "e", pipe_out="empty")).output
+        _ = alias("ne", extension("k", "e", pipe_out="empty")).output
 
     for empty_named in (
         alias("empty_seq", add_one >> void_fn),
@@ -522,7 +518,7 @@ def test_bind_rejects_nested_output_ref_and_error_in_containers() -> None:
 
     cyclic: list[Any] = []
     cyclic.append(cyclic)
-    assert consume(val=cyclic).step is not None
+    assert isinstance(consume(val=cyclic), Flow)
 
 
 def test_void_node_and_empty_ext_produce_empty_pipe() -> None:
@@ -542,12 +538,10 @@ def test_void_node_and_empty_ext_produce_empty_pipe() -> None:
     rt = Runtime(extensions={"probe": probe, "empty": empty_ext})
     assert rt.run(void_branch) is None
     assert rt.run(safe(void_branch)).unwrap() is None
-    assert rt.run(void_branch >> custom_step("probe", "p1")) == "ok"
+    assert rt.run(void_branch >> extension("probe", "p1")) == "ok"
     assert probed[-1] == (False, None)
     assert (
-        rt.run(
-            custom_step("empty", "e1", pipe_out="empty") >> custom_step("probe", "p2")
-        )
+        rt.run(extension("empty", "e1", pipe_out="empty") >> extension("probe", "p2"))
         == "ok"
     )
     assert probed[-1] == (False, None)
@@ -959,7 +953,7 @@ def test_dynamic_subflow_recursion_guard_and_no_duck_typing_hijack() -> None:
         infinite_subflow.run(0)
 
     compiled = leaf.compile()
-    query = _DomainQuery(step=leaf.step)
+    query = _DomainQuery(step=leaf)
 
     @node
     def return_compiled() -> CompiledFlow:
@@ -978,9 +972,7 @@ def test_dynamic_subflow_recursion_guard_and_no_duck_typing_hijack() -> None:
     assert rt.run(return_query) is query
     with pytest.raises(OutputValidationError):
         rt.run(return_query_bad_type)
-    with pytest.raises(
-        FlowDefinitionError, match="Expected Flow/CompiledFlow/FlowStep"
-    ):
+    with pytest.raises(FlowDefinitionError, match="Expected Flow or CompiledFlow"):
         rt.run(query)  # type: ignore[arg-type]
 
 
@@ -1060,10 +1052,12 @@ def test_compiler_static_wiring_guards_and_compiled_metadata() -> None:
     assert loop(one_arg | {ValueError: one_arg}, max_steps=2).compile()
     assert loop(safe(one_arg) >> zero_arg, max_steps=2).compile()
     assert loop(alias("alias", one_arg), max_steps=2).compile()
-    assert loop(custom_step("k", "e", children=[one_arg]), max_steps=2).compile()
+    assert loop(extension("k", "e", children=[one_arg]), max_steps=2).compile()
     assert loop(
-        custom_step("k", "e", children=[zero_arg], child_pipe="empty"), max_steps=2
+        extension("k", "e", children=[zero_arg], child_pipe="empty"), max_steps=2
     ).compile()
+    with pytest.raises(FlowDefinitionError, match=r"extension\(\)"):
+        extension("k", "e", children=[one_arg])(1).compile()
     with pytest.raises(FlowDefinitionError, match=r"each\(\) requires"):
         loop([one_arg, ...] >> void_step, max_steps=2).compile()
 
@@ -1143,17 +1137,22 @@ async def test_flow_run_with_result_helpers_and_compiled_cache_serialization() -
     rt = Runtime(resources={"prefix": "PROD"})
     flow = read_ctx
 
-    # Flow.compile() lazy cache identity + pickle/cloudpickle/deepcopy safety
+    # Flow.compile() weak-cache reuse + pickle/cloudpickle/deepcopy safety
     compiled1 = flow.compile()
-    assert flow.compile() is compiled1
+    compiled2 = flow.compile()
+    assert compiled2 == compiled1 and compiled2.pipe_modes is compiled1.pipe_modes
     picklable = wf.double_value >> wf.double_value
-    assert picklable.compile() is picklable.compile()
+    p1 = picklable.compile()
+    p2 = picklable.compile()
+    assert p2 == p1 and p2.pipe_modes is p1.pipe_modes
     for cloned in (
         copy.deepcopy(flow),
         pickle.loads(pickle.dumps(picklable)),
         loads(dumps(flow)),
     ):
-        assert cloned.compile() is cloned.compile()
+        c1 = cloned.compile()
+        c2 = cloned.compile()
+        assert c2 == c1 and c2.pipe_modes is c1.pipe_modes
     assert await pickle.loads(pickle.dumps(picklable)).arun(2) == 8
 
     # Flow.run_with / Flow.arun_with reuse active Runtime inside `with rt:`
@@ -1215,7 +1214,7 @@ def test_compact_flow_repr_all_11_steps_and_broken_repr_bound_arg() -> None:
         def __repr__(self) -> str:
             raise RuntimeError("repr exploded")
 
-    assert repr(Flow(a.step)) == "Flow(a)"
+    assert a.format_expr() == "a"
     assert repr(a(_ExplodingRepr())) == "Flow(a(...))"
     assert repr(a(1)) == "Flow(a(...))"
     assert repr(a >> b(1)) == "Flow(a >> b(...))"
@@ -1241,7 +1240,7 @@ def test_compact_flow_repr_all_11_steps_and_broken_repr_bound_arg() -> None:
         == "Flow(loop(a, until=..., max_steps=5))"
     )
     assert repr(alias("s", a)) == "Flow(alias('s', a))"
-    assert repr(custom_step("hitl", "wait")) == "Flow(custom('hitl', 'wait'))"
+    assert repr(extension("hitl", "wait")) == "Flow(extension('hitl', 'wait'))"
 
 
 def test_newcomer_plain_callable_and_output_ref_error_messages() -> None:
@@ -1262,25 +1261,25 @@ def test_newcomer_plain_callable_and_output_ref_error_messages() -> None:
     with pytest.raises(FlowDefinitionError, match=r"plain callable 'plain_fn'.*@node"):
         Runtime().run(plain_fn, 1)  # type: ignore[arg-type]
 
-    # .output error messages name target step and reference path
-    ext = alias("ext_step", ok_node)
+    # .output error messages name target node and reference path
+    ext = alias("ext_node", ok_node)
     with pytest.raises(
         FlowDefinitionError,
-        match=r"alias 'ext_step' at '/s1/\$kw\[ref\]': step is outside this workflow",
+        match=r"alias 'ext_node' at '/s1/\$kw\[ref\]': node is outside this workflow",
     ):
         (ok_node >> consumer(ref=ext.output)).compile()
 
-    custom_out = custom_step("k", "c1")
+    ext_out = extension("k", "c1")
     with pytest.raises(
         FlowDefinitionError,
-        match=r"custom step k:'c1' at '/s0/\$kw\[ref\]': step has not run yet",
+        match=r"extension k:'c1' at '/s0/\$kw\[ref\]': node has not run yet",
     ):
-        (consumer(ref=custom_out.output) >> custom_out).compile()
+        (consumer(ref=ext_out.output) >> ext_out).compile()
 
     bound_target = ok_node(1)
     with pytest.raises(
         FlowDefinitionError,
-        match=r"bound node 'ok_node' at '/s0/\$kw\[ref\]': step has not run yet",
+        match=r"bound node 'ok_node' at '/s0/\$kw\[ref\]': node has not run yet",
     ):
         (consumer(ref=bound_target.output) >> bound_target).compile()
 
@@ -1310,7 +1309,7 @@ def test_route_isolates_exploding_repr_in_errors_and_flow_repr() -> None:
 
     with pytest.raises(RoutingError, match=r"<_BadRepr repr failed>") as err_info:
         Runtime().run(route({"a": emit("A")}), bad_input_key)
-    assert err_info.value.step_path == "/$route"
+    assert err_info.value.node_path == "/$route"
 
     with pytest.raises(RoutingError, match=r"<_BadRepr repr failed>"):
         Runtime().run(flow_with_bad_key, "other")

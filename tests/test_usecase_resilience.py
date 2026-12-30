@@ -46,7 +46,7 @@ from streamlet.exceptions import (
     RoutingError,
     UnexpectedAwaitableError,
 )
-from streamlet.flow import custom_step
+from streamlet.flow import extension
 from streamlet.plugins import (
     ExtensionContext,
     NextCall,
@@ -71,7 +71,7 @@ def test_exception_hierarchy_and_retryable_defaults() -> None:
     assert InputValidationError("i").retryable is False
     assert OutputValidationError("o").retryable is False
     assert RoutingError("rt").retryable is False
-    assert RoutingError("rt", step_path="/s1/$route").step_path == "/s1/$route"
+    assert RoutingError("rt", node_path="/s1/$route").node_path == "/s1/$route"
     assert isinstance(RoutingError("rt"), StreamletError)
     assert NodeTimeoutError("t", timeout_seconds=1.5).retryable is True
     assert isinstance(NodeTimeoutError("t"), TimeoutError)
@@ -160,14 +160,14 @@ def test_error_record_cause_chain_cycle_guard_and_sub_errors() -> None:
     assert rec_same.cause is not None
 
     rec_sig = ErrorRecord.from_exception(
-        FlowControlSignal("wait", step_path="/x[hitl:a]")
+        FlowControlSignal("wait", node_path="/x[hitl:a]")
     )
-    assert rec_sig.retryable is False and rec_sig.step_path == "/x[hitl:a]"
+    assert rec_sig.retryable is False and rec_sig.node_path == "/x[hitl:a]"
 
     rec_rt = ErrorRecord.from_exception(
-        RoutingError("no branch", step_path="/s1/$route")
+        RoutingError("no branch", node_path="/s1/$route")
     )
-    assert rec_rt.retryable is False and rec_rt.step_path == "/s1/$route"
+    assert rec_rt.retryable is False and rec_rt.node_path == "/s1/$route"
     assert rec_rt.matches(RoutingError, StreamletError)
 
 
@@ -286,7 +286,7 @@ def test_passthrough_errors_and_routing_map_isolation() -> None:
 
     @node
     def fb_route(text: str, err: ErrorRecord) -> str:
-        return f"fallback:{text}:{err.matches(RoutingError)}:{err.step_path}"
+        return f"fallback:{text}:{err.matches(RoutingError)}:{err.node_path}"
 
     @node
     def bad_src(val: Any) -> Any:
@@ -309,7 +309,7 @@ def test_passthrough_errors_and_routing_map_isolation() -> None:
     safe_route = rt.run(safe(route_flow), "unknown")
     assert not safe_route.ok and safe_route.error is not None
     assert safe_route.error.matches(RoutingError)
-    assert safe_route.error.step_path == "/safe/s1/$route"
+    assert safe_route.error.node_path == "/safe/s1/$route"
     assert (
         rt.run(route_flow | {RoutingError: fb_route(err=CAUGHT_ERROR)}, "unknown")
         == "fallback:unknown:True:/try/s1/$route"
@@ -330,7 +330,7 @@ def test_passthrough_errors_and_routing_map_isolation() -> None:
     with pytest.raises(FlowDefinitionError, match="hard wire"):
         rt.run(raise_wiring | ok_vip)
     with pytest.raises(FlowDefinitionError, match="ExtensionHandler"):
-        rt.run(safe(custom_step("unregistered", "x")))
+        rt.run(safe(extension("unregistered", "x")))
 
     class SubDefinitionError(FlowDefinitionError):
         pass
@@ -1225,7 +1225,7 @@ async def test_flow_timeout_in_par_map_race_unwraps_cleanly() -> None:
             tg.cancel_scope.cancel()
 
         async with anyio.create_task_group() as tg:
-            for idx in range(len(ctx.step.children)):
+            for idx in range(len(ctx.node.children)):
                 tg.start_soon(_run, idx)
         return winner
 
@@ -1241,7 +1241,7 @@ async def test_flow_timeout_in_par_map_race_unwraps_cleanly() -> None:
 
     with pytest.raises(FlowTimeoutError) as race_err:
         await rt.arun_with(
-            custom_step("race", "r", children=[slow_p1, slow_p2]), flow_timeout=0.02
+            extension("race", "r", children=[slow_p1, slow_p2]), flow_timeout=0.02
         )
     assert race_err.value.node_name in {"slow_p1", "slow_p2"}
 
@@ -1259,7 +1259,7 @@ async def test_flow_timeout_in_par_map_race_unwraps_cleanly() -> None:
     )
     with pytest.raises(FlowTimeoutError) as race_pre_err:
         await rt_race_pre.arun_with(
-            custom_step("race", "rp", children=[slow_p1, slow_p2]), flow_timeout=0.015
+            extension("race", "rp", children=[slow_p1, slow_p2]), flow_timeout=0.015
         )
     assert race_pre_err.value.node_name in {"slow_p1", "slow_p2"}
 
@@ -1484,7 +1484,7 @@ def test_last_error_self_healing_isolation_and_context_pickle() -> None:
             return {"title": title}  # type: ignore[return-value]
         assert "score" in err.message
         assert err.node_name == "extract_report"
-        assert err.step_path is not None and "@extract_report" in err.step_path
+        assert err.node_path is not None and "@extract_report" in err.node_path
         return {"title": title, "score": 98}  # type: ignore[return-value]
 
     @node
@@ -1536,7 +1536,7 @@ async def test_retry_exhausted_attempt_errors_truncation_and_setstate() -> None:
         await rt.arun(hetero_fail)
     err = hetero_info.value
     assert err.attempts == 3
-    assert err.step_path == "/@hetero_fail"
+    assert err.node_path == "/@hetero_fail"
     assert len(err.attempt_errors) == 3
     assert "#1 ConnectionError: net-down" in err.attempt_errors[0]
     assert "#2 NodeTimeoutError:" in err.attempt_errors[1]
@@ -1570,7 +1570,7 @@ async def test_retry_exhausted_attempt_errors_truncation_and_setstate() -> None:
         budget_info.value
     )
     assert len(budget_info.value.attempt_errors) == 1
-    assert budget_info.value.step_path == "/@budget_exhaust"
+    assert budget_info.value.node_path == "/@budget_exhaust"
 
     # Backward-compatible __setstate__ with legacy state dict missing new attributes
     cause = ValueError("legacy-cause")
@@ -1579,7 +1579,7 @@ async def test_retry_exhausted_attempt_errors_truncation_and_setstate() -> None:
         {"attempts": 2, "last_exception": cause, "node_name": "old", "context": {}}
     )
     assert restored_with_cause.attempt_errors == ()
-    assert restored_with_cause.step_path is None
+    assert restored_with_cause.node_path is None
     assert restored_with_cause.__cause__ is cause
 
     restored_no_cause = RetryExhaustedError.__new__(RetryExhaustedError)
@@ -1611,7 +1611,7 @@ async def test_non_mutating_error_attribution_across_combinators() -> None:
     res_seq = await rt.arun(safe(step_a >> step_b >> step_c), 1)
     assert not res_seq.ok
     seq_err = res_seq.unwrap_error()
-    assert seq_err.node_name == "step_b" and seq_err.step_path == "/safe/s1/@step_b"
+    assert seq_err.node_name == "step_b" and seq_err.node_path == "/safe/s1/@step_b"
 
     # a | fallback
     captured: list[ErrorRecord] = []
@@ -1619,7 +1619,7 @@ async def test_non_mutating_error_attribution_across_combinators() -> None:
     @node
     def capture_err(err: ErrorRecord) -> str:
         captured.append(err)
-        return f"{err.node_name}:{err.step_path}"
+        return f"{err.node_name}:{err.node_path}"
 
     assert (
         await rt.arun(step_b | {KeyError: capture_err(err=CAUGHT_ERROR)}, -1)
@@ -1629,8 +1629,8 @@ async def test_non_mutating_error_attribution_across_combinators() -> None:
 
     # each(safe(fn)) and safe(each(fn)) with ExceptionGroup sub_errors
     res_each_safe = await rt.arun(each(safe(step_b), concurrency=2), [-1, 2])
-    assert res_each_safe[0].unwrap_error().step_path == "/m0/safe/@step_b"
-    assert res_each_safe[1].unwrap_error().step_path == "/m1/safe/@step_b"
+    assert res_each_safe[0].unwrap_error().node_path == "/e0/safe/@step_b"
+    assert res_each_safe[1].unwrap_error().node_path == "/e1/safe/@step_b"
 
     ready = anyio.Event()
     arrived = 0
@@ -1647,13 +1647,13 @@ async def test_non_mutating_error_attribution_across_combinators() -> None:
     res_eg = await rt.arun(safe(each(group_fail, concurrency=2)), [1, 2])
     eg_err = res_eg.unwrap_error()
     assert len(eg_err.sub_errors) == 2
-    assert {se.step_path for se in eg_err.sub_errors} == {
-        "/safe/m0/@group_fail",
-        "/safe/m1/@group_fail",
+    assert {se.node_path for se in eg_err.sub_errors} == {
+        "/safe/e0/@group_fail",
+        "/safe/e1/@group_fail",
     }
 
 
-async def test_frozen_exception_singleton_notes_and_timeout_step_paths() -> None:
+async def test_frozen_exception_singleton_notes_and_timeout_node_paths() -> None:
     rt = Runtime()
 
     # Counter-example: frozen dataclass exception must not raise FrozenInstanceError
@@ -1663,7 +1663,7 @@ async def test_frozen_exception_singleton_notes_and_timeout_step_paths() -> None
 
     res_frozen = await rt.arun(safe(raise_frozen), 7)
     assert res_frozen.unwrap_error().node_name == "raise_frozen"
-    assert res_frozen.unwrap_error().step_path == "/safe/@raise_frozen"
+    assert res_frozen.unwrap_error().node_path == "/safe/@raise_frozen"
     res_each_frozen = await rt.arun(each(safe(raise_frozen), concurrency=2), [1, 2])
     assert res_each_frozen[0].unwrap_error().node_name == "raise_frozen"
     with pytest.raises(_FrozenDomainError, match="frozen:E9"):
@@ -1687,7 +1687,7 @@ async def test_frozen_exception_singleton_notes_and_timeout_step_paths() -> None
         ]
         assert len(streamlet_notes) == 1
 
-    # NodeTimeoutError & FlowTimeoutError carry step_path and node_name in message
+    # NodeTimeoutError & FlowTimeoutError carry node_path and node_name in message
     @node
     def step_a(x: int) -> int:
         return x + 1
@@ -1699,7 +1699,7 @@ async def test_frozen_exception_singleton_notes_and_timeout_step_paths() -> None
 
     with pytest.raises(NodeTimeoutError) as nt_err:
         await rt.arun(step_a >> slow_node, 1)
-    assert nt_err.value.step_path == "/s1/@slow_node"
+    assert nt_err.value.node_path == "/s1/@slow_node"
 
     @node
     async def slow_flow_node() -> int:
@@ -1709,7 +1709,7 @@ async def test_frozen_exception_singleton_notes_and_timeout_step_paths() -> None
     with pytest.raises(FlowTimeoutError) as ft_err:
         await rt.arun_with(slow_flow_node, flow_timeout=0.02)
     assert ft_err.value.node_name == "slow_flow_node"
-    assert ft_err.value.step_path == "/@slow_flow_node"
+    assert ft_err.value.node_path == "/@slow_flow_node"
     assert "while running 'slow_flow_node'" in str(ft_err.value)
 
 
@@ -1737,7 +1737,7 @@ def test_error_origins_survive_address_reuse_across_each_loop_and_sequence() -> 
     res_b = (each(safe(node_a), concurrency=1) >> safe(node_b)).run(list(range(50)))
     err_b = res_b.unwrap_error()
     assert err_b.node_name == "node_b"
-    assert err_b.step_path == "/s1/safe/@node_b"
+    assert err_b.node_path == "/s1/safe/@node_b"
     assert err_b.message == "b"
 
     @node
@@ -1749,7 +1749,7 @@ def test_error_origins_survive_address_reuse_across_each_loop_and_sequence() -> 
     for idx, item_res in enumerate(each_results):
         item_err = item_res.unwrap_error()
         assert item_err.node_name == "fail_item"
-        assert item_err.step_path == f"/m{idx}/safe/@fail_item"
+        assert item_err.node_path == f"/e{idx}/safe/@fail_item"
 
     loop_errors: list[ErrorRecord] = []
 
@@ -1763,7 +1763,7 @@ def test_error_origins_survive_address_reuse_across_each_loop_and_sequence() -> 
         return len(loop_errors)
 
     assert loop(safe(fail_loop) >> record_loop, max_steps=5).run(0) == 5
-    assert [(e.node_name, e.step_path) for e in loop_errors] == [
+    assert [(e.node_name, e.node_path) for e in loop_errors] == [
         ("fail_loop", f"/i{k}/s0/safe/@fail_loop") for k in range(5)
     ]
 
@@ -1775,10 +1775,10 @@ def test_error_origins_survive_address_reuse_across_each_loop_and_sequence() -> 
         list(range(10))
     )
     assert [
-        (r.unwrap_error().node_name, r.unwrap_error().step_path)
+        (r.unwrap_error().node_name, r.unwrap_error().node_path)
         for r in slotted_results
     ] == [
-        ("fail_frozen_slotted", f"/m{i}/safe/@fail_frozen_slotted") for i in range(10)
+        ("fail_frozen_slotted", f"/e{i}/safe/@fail_frozen_slotted") for i in range(10)
     ]
 
 
@@ -1798,10 +1798,10 @@ def test_error_origins_cleanup_for_singleton_reuse_catch_and_custom_swallow() ->
     res_second = (safe(raise_shared_a) >> safe(raise_shared_b)).run()
     assert len(recorded_a) == 1
     assert recorded_a[0].node_name == "raise_shared_a"
-    assert recorded_a[0].step_path == "/s0/safe/@raise_shared_a"
+    assert recorded_a[0].node_path == "/s0/safe/@raise_shared_a"
     err_second = res_second.unwrap_error()
     assert err_second.node_name == "raise_shared_b"
-    assert err_second.step_path == "/s1/safe/@raise_shared_b"
+    assert err_second.node_path == "/s1/safe/@raise_shared_b"
 
     # Matched catch clears origin so fallback reusing the same weakrefable singleton
     # gets attributed to the fallback node; unmatched catch keeps original origin.
@@ -1820,7 +1820,7 @@ def test_error_origins_cleanup_for_singleton_reuse_catch_and_custom_swallow() ->
     ).run()
     err_fb = res_catch_reuse.unwrap_error()
     assert err_fb.node_name == "catch_fb_shared"
-    assert err_fb.step_path == "/safe/fb0/@catch_fb_shared"
+    assert err_fb.node_path == "/safe/fb0/@catch_fb_shared"
 
     @node
     def unmatched_inner() -> int:
@@ -1833,7 +1833,7 @@ def test_error_origins_cleanup_for_singleton_reuse_catch_and_custom_swallow() ->
     res_unmatched = safe(unmatched_inner | {KeyError: unused_fb}).run()
     err_unmatched = res_unmatched.unwrap_error()
     assert err_unmatched.node_name == "unmatched_inner"
-    assert err_unmatched.step_path == "/safe/try/@unmatched_inner"
+    assert err_unmatched.node_path == "/safe/try/@unmatched_inner"
 
     # Swallowing a weakrefable exception inside a CustomStep exercises GC cleanup
     @node
@@ -1846,7 +1846,7 @@ def test_error_origins_cleanup_for_singleton_reuse_catch_and_custom_swallow() ->
         gc.collect()
         return "swallowed"
 
-    swallow_step = custom_step(
+    swallow_step = extension(
         "swallow",
         "drop",
         children=(raise_weakrefable,),

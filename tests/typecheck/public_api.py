@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from typing_extensions import assert_type
+from typing_extensions import assert_never, assert_type
 
 from streamlet import (
     CAUGHT_ERROR,
@@ -29,9 +29,23 @@ from streamlet import (
     route,
     safe,
 )
-from streamlet.compiler import CompiledFlow, PipeMode, ResolvedRef
+from streamlet.compiler import CompiledFlow, PipeMode, ResolvedRef, compile_flow
 from streamlet.exceptions import RetryExhaustedError
-from streamlet.flow import custom_step
+from streamlet.flow import extension
+from streamlet.nodes import (
+    Alias,
+    AnyNode,
+    Bound,
+    Catch,
+    CompiledFlowLike,
+    Each,
+    Extension,
+    Loop,
+    Parallel,
+    Route,
+    Safe,
+    Sequence,
+)
 from streamlet.plugins import (
     EMPTY_MAPPING,
     NO_PIPE,
@@ -73,6 +87,34 @@ def log_discard(x: int) -> str:
 @node
 def make_sub(x: int) -> Flow[str]:
     return to_str(x)
+
+
+def check_any_node_exhaustiveness(item: AnyNode) -> str:
+    match item:
+        case Node():
+            return item.name
+        case Bound():
+            return item.format_expr()
+        case Sequence():
+            return str(len(item.nodes))
+        case Parallel():
+            return str(len(item.branches))
+        case Each():
+            return item.format_expr()
+        case Route():
+            return item.format_expr()
+        case Loop():
+            return str(item.max_steps)
+        case Safe():
+            return item.format_expr()
+        case Catch():
+            return item.format_expr()
+        case Alias():
+            return item.alias
+        case Extension():
+            return item.kind
+        case _ as unreachable:
+            assert_never(unreachable)
 
 
 async def check_flow_inference() -> None:
@@ -129,13 +171,19 @@ async def check_flow_inference() -> None:
     assert_type(rt.run(log_discard, 1), None)
     assert_type(rt.override(default_executor=None), Runtime)
 
-    compiled = f_seq.compile()
+    compiled_like = f_seq.compile()
+    assert_type(compiled_like, CompiledFlowLike)
+    compiled = compile_flow(f_seq)
     assert_type(compiled, CompiledFlow)
+    assert_type(compiled.root, AnyNode)
+    assert_type(compiled.extension_kinds, frozenset[str])
+    _ = check_any_node_exhaustiveness(compiled.root)
     mode: PipeMode = PipeMode.UNPACK_PARALLEL
     assert_type(mode, PipeMode)
     ref = ResolvedRef(target_static_path=("s0",), scope_depth=0, relative_path=("s0",))
     assert_type(ref.relative_path, tuple[str, ...])
     assert_type(rt.run(compiled, 1), Any)
+    assert_type(rt.run(compiled_like, 1), Any)
     assert_type(await rt.arun(compiled, 1), Any)
     assert_type(rt.run_with(compiled, args=(1,)), Any)
     assert_type(await rt.arun_with(compiled, args=(1,)), Any)
@@ -215,7 +263,8 @@ async def check_combinator_inference() -> None:
     f_route_map = to_str >> {"a": inc, "b": inc}
     assert_type(f_route_map, Flow[int])
 
-    _ = custom_step("hitl", "wait", pipe_out="single", child_pipe="inherit")
+    ext_node = extension("hitl", "wait", pipe_out="single", child_pipe="inherit")
+    assert_type(ext_node, Extension)
     _ = CAUGHT_ERROR
     assert_type(ErrorRecord.from_exception(ValueError("x")), ErrorRecord)
     assert_type(current_context().node.remaining_timeout(), float | None)
@@ -231,15 +280,16 @@ async def check_combinator_inference() -> None:
     _ = OutputValidationError("o")
     _ = RoutingError("r")
     err_base = StreamletError("x")
-    assert_type(err_base.step_path, str | None)
+    assert_type(err_base.node_path, str | None)
     err_retry = RetryExhaustedError("r")
     assert_type(err_retry.attempt_errors, tuple[str, ...])
-    assert_type(err_retry.step_path, str | None)
+    assert_type(err_retry.node_path, str | None)
     _ = FlowDefinitionError("w")
 
 
 class _MyMiddleware:
     async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+        assert_type(call.node_path, str)
         assert_type(call.remaining_timeout(), float | None)
         assert_type(call.is_cancelled(), bool)
         assert_type(call.last_error, ErrorRecord | None)
@@ -248,6 +298,8 @@ class _MyMiddleware:
 
 class _MyExtHandler:
     async def __call__(self, ctx: ExtensionContext) -> Any:
+        assert_type(ctx.node, Extension)
+        assert_type(ctx.node_path, str)
         assert_type(ctx.active_error, ErrorRecord | None)
         assert_type(ctx.remaining_timeout(), float | None)
         assert_type(ctx.is_cancelled(), bool)
@@ -323,6 +375,6 @@ def check_negative_type_guards() -> None:
     loop(inc, until=lambda v: v.upper())  # type: ignore[attr-defined]
     RetryPolicy(max_duration=1.0)  # type: ignore[call-arg]
     ErrorRecord.from_exception(ValueError("x"), _seen=frozenset())  # type: ignore[call-arg]
-    Flow("bad")  # type: ignore[arg-type]
+    inc.run("bad")  # type: ignore[arg-type]
     ctx: ExtensionContext = Any  # type: ignore[assignment]
     _ = ctx.flow_deadline_mono  # type: ignore[attr-defined]

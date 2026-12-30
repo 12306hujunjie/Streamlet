@@ -49,7 +49,7 @@ else:
 from streamlet import Flow, Node, RetryPolicy, Runtime, node
 from streamlet.exceptions import InputValidationError, OutputValidationError
 from streamlet.plugins import NodeCall, dumps, loads
-from streamlet.steps import NodeSpec
+from streamlet.spec import NodeSpec
 from streamlet.validation import (
     PydanticValidationMiddleware,
     clear_validation_cache,
@@ -1095,10 +1095,10 @@ def test_validation_plan_fast_path_coercion_identity_and_arity_errors() -> None:
     with pytest.raises(InputValidationError) as arity_err:
         rt.run(unannotated, 1, 2)
     assert arity_err.value.node_name == "unannotated"
-    assert arity_err.value.step_path == "/@unannotated"
+    assert arity_err.value.node_path == "/@unannotated"
 
 
-def test_validation_plan_complex_signatures_step_path_and_cache_lifecycle() -> None:
+def test_validation_plan_complex_signatures_node_path_and_cache_lifecycle() -> None:
     rt = Runtime()
 
     @node
@@ -1142,17 +1142,17 @@ def test_validation_plan_complex_signatures_step_path_and_cache_lifecycle() -> N
     flow_in = complex_sig(kw_only="ok")
     with pytest.raises(InputValidationError) as in_err:
         rt.run(flow_in, "bad")
-    assert in_err.value.step_path == "/@complex_sig"
+    assert in_err.value.node_path == "/@complex_sig"
 
     with pytest.raises(OutputValidationError) as out_err:
         rt.run(bad_out, 1)
-    assert out_err.value.step_path == "/@bad_out"
+    assert out_err.value.node_path == "/@bad_out"
 
     it = iter(rt.run(bad_stream))
     assert next(it) == 1
     with pytest.raises(OutputValidationError) as iter_err:
         next(it)
-    assert iter_err.value.step_path == "/@bad_stream"
+    assert iter_err.value.node_path == "/@bad_stream"
 
     # clear_validation_cache + weakref eviction
     def _make_ephemeral() -> tuple[weakref.ref[Any], int]:
@@ -1548,13 +1548,13 @@ def test_nested_lazy_iterators_wrap_inner_errors_without_retry() -> None:
         rt.run(consume_nested, bad_nested)
     assert in_attempts == 1
     assert in_err.value.node_name == "consume_nested"
-    assert in_err.value.step_path == "/@consume_nested"
+    assert in_err.value.node_path == "/@consume_nested"
 
     with pytest.raises(OutputValidationError) as out_err:
         rt.run(produce_nested >> drain_nested)
     assert out_attempts == 1
     assert out_err.value.node_name == "produce_nested"
-    assert out_err.value.step_path == "/s0/@produce_nested"
+    assert out_err.value.node_path == "/s0/@produce_nested"
 
 
 def test_recursive_and_mutual_lazy_iterators_wrap_inner_errors_without_retry() -> None:

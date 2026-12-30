@@ -52,7 +52,8 @@ from streamlet.exceptions import (
     RetryExhaustedError,
     RoutingError,
 )
-from streamlet.flow import custom_step
+from streamlet.flow import extension
+from streamlet.nodes import EMPTY_MAPPING, format_node_path, parse_node_path
 from streamlet.plugins import (
     ExtensionContext,
     NextCall,
@@ -71,7 +72,6 @@ from streamlet.runner import (
     TimeoutMiddleware,
     default_middlewares,
 )
-from streamlet.steps import EMPTY_MAPPING, format_step_path, parse_step_path
 from streamlet.validation import PydanticValidationMiddleware
 from tests import _worker_fixtures as wf
 from tests.conftest import ItemModel, TaggedFuncExecutor
@@ -87,7 +87,7 @@ async def _race_handler(ctx: ExtensionContext) -> Any:
             tg.cancel_scope.cancel()
 
     async with anyio.create_task_group() as tg:
-        for idx in range(len(ctx.step.children)):
+        for idx in range(len(ctx.node.children)):
             tg.start_soon(_run_child, idx, tg)
     return winner[0]
 
@@ -142,7 +142,7 @@ def test_custom_executor_tag_routing_strict_tags_and_spawn_pool() -> None:
 
     class AuditMiddleware:
         async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
-            seen_paths.append(call.step_path)
+            seen_paths.append(call.node_path)
             return await call_next(call)
 
     @node(tags="worker")
@@ -282,7 +282,7 @@ async def test_logging_middleware_lifecycle_contextvars_and_callable_helpers(
     class SpanAndTimeoutMW:
         async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
             seen_flow_timeouts.append(call.remaining_timeout())
-            token = span_var.set(f"span:{call.step_path}")
+            token = span_var.set(f"span:{call.node_path}")
             try:
                 return await call_next(call)
             finally:
@@ -494,7 +494,7 @@ async def test_extension_hitl_control_signal_digests_and_no_pipe_singleton() -> 
         seen_ext["digest"] = ctx.structure_hash
         seen_ext["remaining"] = ctx.remaining_timeout()
         assert not hasattr(ctx, "flow_deadline_mono")
-        raise FlowControlSignal(f"wait:{ctx.step.name}", step_path=ctx.step_path)
+        raise FlowControlSignal(f"wait:{ctx.node.name}", node_path=ctx.node_path)
 
     class CaptureDigestMW:
         async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
@@ -509,7 +509,7 @@ async def test_extension_hitl_control_signal_digests_and_no_pipe_singleton() -> 
     def fb(x: int) -> int:
         return -1
 
-    wait_a = custom_step("hitl", "a")
+    wait_a = extension("hitl", "a")
     rt = Runtime(
         extensions={"hitl": wait_handler},
         middlewares=default_middlewares(before_retry=[CaptureDigestMW()]),
@@ -524,13 +524,13 @@ async def test_extension_hitl_control_signal_digests_and_no_pipe_singleton() -> 
     with pytest.raises(FlowControlSignal, match="wait:a"):
         await rt.arun((prep >> wait_a) | fb, 1)
     with pytest.raises(FlowDefinitionError, match="ExtensionHandler"):
-        await Runtime().arun(custom_step("missing_kind", "x"))
+        await Runtime().arun(extension("missing_kind", "x"))
 
 
 async def test_extension_child_pipe_modes_entry_kwargs_and_out_refs() -> None:
     async def inject_handler(ctx: ExtensionContext) -> Any:
-        if "override" in ctx.step.config:
-            return await ctx.eval_child(0, ctx.step.config["override"])
+        if "override" in ctx.node.config:
+            return await ctx.eval_child(0, ctx.node.config["override"])
         return await ctx.eval_child(0, plugins.NO_PIPE)
 
     @node
@@ -564,25 +564,23 @@ async def test_extension_child_pipe_modes_entry_kwargs_and_out_refs() -> None:
     rt = Runtime(extensions={"inj": inject_handler})
     assert (
         await rt.arun(
-            custom_step("inj", "i1", config={"override": 14}, children=[triple])
+            extension("inj", "i1", config={"override": 14}, children=[triple])
         )
         == 42
     )
-    assert await rt.arun(custom_step("inj", "i2", children=[triple]), 7) == 21
+    assert await rt.arun(extension("inj", "i2", children=[triple]), 7) == 21
     assert (
         await rt.arun(
-            custom_step("inj", "e_kw", config={"override": 7}, children=[scaled]),
+            extension("inj", "e_kw", config={"override": 7}, children=[scaled]),
             999,
             factor=6,
         )
         == 42
     )
-    assert (
-        await rt.arun(custom_step("inj", "e_no", children=[scaled]), 5, factor=3) == 15
-    )
+    assert await rt.arun(extension("inj", "e_no", children=[scaled]), 5, factor=3) == 15
     assert (
         await rt.arun(
-            custom_step(
+            extension(
                 "inj",
                 "i3",
                 config={"override": 10},
@@ -596,9 +594,7 @@ async def test_extension_child_pipe_modes_entry_kwargs_and_out_refs() -> None:
         await rt.arun(
             seed
             >> loop(
-                custom_step(
-                    "inj", "loop_single", children=[double], child_pipe="single"
-                ),
+                extension("inj", "loop_single", children=[double], child_pipe="single"),
                 max_steps=3,
             ),
             2,
@@ -607,12 +603,12 @@ async def test_extension_child_pipe_modes_entry_kwargs_and_out_refs() -> None:
     )
     assert (
         await rt.arun(
-            custom_step("inj", "ok_empty", children=[optional_arg], child_pipe="empty")
+            extension("inj", "ok_empty", children=[optional_arg], child_pipe="empty")
         )
         == 5
     )
 
-    e_ref = custom_step("inj", "ref_ext", children=[double])
+    e_ref = extension("inj", "ref_ext", children=[double])
     assert await rt.arun(
         seed >> e_ref >> double >> pair_with_ref(ref=e_ref.output), 3
     ) == (12, 6)
@@ -620,8 +616,8 @@ async def test_extension_child_pipe_modes_entry_kwargs_and_out_refs() -> None:
 
 async def test_extension_child_pipe_mode_rejections() -> None:
     async def inject_handler(ctx: ExtensionContext) -> Any:
-        if "override" in ctx.step.config:
-            return await ctx.eval_child(0, ctx.step.config["override"])
+        if "override" in ctx.node.config:
+            return await ctx.eval_child(0, ctx.node.config["override"])
         return await ctx.eval_child(0, plugins.NO_PIPE)
 
     @node
@@ -639,7 +635,7 @@ async def test_extension_child_pipe_mode_rejections() -> None:
     rt = Runtime(extensions={"inj": inject_handler})
     with pytest.raises(FlowDefinitionError, match="child_pipe='empty'"):
         await rt.arun(
-            custom_step(
+            extension(
                 "inj",
                 "bad_empty",
                 config={"override": 10},
@@ -649,13 +645,13 @@ async def test_extension_child_pipe_mode_rejections() -> None:
         )
     with pytest.raises(FlowDefinitionError, match="child_pipe='single'"):
         await rt.arun(
-            custom_step("inj", "entry_single", children=[double], child_pipe="single"),
+            extension("inj", "entry_single", children=[double], child_pipe="single"),
             2,
         )
     with pytest.raises(FlowDefinitionError, match="child_pipe='single'"):
         await rt.arun(
             void_step
-            >> custom_step("inj", "after_void", children=[double], child_pipe="single")
+            >> extension("inj", "after_void", children=[double], child_pipe="single")
         )
 
 
@@ -702,14 +698,14 @@ async def test_extension_void_child_isolation_and_inherit_paths() -> None:
 
     assert (
         await rt.arun(
-            seed >> custom_step("chain2", "c", children=[void_child, accept_any]), 99
+            seed >> extension("chain2", "c", children=[void_child, accept_any]), 99
         )
         is None
     )
     assert (
         await rt.arun(
             loop(
-                custom_step("loop_ovr", "l", children=[inc], child_pipe="inherit"),
+                extension("loop_ovr", "l", children=[inc], child_pipe="inherit"),
                 max_steps=3,
             )
         )
@@ -718,7 +714,7 @@ async def test_extension_void_child_isolation_and_inherit_paths() -> None:
     assert (
         await rt.arun(
             parallel(seed, inc)
-            >> custom_step("pass", "p_ok", children=[add_two], child_pipe="inherit"),
+            >> extension("pass", "p_ok", children=[add_two], child_pipe="inherit"),
             3,
         )
         == 7
@@ -747,16 +743,16 @@ async def test_extension_inherit_override_and_child_index_guards() -> None:
         return None
 
     async def override_handler(ctx: ExtensionContext) -> Any:
-        return await ctx.eval_child(0, ctx.step.config["override"])
+        return await ctx.eval_child(0, ctx.node.config["override"])
 
     async def bad_index(ctx: ExtensionContext) -> Any:
-        return await ctx.eval_child(ctx.step.config["idx"])
+        return await ctx.eval_child(ctx.node.config["idx"])
 
     rt = Runtime(extensions={"ovr": override_handler, "bad_idx": bad_index})
     with pytest.raises(FlowDefinitionError, match="child_pipe='single'"):
         await rt.arun(
             void_producer
-            >> custom_step(
+            >> extension(
                 "ovr",
                 "v_ovr",
                 config={"override": 123},
@@ -767,7 +763,7 @@ async def test_extension_inherit_override_and_child_index_guards() -> None:
     with pytest.raises(FlowDefinitionError, match="child_pipe='single'"):
         await rt.arun(
             parallel(seed, inc)
-            >> custom_step(
+            >> extension(
                 "ovr",
                 "p_bad",
                 config={"override": 123},
@@ -781,9 +777,7 @@ async def test_extension_inherit_override_and_child_index_guards() -> None:
         with pytest.raises(IndexError):
             await rt.arun(
                 seed
-                >> custom_step(
-                    "bad_idx", "bi", config={"idx": bad_idx}, children=[inc]
-                ),
+                >> extension("bad_idx", "bi", config={"idx": bad_idx}, children=[inc]),
                 1,
             )
 
@@ -810,7 +804,7 @@ async def test_extension_repeated_eval_child_paths_and_active_error() -> None:
 
     class RecordPathMW:
         async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
-            ext_paths.append(call.step_path)
+            ext_paths.append(call.node_path)
             return await call_next(call)
 
     async def poll_handler(ctx: ExtensionContext) -> Any:
@@ -829,7 +823,7 @@ async def test_extension_repeated_eval_child_paths_and_active_error() -> None:
     )
     child_flow = inc >> combine_refs(inner_ref=inc.output, outer_ref=seed.output)
     assert (
-        await rt.arun(seed >> custom_step("poll", "retry3", children=[child_flow]), 1)
+        await rt.arun(seed >> extension("poll", "retry3", children=[child_flow]), 1)
         == 29
     )
     assert ext_paths == [
@@ -842,8 +836,8 @@ async def test_extension_repeated_eval_child_paths_and_active_error() -> None:
         "/s1/x[poll:retry3]/c0#3/s1/@combine_refs",
     ]
     for path in ext_paths:
-        assert format_step_path(parse_step_path(path)) == path
-    assert to_static_path(parse_step_path("/s1/x[poll:retry3]/c0#2/s0/@inc")) == (
+        assert format_node_path(parse_node_path(path)) == path
+    assert to_static_path(parse_node_path("/s1/x[poll:retry3]/c0#2/s0/@inc")) == (
         "s1",
         "x[poll:retry3]",
         "c0",
@@ -851,9 +845,9 @@ async def test_extension_repeated_eval_child_paths_and_active_error() -> None:
         "@inc",
     )
 
-    assert await rt.arun(custom_step("err_ext", "outside")) == "none"
+    assert await rt.arun(extension("err_ext", "outside")) == "none"
     assert seen_errors[-1] is None
-    assert await rt.arun(boom | {ValueError: custom_step("err_ext", "inside")}, 7) == (
+    assert await rt.arun(boom | {ValueError: extension("err_ext", "inside")}, 7) == (
         "builtins.ValueError"
     )
     assert seen_errors[-1] is not None and seen_errors[-1].matches(ValueError)
@@ -877,17 +871,14 @@ async def test_extension_remaining_timeout_and_cancellation_symmetry() -> None:
     rt_obs = Runtime(
         extensions={"obs": inspect_timeout, "overrun": overrun_deadline_ext}
     )
-    assert await rt_obs.arun(custom_step("obs", "unbounded")) == "ok"
+    assert await rt_obs.arun(extension("obs", "unbounded")) == "ok"
     assert observed["rem"] is None and observed["cancelled"] is False
-    assert (
-        await rt_obs.arun_with(custom_step("obs", "bounded"), flow_timeout=5.0) == "ok"
-    )
+    assert await rt_obs.arun_with(extension("obs", "bounded"), flow_timeout=5.0) == "ok"
     assert observed["rem"] is not None and 0.0 < observed["rem"] <= 5.0
     assert observed["cancelled"] is False
 
     assert (
-        await rt_obs.arun_with(custom_step("overrun", "ov"), flow_timeout=0.01)
-        == "done"
+        await rt_obs.arun_with(extension("overrun", "ov"), flow_timeout=0.01) == "done"
     )
     assert observed["expired_cancelled"] is True
 
@@ -908,12 +899,12 @@ async def test_extension_remaining_timeout_and_cancellation_symmetry() -> None:
 
     rt_shield = Runtime(extensions={"sh": shield_ext})
     with pytest.raises(FlowTimeoutError):
-        await rt_shield.arun_with(custom_step("sh", "ft"), flow_timeout=0.03)
+        await rt_shield.arun_with(extension("sh", "ft"), flow_timeout=0.03)
     assert ext_shield_states[-1] == (True, True)
 
     ext_shield_states.clear()
     with anyio.move_on_after(0.02):
-        await rt_shield.arun(custom_step("sh", "m"))
+        await rt_shield.arun(extension("sh", "m"))
     assert ext_shield_states == [(True, True)]
 
 
@@ -953,19 +944,19 @@ async def test_extension_nested_scope_cancellation_and_race_combinator() -> None
     )
     assert (
         await rt_nested.arun(
-            custom_step("outer_cancel", "o", children=[custom_step("inner_probe", "i")])
+            extension("outer_cancel", "o", children=[extension("inner_probe", "i")])
         )
         == "inner"
     )
     assert (
         await rt_nested.arun(
-            custom_step("tg_cancel", "t", children=[custom_step("inner_probe", "i")])
+            extension("tg_cancel", "t", children=[extension("inner_probe", "i")])
         )
         == "tg-done"
     )
     assert inner_cancelled == [True, True]
     assert await anyio.to_thread.run_sync(captured_ctx[0].is_cancelled) is True
-    assert await rt_nested.arun(custom_step("unc", "u")) == "ok"
+    assert await rt_nested.arun(extension("unc", "u")) == "ok"
     assert await anyio.to_thread.run_sync(captured_ctx[-1].is_cancelled) is False
 
 
@@ -1014,10 +1005,10 @@ async def test_extension_race_combinator_cancels_losers() -> None:
     rt_race = Runtime(extensions={"race": _race_handler, "slow_ext": slow_ext_loser})
     assert (
         await rt_race.arun(
-            custom_step(
+            extension(
                 "race",
                 "r",
-                children=[fast_winner, slow_loser, custom_step("slow_ext", "se")],
+                children=[fast_winner, slow_loser, extension("slow_ext", "se")],
             )
         )
         == "won"
@@ -1032,7 +1023,7 @@ def test_dynamic_subflow_digest_continuity() -> None:
 
     class RecordCallMW:
         async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
-            recorded.append((call.step_path, call.structure_hash))
+            recorded.append((call.node_path, call.structure_hash))
             return await call_next(call)
 
     @node
@@ -1286,7 +1277,7 @@ async def test_middlewares_observe_cancellation_across_scopes(
     outer_seen.clear()
     attempt_seen.clear()
     assert (
-        await rt.arun(custom_step("race", "first", children=(race_loser, race_winner)))
+        await rt.arun(extension("race", "first", children=(race_loser, race_winner)))
         == "won"
     )
     assert ("race_loser", True, False) in outer_seen
@@ -1703,7 +1694,7 @@ class _MockExecutor:
         return self._inner.tags
 
     async def execute(self, call: NodeCall) -> Any:
-        mock_fn = self._mocks.get(call.step_path) or self._mocks.get(call.spec.id)
+        mock_fn = self._mocks.get(call.node_path) or self._mocks.get(call.spec.id)
         if mock_fn is None:
             return await self._inner.execute(call)
         mock_spec = replace(
@@ -1797,7 +1788,7 @@ def test_route_by_plugin_recipe_forwards_upstream_object_directly() -> None:
         children: list[Flow[Any]] = list(branches.values())
         if default is not None:
             children.append(default)
-        return custom_step(
+        return extension(
             "route_by",
             "route_by",
             children=children,
@@ -1807,16 +1798,16 @@ def test_route_by_plugin_recipe_forwards_upstream_object_directly() -> None:
         )
 
     async def route_by_handler(ctx: ExtensionContext) -> Any:
-        route_key = ctx.step.config["key_fn"](ctx.pipe)
-        keys: tuple[Any, ...] = ctx.step.config["keys"]
+        route_key = ctx.node.config["key_fn"](ctx.pipe)
+        keys: tuple[Any, ...] = ctx.node.config["keys"]
         for idx, candidate in enumerate(keys):
             if candidate == route_key and type(candidate) is type(route_key):
                 return await ctx.eval_child(idx)
-        if ctx.step.config["has_default"]:
+        if ctx.node.config["has_default"]:
             return await ctx.eval_child(len(keys))
         raise RoutingError(
             f"No route_by branch matched key {route_key!r}",
-            step_path=ctx.step_path,
+            node_path=ctx.node_path,
         )
 
     @node
@@ -1843,7 +1834,7 @@ def test_route_by_plugin_recipe_forwards_upstream_object_directly() -> None:
         rt.run(strict_flow, "u-2")
 
 
-async def test_extension_handler_direct_error_and_timeout_step_path_attribution() -> (
+async def test_extension_handler_direct_error_and_timeout_node_path_attribution() -> (
     None
 ):
     async def fail_handler(ctx: ExtensionContext) -> Any:
@@ -1869,11 +1860,11 @@ async def test_extension_handler_direct_error_and_timeout_step_path_attribution(
             "slow": slow_handler,
         }
     )
-    direct_step = custom_step("fail", "my_gate")
+    direct_step = extension("fail", "my_gate")
     res_direct = await rt.arun(safe(direct_step))
     err_direct = res_direct.unwrap_error()
     assert err_direct.node_name is None
-    assert err_direct.step_path == "/safe/x[fail:my_gate]"
+    assert err_direct.node_path == "/safe/x[fail:my_gate]"
 
     with pytest.raises(ValueError, match="gate-boom") as uncaught_direct:
         await rt.arun(direct_step)
@@ -1881,11 +1872,11 @@ async def test_extension_handler_direct_error_and_timeout_step_path_attribution(
         notes = "\n".join(getattr(uncaught_direct.value, "__notes__", ()))
         assert "[streamlet] path='/x[fail:my_gate]'" in notes
 
-    wrapped_step = custom_step("wrap", "my_gate", children=[child_fail])
+    wrapped_step = extension("wrap", "my_gate", children=[child_fail])
     res_child = await rt.arun(safe(wrapped_step))
     err_child = res_child.unwrap_error()
     assert err_child.node_name == "child_fail"
-    assert err_child.step_path == "/safe/x[wrap:my_gate]/c0/@child_fail"
+    assert err_child.node_path == "/safe/x[wrap:my_gate]/c0/@child_fail"
 
     with pytest.raises(ValueError, match="child-boom") as uncaught_child:
         await rt.arun(wrapped_step)
@@ -1894,11 +1885,11 @@ async def test_extension_handler_direct_error_and_timeout_step_path_attribution(
         assert "node='child_fail'" in child_notes
         assert "/x[wrap:my_gate]/c0/@child_fail" in child_notes
 
-    slow_step = custom_step("slow", "wait")
+    slow_step = extension("slow", "wait")
     with pytest.raises(FlowTimeoutError) as ft_ext:
         await rt.arun_with(safe(slow_step), flow_timeout=0.02)
     assert ft_ext.value.node_name is None
-    assert ft_ext.value.step_path == "/safe/x[slow:wait]"
+    assert ft_ext.value.node_path == "/safe/x[slow:wait]"
 
 
 async def test_extension_swallow_clears_singleton_origin_and_preserves_chains() -> None:
@@ -1950,24 +1941,24 @@ async def test_extension_swallow_clears_singleton_origin_and_preserves_chains() 
         }
     )
 
-    swallow_first = custom_step("swallow", "s1", children=[first_fail])
+    swallow_first = extension("swallow", "s1", children=[first_fail])
     res_second = await rt.arun(swallow_first >> safe(second_fail))
     err_second = res_second.unwrap_error()
     assert err_second.node_name == "second_fail"
-    assert err_second.step_path == "/s1/safe/@second_fail"
+    assert err_second.node_path == "/s1/safe/@second_fail"
 
-    replace_first = custom_step("replace", "r1", children=[first_fail])
+    replace_first = extension("replace", "r1", children=[first_fail])
     res_after_replace = await rt.arun(safe(replace_first) >> safe(second_fail))
     err_after_replace = res_after_replace.unwrap_error()
     assert err_after_replace.node_name == "second_fail"
-    assert err_after_replace.step_path == "/s1/safe/@second_fail"
+    assert err_after_replace.node_path == "/s1/safe/@second_fail"
 
-    cause_step = custom_step("wrap_cause", "wc", children=[first_fail])
+    cause_step = extension("wrap_cause", "wc", children=[first_fail])
     err_cause = (await rt.arun(safe(cause_step))).unwrap_error()
-    assert err_cause.step_path == "/safe/x[wrap_cause:wc]"
+    assert err_cause.node_path == "/safe/x[wrap_cause:wc]"
     assert err_cause.cause is not None and err_cause.cause.node_name == "first_fail"
 
-    ctx_step = custom_step("wrap_ctx", "wx", children=[first_fail])
+    ctx_step = extension("wrap_ctx", "wx", children=[first_fail])
     err_ctx = (await rt.arun(safe(ctx_step))).unwrap_error()
     assert err_ctx.cause is not None and err_ctx.cause.node_name == "first_fail"
 
@@ -1994,7 +1985,7 @@ async def test_extension_swallow_releases_builtin_exception_refs_mid_run() -> No
             await ctx.eval_child(0)
         return "swallowed"
 
-    swallow_item = custom_step(
+    swallow_item = extension(
         "swallow",
         "drop_builtin",
         children=[fail_builtin],
@@ -2046,14 +2037,14 @@ async def test_extension_swallow_preserves_unwrapped_retry_and_group_origins() -
     )
 
     res_retry = await rt.arun(
-        safe(custom_step("unwrap_retry", "ur", children=[retry_fail]))
+        safe(extension("unwrap_retry", "ur", children=[retry_fail]))
     )
     err_retry = res_retry.unwrap_error()
     assert err_retry.matches(KeyError)
     assert err_retry.node_name == "retry_fail"
 
     res_retry_pass = await rt.arun(
-        safe(custom_step("pass_group", "pr", children=[retry_fail]))
+        safe(extension("pass_group", "pr", children=[retry_fail]))
     )
     err_retry_pass = res_retry_pass.unwrap_error()
     assert err_retry_pass.matches(RetryExhaustedError)
@@ -2063,7 +2054,7 @@ async def test_extension_swallow_preserves_unwrapped_retry_and_group_origins() -
 
     res_group = await rt.arun(
         safe(
-            custom_step(
+            extension(
                 "pass_group",
                 "pg",
                 children=[each(leaf_fail, concurrency=2)],
@@ -2117,17 +2108,17 @@ async def test_wrapped_exception_chain_clears_singleton_origin_on_safe_and_catch
             raise exc
 
         for kind in ("wrap_cause", "wrap_ctx"):
-            wrapped_a = custom_step(kind, "wa", children=[node_a])
+            wrapped_a = extension(kind, "wa", children=[node_a])
 
             err_safe = (await rt.arun(safe(wrapped_a) >> safe(node_b))).unwrap_error()
             assert err_safe.node_name == "node_b"
-            assert err_safe.step_path == "/s1/safe/@node_b"
+            assert err_safe.node_path == "/s1/safe/@node_b"
 
             err_catch = (
                 await rt.arun((wrapped_a | {RuntimeError: fallback}) >> safe(node_b))
             ).unwrap_error()
             assert err_catch.node_name == "node_b"
-            assert err_catch.step_path == "/s1/safe/@node_b"
+            assert err_catch.node_path == "/s1/safe/@node_b"
 
 
 async def test_wrapped_ephemeral_exceptions_release_refs_in_concurrent_each() -> None:
@@ -2164,7 +2155,7 @@ async def test_wrapped_ephemeral_exceptions_release_refs_in_concurrent_each() ->
         except Exception as exc:
             raise RuntimeError("wrapped-ephemeral") from exc
 
-    wrapped = custom_step(
+    wrapped = extension(
         "wrap_cause",
         "we",
         children=[raise_ephemeral],
@@ -2209,12 +2200,12 @@ async def test_extension_reused_singleton_origin_overwritten_by_later_leaf() -> 
         def child_b(exc: Exception = shared_exc) -> int:
             raise exc
 
-        fb_step = custom_step("fallback", "fb", children=[child_a, child_b])
+        fb_step = extension("fallback", "fb", children=[child_a, child_b])
         fb_err = (await rt.arun(safe(fb_step))).unwrap_error()
         assert fb_err.node_name == "child_b"
-        assert fb_err.step_path == "/safe/x[fallback:fb]/c1/@child_b"
+        assert fb_err.node_path == "/safe/x[fallback:fb]/c1/@child_b"
 
-        retry_step = custom_step("retry2", "r2", children=[child_a])
+        retry_step = extension("retry2", "r2", children=[child_a])
         retry_err = (await rt.arun(safe(retry_step))).unwrap_error()
         assert retry_err.node_name == "child_a"
-        assert retry_err.step_path == "/safe/x[retry2:r2]/c0#2/@child_a"
+        assert retry_err.node_path == "/safe/x[retry2:r2]/c0#2/@child_a"

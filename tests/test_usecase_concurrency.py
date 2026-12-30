@@ -41,7 +41,7 @@ from streamlet.runner import (
     default_middlewares,
 )
 from streamlet.runtime import current_runtime
-from streamlet.steps import EMPTY_MAPPING
+from streamlet.spec import EMPTY_MAPPING
 from streamlet.validation import PydanticValidationMiddleware
 from tests.conftest import BaseExcGroup, ExcGroup, TaggedFuncExecutor
 
@@ -786,11 +786,11 @@ async def test_each_worker_pool_fail_fast_group_and_atomic_generator() -> None:
         await rt.arun(each(touch, concurrency=4), broken_gen())
     assert side_effects == []
 
-    # Invalid input to each() attributes InputValidationError to each()'s step_path
+    # Invalid input to each() attributes InputValidationError to each()'s node_path
     res_str = await rt.arun(safe(each(touch)), "abc")
     err_str = res_str.unwrap_error()
     assert err_str.matches(InputValidationError)
-    assert err_str.step_path == "/safe"
+    assert err_str.node_path == "/safe"
 
     res_non_iter = await rt.arun(safe(each(touch)), 123)
-    assert res_non_iter.unwrap_error().step_path == "/safe"
+    assert res_non_iter.unwrap_error().node_path == "/safe"

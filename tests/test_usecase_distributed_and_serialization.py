@@ -36,14 +36,14 @@ from streamlet.exceptions import (
     RetryExhaustedError,
     UnexpectedAwaitableError,
 )
-from streamlet.plugins import FlowContext, NodeCall, NodeContext, dumps, loads
-from streamlet.steps import (
+from streamlet.nodes import (
     EMPTY_MAPPING,
-    BoundStep,
-    CustomStep,
-    RouteStep,
+    Bound,
+    Extension,
+    Route,
     structure_hash,
 )
+from streamlet.plugins import FlowContext, NodeCall, NodeContext, dumps, loads
 from tests import _worker_fixtures as wf
 
 
@@ -54,7 +54,7 @@ from tests import _worker_fixtures as wf
         FlowDefinitionError("wire", node_name="n2"),
         InputValidationError("in"),
         OutputValidationError("out"),
-        RoutingError("miss", step_path="/s1/$route"),
+        RoutingError("miss", node_path="/s1/$route"),
         NodeTimeoutError("nt", timeout_seconds=2.5, node_name="n3"),
         FlowTimeoutError("ft", timeout_seconds=9.0),
         RetryExhaustedError(
@@ -64,7 +64,7 @@ from tests import _worker_fixtures as wf
             node_name="n4",
         ),
         UnexpectedAwaitableError("awaitable", node_name="n5"),
-        FlowControlSignal("pause", step_path="/x[hitl:a]", payload={"id": 1}),
+        FlowControlSignal("pause", node_path="/x[hitl:a]", payload={"id": 1}),
     ],
 )
 def test_exceptions_and_signals_serialize_and_deepcopy(exc: BaseException) -> None:
@@ -82,11 +82,11 @@ def test_exceptions_and_signals_serialize_and_deepcopy(exc: BaseException) -> No
     if isinstance(exc, RoutingError):
         assert isinstance(unpickled, RoutingError)
         assert isinstance(cloud_unpickled, RoutingError)
-        assert unpickled.step_path == "/s1/$route"
-        assert cloud_unpickled.step_path == "/s1/$route"
+        assert unpickled.node_path == "/s1/$route"
+        assert cloud_unpickled.node_path == "/s1/$route"
     if isinstance(exc, FlowControlSignal):
         assert isinstance(cloud_unpickled, FlowControlSignal)
-        assert cloud_unpickled.step_path == "/x[hitl:a]"
+        assert cloud_unpickled.node_path == "/x[hitl:a]"
         assert cloud_unpickled.payload == {"id": 1}
 
 
@@ -105,7 +105,7 @@ def test_cyclic_exception_and_signal_roundtrip() -> None:
     )
     cause_err.context["parent"] = retry_err
 
-    sig = FlowControlSignal("pause", step_path="/x[hitl:wait]")
+    sig = FlowControlSignal("pause", node_path="/x[hitl:wait]")
     sig.payload = {"self": sig}
 
     for clone in (
@@ -131,7 +131,7 @@ def test_cyclic_exception_and_signal_roundtrip() -> None:
 
         c_sig = clone(sig)
         assert isinstance(c_sig, FlowControlSignal)
-        assert c_sig.payload["self"] is c_sig and c_sig.step_path == "/x[hitl:wait]"
+        assert c_sig.payload["self"] is c_sig and c_sig.node_path == "/x[hitl:wait]"
 
 
 def test_compiled_flow_context_and_transient_field_serialization() -> None:
@@ -143,7 +143,7 @@ def test_compiled_flow_context_and_transient_field_serialization() -> None:
     assert restored.loop_repeat_modes == compiled.loop_repeat_modes
     assert restored.resolved_refs == compiled.resolved_refs
     assert restored.saved_output_paths == compiled.saved_output_paths
-    assert restored.custom_kinds == compiled.custom_kinds
+    assert restored.extension_kinds == compiled.extension_kinds
     assert restored.tags == compiled.tags
     assert restored.node_specs[wf.double_value.id].fn is wf.double_value.fn
     assert Runtime().run(restored, 6) == 24
@@ -156,8 +156,8 @@ def test_compiled_flow_context_and_transient_field_serialization() -> None:
     assert restored_node.spec.fn is wf.double_value.fn
     assert loads(dumps(wf.double_value >> wf.add_numbers(b=3))).run(5) == 13
     assert loads(dumps(parallel(wf.double_value, wf.double_value))).run(4) == (8, 8)
-    assert loads(dumps(CustomStep("hitl", "approve", config={"step": 1}))) == (
-        CustomStep("hitl", "approve", config={"step": 1})
+    assert loads(dumps(Extension("hitl", "approve", config={"step": 1}))) == (
+        Extension("hitl", "approve", config={"step": 1})
     )
 
     fc = FlowContext(
@@ -173,7 +173,7 @@ def test_compiled_flow_context_and_transient_field_serialization() -> None:
     call_transient = NodeCall(
         run_id="r-lock",
         flow_name="f-lock",
-        step_path="/@double_value",
+        node_path="/@double_value",
         spec=wf.double_value.spec,
         args=(21,),
         timeout_seconds=12.5,
@@ -203,7 +203,7 @@ def test_real_spawn_process_pool_cloudpickle_execution() -> None:
         call1 = NodeCall(
             run_id="r1",
             flow_name="f1",
-            step_path="/@double_value",
+            node_path="/@double_value",
             spec=wf.double_value.spec,
             args=(21,),
             cancel_event=threading.Event(),
@@ -217,7 +217,7 @@ def test_real_spawn_process_pool_cloudpickle_execution() -> None:
         call2 = NodeCall(
             run_id="r2",
             flow_name="f2",
-            step_path="/@adder",
+            node_path="/@adder",
             spec=wf.add_numbers.spec,
             args=(10, 32),
         )
@@ -229,7 +229,7 @@ def test_real_spawn_process_pool_cloudpickle_execution() -> None:
         call3 = NodeCall(
             run_id="r3",
             flow_name="f3",
-            step_path="/@check",
+            node_path="/@check",
             spec=wf.read_remaining_timeout.spec,
             args=(7,),
             timeout_seconds=5.0,
@@ -392,26 +392,26 @@ def test_structure_hash_sensitivity_and_metadata_invariance() -> None:
     def s_c(x: int, ref: int) -> int:
         return x + ref
 
-    assert structure_hash(f1.step) != structure_hash(f2.step)
+    assert structure_hash(f1) != structure_hash(f2)
     tuned = node(
         id="same", name="n1", retry=3, timeout=5.0, tags="gpu", metadata={"k": 1}
     )(f1.fn)
-    assert structure_hash(f1.step) == structure_hash(tuned.step)
-    assert structure_hash((s_a >> s_b >> s_c(ref=s_a.output)).step) != structure_hash(
-        (s_a >> s_b >> s_c(ref=s_b.output)).step
+    assert structure_hash(f1) == structure_hash(tuned)
+    assert structure_hash(s_a >> s_b >> s_c(ref=s_a.output)) != structure_hash(
+        s_a >> s_b >> s_c(ref=s_b.output)
     )
-    assert structure_hash((s_a | s_c(ref=CAUGHT_ERROR)).step) != structure_hash(
-        (s_a | s_c(ref=1)).step
+    assert structure_hash(s_a | s_c(ref=CAUGHT_ERROR)) != structure_hash(
+        s_a | s_c(ref=1)
     )
-    assert structure_hash(parallel(parallel(s_a), s_b).step) != structure_hash(
-        parallel(parallel(s_a, s_b)).step
+    assert structure_hash(parallel(parallel(s_a), s_b)) != structure_hash(
+        parallel(parallel(s_a, s_b))
     )
-    assert structure_hash(
-        BoundStep(BoundStep(s_a.step, args=(1,)), args=(2,))
-    ) != structure_hash(BoundStep(s_a.step, args=(1, 2)))
-    assert structure_hash(n_ab_c.step) != structure_hash(n_a_bc.step)
-    assert structure_hash(CustomStep(kind="a,b", name="c")) != structure_hash(
-        CustomStep(kind="a", name="b,c")
+    assert structure_hash(Bound(Bound(s_a, args=(1,)), args=(2,))) != structure_hash(
+        Bound(s_a, args=(1, 2))
+    )
+    assert structure_hash(n_ab_c) != structure_hash(n_a_bc)
+    assert structure_hash(Extension(kind="a,b", name="c")) != structure_hash(
+        Extension(kind="a", name="b,c")
     )
 
     class KeyType:
@@ -420,8 +420,8 @@ def test_structure_hash_sensitivity_and_metadata_invariance() -> None:
 
     key_a = type("KeyType", (KeyType,), {"__module__": "mod_a"})
     key_b = type("KeyType", (KeyType,), {"__module__": "mod_b"})
-    assert structure_hash(RouteStep(branches=((key_a(), s_a.step),))) != structure_hash(
-        RouteStep(branches=((key_b(), s_a.step),))
+    assert structure_hash(Route(branches=((key_a(), s_a),))) != structure_hash(
+        Route(branches=((key_b(), s_a),))
     )
 
 
@@ -432,7 +432,7 @@ from dataclasses import dataclass
 from enum import Enum
 from immutables import Map as FrozenMap
 from streamlet import RoutingError, node, route
-from streamlet.steps import structure_hash
+from streamlet.nodes import structure_hash
 
 class Mode(Enum):
     FAST = "fast"
@@ -467,7 +467,7 @@ try:
 except RoutingError as exc:
     err_msg = str(exc)
 print(json.dumps({
-    "hash": structure_hash(r.step),
+    "hash": structure_hash(r),
     "err": err_msg,
 }))
 """

@@ -1,4 +1,4 @@
-"""Layer 10: Immutable Runtime facade, identity weak cache, and active stack."""
+"""Layer 8: Immutable Runtime facade, bounded identity weak cache, and active stack."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import functools
 import threading
 import uuid
 import weakref
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar, Token
 from dataclasses import replace
@@ -14,12 +15,12 @@ from typing import Any, Final, TypeAlias, TypeVar, overload
 
 import anyio
 
-from streamlet import _helpers, _middlewares, compiler, nodes, plugins
+from streamlet import _helpers, compiler, nodes, plugins, runner
 from streamlet._helpers import EMPTY_MAPPING
-from streamlet.compiler import CompiledFlow, _CachedPlan
+from streamlet.compiler import _CachedPlan
 from streamlet.exceptions import FlowDefinitionError
-from streamlet.nodes import AnyNode, CompiledFlowLike, Flow
-from streamlet.runner import LocalExecutor, LocalRunner
+from streamlet.nodes import AnyNode, CompiledFlow, Flow
+from streamlet.runner import LocalExecutor, LocalRunner, default_middlewares
 
 OutT_co = TypeVar("OutT_co", covariant=True)
 
@@ -96,7 +97,7 @@ class Runtime:
             True if validate is None else _helpers.validate_bool("validate", validate)
         )
         effective_middlewares = (
-            _middlewares.default_middlewares(validate=effective_validate)
+            default_middlewares(validate=effective_validate)
             if middlewares is None
             else tuple(middlewares)
         )
@@ -406,25 +407,31 @@ def current_runtime() -> Runtime:
 # --- Identity-Keyed Weak Flow Compile Cache & Internal Helpers ---
 
 
-FlowLike: TypeAlias = Flow[Any] | CompiledFlow | CompiledFlowLike
+FlowLike: TypeAlias = Flow[Any] | CompiledFlow
+
+_COMPILE_CACHE_MAXSIZE: Final[int] = 4096
 
 
 class _WeakFlowCache:
-    """Thread-safe identity-keyed weak cache holding detached ``_CachedPlan``s.
+    """Thread-safe bounded identity-keyed weak cache holding detached plans.
 
     Keying by ``id(root)`` with a ``weakref.ref`` identity check avoids two
     ``WeakKeyDictionary[Flow, CompiledFlow]`` traps:
-    1. Storing ``CompiledFlow`` (which holds ``root``) creates a strong cycle
-       preventing GC reclamation; caching detached ``_CachedPlan`` breaks it.
+    1. Storing ``CompiledFlow`` (which holds ``root``) or ``NodeSpec``/``fn``
+       creates strong reference cycles preventing GC reclamation; caching a
+       pure-value ``_CachedPlan`` breaks all cycles.
     2. Value-equal ``Bound`` trees (e.g. ``b1 = f(1); b2 = f(1)``) would collide
        under ``__eq__`` and bypass lexical ``OutputRef`` scoping checks.
     """
 
-    __slots__ = ("_entries", "_lock")
+    __slots__ = ("_entries", "_lock", "_maxsize")
 
-    def __init__(self) -> None:
-        self._entries: dict[int, tuple[weakref.ref[AnyNode], _CachedPlan]] = {}
+    def __init__(self, *, maxsize: int = _COMPILE_CACHE_MAXSIZE) -> None:
+        self._entries: OrderedDict[int, tuple[weakref.ref[AnyNode], _CachedPlan]] = (
+            OrderedDict()
+        )
         self._lock = threading.RLock()
+        self._maxsize = maxsize
 
     def get_or_compile(self, flow: Flow[Any]) -> CompiledFlow:
         root = nodes._as_node(flow)
@@ -432,6 +439,7 @@ class _WeakFlowCache:
         with self._lock:
             entry = self._entries.get(key)
             if entry is not None and entry[0]() is root:
+                self._entries.move_to_end(key)
                 return entry[1].materialize(root)
         plan = compiler._compile_plan(root)
 
@@ -443,7 +451,10 @@ class _WeakFlowCache:
 
         ref = weakref.ref(root, _evict)
         with self._lock:
+            self._entries.pop(key, None)
             self._entries[key] = (ref, plan)
+            while len(self._entries) > self._maxsize:
+                self._entries.popitem(last=False)
         return plan.materialize(root)
 
 
@@ -506,7 +517,7 @@ def _resolve_middleware_override(
             )
         return tuple(middlewares)
     if not isinstance(validate, EllipsisType):
-        return _middlewares._toggle_validation_middleware(
+        return runner._toggle_validation_middleware(
             current, _helpers.validate_bool("validate", validate)
         )
     return None

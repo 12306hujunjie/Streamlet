@@ -1,4 +1,4 @@
-"""Layer 8a (internal): Built-in retry middleware with backoff and history notes."""
+"""Layer 6a: Built-in retry middleware with backoff and attempt history notes."""
 
 from __future__ import annotations
 
@@ -182,3 +182,6 @@ async def _invoke_attempt(call: NodeCall, call_next: NextCall) -> Any:
         return await call_next(attempt_call)
     finally:
         attempt_event.mark_finished()
+
+
+__all__ = ["RetryMiddleware"]

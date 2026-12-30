@@ -1,13 +1,4 @@
-"""Layer 6: Plugin protocols, execution context, outcomes, and serialization.
-
-Four structural ``@runtime_checkable`` protocols are exposed; **no base class
-inheritance is required** (explicit inheritance is optional for static checks):
-
-- :class:`FlowRunner` (class) — run a whole flow via ``Runtime(runner=...)``
-- :class:`NodeExecutor` (class) — run tagged nodes via ``Runtime(executors=...)``
-- :class:`Middleware` (``async def`` fn or class) — intercept leaf execution
-- :class:`ExtensionHandler` (``async def`` fn or class) — run :class:`Extension`
-"""
+"""Layer 6a: Four structural plugin protocols, ExtensionContext, and cloudpickle."""
 
 from __future__ import annotations
 
@@ -18,38 +9,10 @@ from typing import Any, Protocol, cast, runtime_checkable
 import cloudpickle
 
 from streamlet import _helpers
-from streamlet._context import (
-    NO_PIPE as NO_PIPE,
-)
-from streamlet._context import (
-    FlowContext as FlowContext,
-)
-from streamlet._context import (
-    NextCall as NextCall,
-)
-from streamlet._context import (
-    NodeCall as NodeCall,
-)
-from streamlet._context import (
-    NodeContext as NodeContext,
-)
-from streamlet._context import (
-    current_context as current_context,
-)
-from streamlet._context import (
-    run_node_callable as run_node_callable,
-)
-from streamlet._context import (
-    run_node_callable_sync as run_node_callable_sync,
-)
-from streamlet._context import (
-    use_flow_context as use_flow_context,
-)
-from streamlet._helpers import EMPTY_MAPPING as EMPTY_MAPPING
-from streamlet._results import ErrorRecord as ErrorRecord
-from streamlet._results import Result as Result
-from streamlet.compiler import CompiledFlow
-from streamlet.nodes import Extension
+from streamlet._context import NO_PIPE, NextCall, NodeCall
+from streamlet._helpers import EMPTY_MAPPING
+from streamlet._results import ErrorRecord
+from streamlet.nodes import CompiledFlow, Extension
 
 # --- Extension Context & Child Evaluator ---
 
@@ -234,28 +197,12 @@ def loads(data: bytes) -> Any:
 
 
 __all__ = [
-    # 4 core protocols & callback types (6)
-    "FlowRunner",
-    "NodeExecutor",
-    "Middleware",
-    "ExtensionHandler",
     "ChildEvaluator",
-    "NextCall",
-    # Execution context (4)
-    "FlowContext",
-    "NodeContext",
-    "current_context",
-    "use_flow_context",
-    # Envelopes, outcomes & sentinels (6)
-    "NodeCall",
     "ExtensionContext",
-    "Result",
-    "ErrorRecord",
-    "NO_PIPE",
-    "EMPTY_MAPPING",
-    # Serialization & invocation helpers (4)
+    "ExtensionHandler",
+    "FlowRunner",
+    "Middleware",
+    "NodeExecutor",
     "dumps",
     "loads",
-    "run_node_callable",
-    "run_node_callable_sync",
 ]

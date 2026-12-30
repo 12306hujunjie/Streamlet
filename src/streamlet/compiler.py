@@ -5,65 +5,35 @@ from __future__ import annotations
 import inspect
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from enum import Enum
 from typing import Any, Final, Literal, NoReturn, TypeAlias
 
 from streamlet import _helpers, _node_path, nodes
 from streamlet._helpers import EMPTY_MAPPING
 from streamlet._node_path import to_static_path as to_static_path
 from streamlet.exceptions import FlowDefinitionError
-from streamlet.nodes import AnyNode, Flow
+from streamlet.nodes import (
+    AnyNode,
+    Flow,
+)
+from streamlet.nodes import (
+    CompiledFlow as CompiledFlow,
+)
+from streamlet.nodes import (
+    PipeMode as PipeMode,
+)
+from streamlet.nodes import (
+    ResolvedRef as ResolvedRef,
+)
 from streamlet.spec import NodePath, NodeSpec
 
-# --- Public Compilation Artifacts & Entry Points ---
-
-
-class PipeMode(str, Enum):
-    """Static wiring mode resolved for each non-entry leaf invocation."""
-
-    NONE = "none"
-    SINGLE = "single"
-    UNPACK_PARALLEL = "unpack_parallel"
-    DISCARD = "discard"
-
-
-@dataclass(frozen=True, slots=True)
-class ResolvedRef:
-    """Process-independent location for an ``OutputRef``."""
-
-    target_static_path: NodePath
-    scope_depth: int
-    relative_path: NodePath
-
-
-@dataclass(frozen=True, slots=True)
-class CompiledFlow:
-    """Frozen, serializable compilation artifact consumed by runners.
-
-    ``resolved_refs`` maps each bound argument path to its :class:`ResolvedRef`.
-    """
-
-    root: AnyNode
-    structure_hash: str
-    node_specs: Mapping[str, NodeSpec]
-    pipe_modes: Mapping[NodePath, PipeMode]
-    loop_repeat_modes: Mapping[tuple[NodePath, NodePath], PipeMode]
-    resolved_refs: Mapping[NodePath, ResolvedRef]
-    saved_output_paths: frozenset[NodePath]
-    extension_kinds: frozenset[str]
-
-    @property
-    def tags(self) -> frozenset[str]:
-        """Union of all capability tags declared across compiled node specs."""
-        return frozenset(tag for spec in self.node_specs.values() for tag in spec.tags)
+# --- Public Compilation Entry Points & Detached Cache Plan ---
 
 
 @dataclass(frozen=True, slots=True)
 class _CachedPlan:
-    """Compiled flow plan detached from ``root`` for zero-leak weak caching."""
+    """Pure-value compiled plan detached from ``root``, ``NodeSpec``, and callables."""
 
     structure_hash: str
-    node_specs: Mapping[str, NodeSpec]
     pipe_modes: Mapping[NodePath, PipeMode]
     loop_repeat_modes: Mapping[tuple[NodePath, NodePath], PipeMode]
     resolved_refs: Mapping[NodePath, ResolvedRef]
@@ -74,13 +44,21 @@ class _CachedPlan:
         return CompiledFlow(
             root=root,
             structure_hash=self.structure_hash,
-            node_specs=self.node_specs,
+            node_specs=_collect_node_specs(root),
             pipe_modes=self.pipe_modes,
             loop_repeat_modes=self.loop_repeat_modes,
             resolved_refs=self.resolved_refs,
             saved_output_paths=self.saved_output_paths,
             extension_kinds=self.extension_kinds,
         )
+
+
+def _collect_node_specs(root: AnyNode) -> Mapping[str, NodeSpec]:
+    specs: dict[str, NodeSpec] = {}
+    for item in nodes.walk_nodes(root):
+        if isinstance(item, nodes.Node):
+            specs[item.spec.id] = item.spec
+    return _helpers.freeze_mapping(specs)
 
 
 def compile_flow(flow: Flow[Any]) -> CompiledFlow:
@@ -108,7 +86,6 @@ def _compile_plan(root: AnyNode) -> _CachedPlan:
     )
     return _CachedPlan(
         structure_hash=nodes.structure_hash(root),
-        node_specs=_helpers.freeze_mapping(state.node_specs),
         pipe_modes=_helpers.freeze_mapping(state.pipe_modes),
         loop_repeat_modes=_helpers.freeze_mapping(state.loop_repeat_modes),
         resolved_refs=_helpers.freeze_mapping(state.resolved_refs),

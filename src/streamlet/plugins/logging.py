@@ -1,4 +1,4 @@
-"""Layer 8a (internal): Built-in node lifecycle logging middleware."""
+"""Layer 6a: Built-in node lifecycle logging middleware."""
 
 from __future__ import annotations
 
@@ -80,3 +80,6 @@ class LoggingMiddleware:
             duration_ms,
             f"{type(error).__name__}: {_helpers.safe_str(error)}",
         )
+
+
+__all__ = ["LoggingMiddleware"]

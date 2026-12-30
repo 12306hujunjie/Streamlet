@@ -1,4 +1,4 @@
-"""Layer 7: Built-in Pydantic v2 runtime input/output validation middleware."""
+"""Layer 6a: Built-in Pydantic v2 runtime input/output validation middleware."""
 
 from __future__ import annotations
 
@@ -16,9 +16,9 @@ from typing import Any, Final, ForwardRef, TypeAlias, get_type_hints
 from pydantic import ConfigDict, PydanticUserError, TypeAdapter, ValidationError
 
 from streamlet import _helpers
+from streamlet._context import NextCall, NodeCall
 from streamlet.exceptions import InputValidationError, OutputValidationError
 from streamlet.nodes import Flow
-from streamlet.plugins import NextCall, NodeCall
 
 # --- Public Validation API ---
 

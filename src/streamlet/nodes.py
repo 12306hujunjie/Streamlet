@@ -9,6 +9,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from collections.abc import Sequence as PySequence
 from dataclasses import dataclass, field, replace
+from enum import Enum
 from typing import (
     Any,
     Final,
@@ -62,8 +63,8 @@ class Flow(ABC, Generic[OutT_co]):
         """Return an :class:`OutputRef` referencing this node's output."""
         return OutputRef(self)
 
-    def compile(self) -> CompiledFlowLike:
-        """Statically compile and validate this flow into a compiled artifact."""
+    def compile(self) -> CompiledFlow:
+        """Statically compile and validate this flow into a :class:`CompiledFlow`."""
         return _get_compile_hook()(self)
 
     def run(self, /, *args: Any, **kwargs: Any) -> OutT_co:
@@ -1054,44 +1055,44 @@ class RunSession(Protocol):
         """Store ``value`` in ``saved`` when ``static_path`` is referenced later."""
 
 
-class CompiledFlowLike(Protocol):
-    """Read-only structural view of a compiled flow artifact."""
+class PipeMode(str, Enum):
+    """Static wiring mode resolved for each non-entry leaf invocation."""
 
-    @property
-    def root(self) -> AnyNode:
-        """Root node of the compiled workflow tree."""
+    NONE = "none"
+    SINGLE = "single"
+    UNPACK_PARALLEL = "unpack_parallel"
+    DISCARD = "discard"
 
-    @property
-    def structure_hash(self) -> str:
-        """Deterministic SHA-256 hex digest of the workflow structure."""
 
-    @property
-    def node_specs(self) -> Mapping[str, NodeSpec]:
-        """Mapping from node ID to leaf :class:`NodeSpec`."""
+@dataclass(frozen=True, slots=True)
+class ResolvedRef:
+    """Process-independent location for an ``OutputRef``."""
 
-    @property
-    def pipe_modes(self) -> Mapping[NodePath, Any]:
-        """Static wiring mode for each leaf node path."""
+    target_static_path: NodePath
+    scope_depth: int
+    relative_path: NodePath
 
-    @property
-    def loop_repeat_modes(self) -> Mapping[tuple[NodePath, NodePath], Any]:
-        """Static wiring mode for second-and-later loop iterations."""
 
-    @property
-    def resolved_refs(self) -> Mapping[NodePath, Any]:
-        """Resolved ``OutputRef`` descriptors keyed by bound argument path."""
+@dataclass(frozen=True, slots=True)
+class CompiledFlow:
+    """Frozen, serializable compilation artifact consumed by runners.
 
-    @property
-    def saved_output_paths(self) -> frozenset[NodePath]:
-        """Static paths whose outputs must be retained for downstream refs."""
+    ``resolved_refs`` maps each bound argument path to its :class:`ResolvedRef`.
+    """
 
-    @property
-    def extension_kinds(self) -> frozenset[str]:
-        """Extension kinds referenced in this compiled workflow."""
+    root: AnyNode
+    structure_hash: str
+    node_specs: Mapping[str, NodeSpec]
+    pipe_modes: Mapping[NodePath, PipeMode]
+    loop_repeat_modes: Mapping[tuple[NodePath, NodePath], PipeMode]
+    resolved_refs: Mapping[NodePath, ResolvedRef]
+    saved_output_paths: frozenset[NodePath]
+    extension_kinds: frozenset[str]
 
     @property
     def tags(self) -> frozenset[str]:
-        """Union of capability tags declared across all compiled leaf nodes."""
+        """Union of all capability tags declared across compiled node specs."""
+        return frozenset(tag for spec in self.node_specs.values() for tag in spec.tags)
 
 
 class _RuntimeFacade(Protocol):
@@ -1168,7 +1169,7 @@ def structure_hash(flow: Flow[Any]) -> str:
 def register_hooks(
     *,
     get_runtime: Callable[[], _RuntimeFacade],
-    compile_flow: Callable[[Flow[Any]], CompiledFlowLike],
+    compile_flow: Callable[[Flow[Any]], CompiledFlow],
 ) -> None:
     """Register runtime and compile hooks (invoked on ``streamlet.runtime`` load)."""
     global _RUNTIME_HOOK, _COMPILE_HOOK
@@ -1180,7 +1181,7 @@ def register_hooks(
 
 
 _RUNTIME_HOOK: Callable[[], _RuntimeFacade] | None = None
-_COMPILE_HOOK: Callable[[Flow[Any]], CompiledFlowLike] | None = None
+_COMPILE_HOOK: Callable[[Flow[Any]], CompiledFlow] | None = None
 
 
 def _get_runtime() -> _RuntimeFacade:
@@ -1191,7 +1192,7 @@ def _get_runtime() -> _RuntimeFacade:
     return _RUNTIME_HOOK()
 
 
-def _get_compile_hook() -> Callable[[Flow[Any]], CompiledFlowLike]:
+def _get_compile_hook() -> Callable[[Flow[Any]], CompiledFlow]:
     if _COMPILE_HOOK is None:
         raise RuntimeError(
             "Streamlet compile hook is not registered; import 'streamlet' first"
@@ -1446,7 +1447,7 @@ __all__ = [
     "AnyNode",
     "Bound",
     "Catch",
-    "CompiledFlowLike",
+    "CompiledFlow",
     "Each",
     "ErrorSentinel",
     "EvalContext",
@@ -1458,6 +1459,8 @@ __all__ = [
     "NodeSpec",
     "OutputRef",
     "Parallel",
+    "PipeMode",
+    "ResolvedRef",
     "RetryPolicy",
     "Route",
     "RunSession",

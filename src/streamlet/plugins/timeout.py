@@ -1,4 +1,4 @@
-"""Layer 8a (internal): Built-in per-attempt timeout middleware."""
+"""Layer 6a: Built-in per-attempt timeout middleware."""
 
 from __future__ import annotations
 
@@ -169,3 +169,6 @@ async def _raise_timeout_error(
     await anyio.lowlevel.checkpoint()
     _mark_cancelled(call.cancel_event, force=isinstance(err, FlowTimeoutError))
     raise err
+
+
+__all__ = ["TimeoutMiddleware"]

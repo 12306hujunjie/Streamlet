@@ -1,4 +1,4 @@
-"""Layer 9: Default AnyIO local runner, local executor, and run-session engine.
+"""Layer 7: Default AnyIO local runner, local executor, and run-session engine.
 
 Execution flows through three explicit layers:
 
@@ -30,12 +30,6 @@ import anyio.lowlevel
 from streamlet import _concurrency, _helpers, _node_path, nodes, plugins
 from streamlet._context import NO_PIPE
 from streamlet._helpers import EMPTY_MAPPING
-from streamlet._middlewares import (
-    LoggingMiddleware,
-    RetryMiddleware,
-    TimeoutMiddleware,
-    default_middlewares,
-)
 from streamlet._results import ErrorRecord, _error_record_from_exception
 from streamlet.compiler import CompiledFlow, PipeMode, compile_flow
 from streamlet.exceptions import (
@@ -44,11 +38,65 @@ from streamlet.exceptions import (
     RetryExhaustedError,
 )
 from streamlet.nodes import AnyNode, EvalContext, Extension, Flow, SavedOutputs
+from streamlet.plugins import (
+    LoggingMiddleware as LoggingMiddleware,
+)
+from streamlet.plugins import (
+    PydanticValidationMiddleware,
+)
+from streamlet.plugins import (
+    RetryMiddleware as RetryMiddleware,
+)
+from streamlet.plugins import (
+    TimeoutMiddleware as TimeoutMiddleware,
+)
 from streamlet.spec import CAUGHT_ERROR, NodePath, NodeSpec
 
 _MAX_SUBFLOW_DEPTH: Final[int] = 64
 _ErrorOriginRef: TypeAlias = "weakref.ref[BaseException] | BaseException"
 _ErrorOriginEntry: TypeAlias = "tuple[_ErrorOriginRef, tuple[str | None, str]]"
+
+
+# --- Default Middleware Stack ---
+
+
+def default_middlewares(
+    before_retry: Sequence[plugins.Middleware] = (),
+    per_attempt: Sequence[plugins.Middleware] = (),
+    *,
+    validate: bool = True,
+) -> tuple[plugins.Middleware, ...]:
+    """Build the default explicit layered middleware stack in outer-to-inner order.
+
+    Default order:
+    ``(*before_retry, RetryMiddleware(), *per_attempt,
+    [PydanticValidationMiddleware()], TimeoutMiddleware())``.
+    """
+    stack: list[plugins.Middleware] = [*before_retry, RetryMiddleware(), *per_attempt]
+    if _helpers.validate_bool("validate", validate):
+        stack.append(PydanticValidationMiddleware())
+    stack.append(TimeoutMiddleware())
+    return tuple(stack)
+
+
+def _toggle_validation_middleware(
+    current: tuple[plugins.Middleware, ...], validate: bool
+) -> tuple[plugins.Middleware, ...]:
+    if not _helpers.validate_bool("validate", validate):
+        return tuple(
+            mw for mw in current if not isinstance(mw, PydanticValidationMiddleware)
+        )
+    if any(isinstance(mw, PydanticValidationMiddleware) for mw in current):
+        return current
+    items = list(current)
+    timeout_indices = [
+        idx for idx, mw in enumerate(items) if isinstance(mw, TimeoutMiddleware)
+    ]
+    if timeout_indices:
+        items.insert(timeout_indices[0], PydanticValidationMiddleware())
+        return tuple(items)
+    items.append(PydanticValidationMiddleware())
+    return tuple(items)
 
 
 # --- Public Local Runner & Local Executor ---

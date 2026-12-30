@@ -1,4 +1,4 @@
-"""Plugin & SPI usecase tests: Executors, Middlewares, Extensions, and FlowRunners."""
+"""Plugin & SPI usecase tests: Executors, Middlewares, and FlowRunners."""
 
 from __future__ import annotations
 
@@ -240,12 +240,12 @@ async def test_logging_middleware_lifecycle_contextvars_and_callable_helpers(
 ) -> None:
     span_var: contextvars.ContextVar[str] = contextvars.ContextVar("span", default="")
     seen_spans: list[str] = []
-    seen_flow_timeouts: list[Any] = []
+    seen_remaining_timeouts: list[Any] = []
     log_mw = LoggingMiddleware(logger_name="streamlet.plugins_life", level=logging.INFO)
 
     class SpanAndTimeoutMW:
         async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
-            seen_flow_timeouts.append(call.remaining_timeout())
+            seen_remaining_timeouts.append(call.remaining_timeout())
             token = span_var.set(f"span:{call.node_path}")
             try:
                 return await call_next(call)
@@ -291,8 +291,8 @@ async def test_logging_middleware_lifecycle_contextvars_and_callable_helpers(
             await rt_log.arun(parallel(slow_sibling, fast_fail))
 
     assert seen_spans == ["span:/@ok_step"]
-    assert isinstance(seen_flow_timeouts[0], float)
-    assert 0.0 < seen_flow_timeouts[0] <= 5.0
+    assert isinstance(seen_remaining_timeouts[0], float)
+    assert 0.0 < seen_remaining_timeouts[0] <= 5.0
     for marker in (
         "Node started:",
         "Node finished:",

@@ -37,7 +37,6 @@ from streamlet.nodes import (
     AnyNode,
     Bound,
     Catch,
-    CompiledFlowLike,
     Each,
     Extension,
     Loop,
@@ -53,20 +52,20 @@ from streamlet.plugins import (
     ExtensionContext,
     ExtensionHandler,
     FlowRunner,
+    LoggingMiddleware,
     Middleware,
     NextCall,
     NodeCall,
     NodeExecutor,
+    PydanticValidationMiddleware,
+    RetryMiddleware,
+    TimeoutMiddleware,
 )
 from streamlet.runner import (
     LocalExecutor,
     LocalRunner,
-    LoggingMiddleware,
-    RetryMiddleware,
-    TimeoutMiddleware,
     default_middlewares,
 )
-from streamlet.validation import PydanticValidationMiddleware
 
 
 @node
@@ -171,8 +170,8 @@ async def check_flow_inference() -> None:
     assert_type(rt.run(log_discard, 1), None)
     assert_type(rt.override(default_executor=None), Runtime)
 
-    compiled_like = f_seq.compile()
-    assert_type(compiled_like, CompiledFlowLike)
+    c: CompiledFlow = f_seq.compile()
+    assert_type(c, CompiledFlow)
     compiled = compile_flow(f_seq)
     assert_type(compiled, CompiledFlow)
     assert_type(compiled.root, AnyNode)
@@ -183,10 +182,13 @@ async def check_flow_inference() -> None:
     ref = ResolvedRef(target_static_path=("s0",), scope_depth=0, relative_path=("s0",))
     assert_type(ref.relative_path, tuple[str, ...])
     assert_type(rt.run(compiled, 1), Any)
-    assert_type(rt.run(compiled_like, 1), Any)
+    assert_type(rt.run(c, 1), Any)
     assert_type(await rt.arun(compiled, 1), Any)
     assert_type(rt.run_with(compiled, args=(1,)), Any)
     assert_type(await rt.arun_with(compiled, args=(1,)), Any)
+    assert_type(await LocalRunner().arun(f_seq.compile(), (1,)), Any)
+    runner_proto: FlowRunner = LocalRunner()
+    assert_type(await runner_proto.arun(f_seq.compile(), (1,)), Any)
 
 
 async def check_combinator_inference() -> None:

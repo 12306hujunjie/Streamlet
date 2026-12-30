@@ -49,13 +49,13 @@ else:
 from streamlet import Flow, Node, RetryPolicy, Runtime, node
 from streamlet.exceptions import InputValidationError, OutputValidationError
 from streamlet.plugins import NodeCall, dumps, loads
-from streamlet.spec import NodeSpec
-from streamlet.validation import (
+from streamlet.plugins.validation import (
     PydanticValidationMiddleware,
     clear_validation_cache,
     get_type_adapter,
     validate_value,
 )
+from streamlet.spec import NodeSpec
 from tests.conftest import ItemModel, ScoreModel
 
 
@@ -1130,7 +1130,7 @@ def test_validation_plan_complex_signatures_node_path_and_cache_lifecycle() -> N
     out_same = rt.run(complex_sig, 1, 1.5, 2, kw_only="ok", x=3.0)
     assert out_same["args"] == [(int, 2)] and out_same["kwargs"] == {"x": (float, 3.0)}
 
-    # Step path propagation on input, output, and lazy iterator validation errors
+    # node_path propagation on input, output, and lazy iterator validation errors
     @node
     def bad_out(x: int) -> int:
         return "not-an-int"  # type: ignore[return-value]

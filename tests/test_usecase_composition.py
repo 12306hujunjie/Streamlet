@@ -1197,7 +1197,7 @@ async def test_flow_run_with_result_helpers_and_compiled_cache_serialization() -
         ok_val.unwrap_error()
 
 
-def test_compact_flow_repr_all_11_steps_and_broken_repr_bound_arg() -> None:
+def test_compact_flow_repr_all_11_nodes_and_broken_repr_bound_arg() -> None:
     @node
     def a(x: int) -> int:
         return x

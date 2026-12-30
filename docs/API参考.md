@@ -3,7 +3,7 @@
 本手册面向日常使用 Streamlet 编写业务的开发者，按**功能维度**完整列出全部顶层接口、常用参数、异常行为与可直接运行的示例。
 
 > 需要编写追踪/缓存中间件、多进程/GPU 执行器、整图运行器或自定义扩展节点？请移步 **[插件开发指南](插件开发指南.md)**。
-> 想了解内部 20 文件（L0–L11 无环反转分层）与统一 `Flow + Node` 实现机制？请查阅 **[核心架构设计文档](核心架构设计文档.md)**。
+> 想了解内部 20 文件（L0–L9 无环反转分层、专门 `plugins/` 插件包）与统一 `Flow + Node` 实现机制？请查阅 **[核心架构设计文档](核心架构设计文档.md)**。
 
 ---
 
@@ -552,7 +552,7 @@ assert planner.run("single", "hi") == "A(hi)"
 | `await flow.arun(*args, **kwargs)` | 使用当前生效的 `Runtime` 异步运行。 |
 | `flow.run_with(args=(), kwargs=None, *, run_id=None, flow_name=None, metadata=None, flow_timeout=None)` | 使用当前生效的 `Runtime` 同步运行并指定运行期选项（等价于 `current_runtime().run_with(flow, ...)`）。 |
 | `await flow.arun_with(args=(), kwargs=None, *, run_id=None, flow_name=None, metadata=None, flow_timeout=None)` | 使用当前生效的 `Runtime` 异步运行并指定运行期选项。 |
-| `flow.compile()` | 提前检查流程接线并返回满足 `CompiledFlowLike` 协议的编译产物（运行时返回 `CompiledFlow` 实例，内部经弱引用身份缓存复用，重复调用零泄漏低开销；静态类型需要具体 `CompiledFlow` 类时可直接调用 `streamlet.compiler.compile_flow(flow)`）。 |
+| `flow.compile()` | 提前检查流程接线并返回不可变的 `CompiledFlow`（内部经有界弱引用身份缓存复用纯值计划，重复调用零泄漏低开销）。 |
 | `repr(flow)` | 输出紧凑可读的流程拓扑表达式（如 `Flow(fetch >> parallel(a, b) >> merge)`，不打印预填参数值以防泄露或报错）。 |
 | `flow.output` | 获取该节点的结果引用（供下游跨步传参使用）。 |
 
@@ -717,7 +717,7 @@ class RetryPolicy:
   - 全局关闭：`Runtime(validate=False)`；
   - 单个节点跳过：`@node(metadata={"validate": False})`；
   - 只校验入参、不校验出参：`PydanticValidationMiddleware(validate_outputs=False)`；
-  - 动态重定义类型后清空校验缓存：`streamlet.validation.clear_validation_cache()`。
+  - 动态重定义类型后清空校验缓存：`streamlet.plugins.validation.clear_validation_cache()`。
 - **校验边界与自定义对象容器**：运行时校验完全遵循 Pydantic v2 公开 `TypeAdapter` 契约；超出原生 `TypeAdapter` 支持范围的注解（如 `typing.Self`、含任意自定义对象字段的裸 `dataclass`/`TypedDict`，或无法解析的局部前向引用）会安全跳过校验而不中断执行；需要严格校验自定义对象容器时，请使用 `BaseModel`（配置 `model_config = ConfigDict(arbitrary_types_allowed=True)`）或为 `dataclass`/`TypedDict` 声明 `__pydantic_config__ = ConfigDict(arbitrary_types_allowed=True)`。
 - **惰性迭代器边界**：懒迭代器错误转译覆盖顶层及递归嵌套的 `Iterable`/`Generator` 参数与返回值；嵌入急切容器或模型字段内部（如 `list[Iterable[int]]`、`BaseModel` 字段）的惰性迭代器遵循 Pydantic 原生行为（如需输入期校验失败拦截，建议使用具体容器如 `list[list[int]]` 或顶层 `Iterable[T]`）。
 
@@ -727,7 +727,7 @@ class RetryPolicy:
 
 `(*before_retry, RetryMiddleware(), *per_attempt, [PydanticValidationMiddleware()], TimeoutMiddleware())`
 
-| 内置组件（导入自 `streamlet.runner` / `streamlet.validation`） | 作用 |
+| 内置组件（导入自 `streamlet.plugins` / `streamlet.runner`） | 作用 |
 |---|---|
 | `default_middlewares(before_retry=(), per_attempt=(), *, validate=True)` | 构建默认中间件列表，方便把自定义中间件插在重试外层（`before_retry`，整节点只进出一次）或单次尝试内层（`per_attempt`，每次重试都会执行，覆盖入参校验、函数执行、超时与出参校验）。 |
 | `RetryMiddleware()` | 执行节点的 `RetryPolicy`，管理重试次数、等待时间、总耗时预算与整条流程超时预算。 |
@@ -847,13 +847,12 @@ else:
 |---|---|---|
 | `streamlet` | 20 个顶层日常符号（`node`、`Node`、`Flow`、`Runtime`、`RetryPolicy`、`Result`、`ErrorRecord`、`parallel`、`each`、`route`、`loop`、`safe`、`alias`、`CAUGHT_ERROR`、`current_context` 及 5 个常用异常） | 日常业务编排与运行 |
 | `streamlet.flow` | `extension`（以及顶层已导出的 `Flow`、`Node`、`node`、`parallel`、`each`、`route`、`loop`、`safe`、`alias`） | 定义流程与自定义扩展节点（8 对大小写对称构建器） |
-| `streamlet.nodes` | `Flow`、`Node`、`Bound`、`Sequence`、`Parallel`、`Each`、`Route`、`Loop`、`Safe`、`Catch`、`Alias`、`Extension`、`AnyNode`、`NODE_TYPES`、`OutputRef`、`EvalContext`、`RunSession`、`SavedOutputs`、`CompiledFlowLike`、`walk_nodes`、`iter_children_with_segments`、`flatten_sequence`、`structure_hash`、`default_flow_name`、`format_node_path`、`parse_node_path`、`register_hooks`（并重导出 `NodeSpec`、`RetryPolicy`、`CAUGHT_ERROR`、`ErrorSentinel`、`EMPTY_MAPPING`、`NodePath`） | 遍历统一节点树、做穷尽 `match` 分析、计算结构哈希与路径 |
+| `streamlet.nodes` | `Flow`、`Node`、`Bound`、`Sequence`、`Parallel`、`Each`、`Route`、`Loop`、`Safe`、`Catch`、`Alias`、`Extension`、`AnyNode`、`NODE_TYPES`、`OutputRef`、`EvalContext`、`RunSession`、`SavedOutputs`、`CompiledFlow`、`PipeMode`、`ResolvedRef`、`walk_nodes`、`iter_children_with_segments`、`flatten_sequence`、`structure_hash`、`default_flow_name`、`format_node_path`、`parse_node_path`、`register_hooks`（并重导出 `NodeSpec`、`RetryPolicy`、`CAUGHT_ERROR`、`ErrorSentinel`、`EMPTY_MAPPING`、`NodePath`） | 遍历统一节点树、做穷尽 `match` 分析、计算结构哈希与路径 |
 | `streamlet.spec` | `NodeSpec`、`RetryPolicy`、`CAUGHT_ERROR`、`ErrorSentinel`、`EMPTY_MAPPING`、`NodePath` | 纯值节点配置规格与哨兵定义 |
 | `streamlet.compiler` | `CompiledFlow`（含 `.root` 与 `.extension_kinds`）、`PipeMode`（`NONE`/`SINGLE`/`UNPACK_PARALLEL`/`DISCARD`）、`ResolvedRef`（含 `relative_path`）、`compile_flow`、`to_static_path` | 编写整图运行器或静态分析工具 |
-| `streamlet.plugins` | 20 个精确导出：4 个核心扩展协议（`FlowRunner`、`NodeExecutor`、`Middleware`、`ExtensionHandler`）、`ChildEvaluator`、`NextCall`、`NodeCall`（含 `.node_path`）、`ExtensionContext`（含 `.node` 与 `.node_path`）、`FlowContext`、`NodeContext`（含 `.path`）、`Result`、`ErrorRecord`（含 `.node_path`）、`NO_PIPE`、`EMPTY_MAPPING`、`current_context`、`use_flow_context`、`dumps`、`loads`、`run_node_callable`、`run_node_callable_sync` | 编写各类插件与跨进程序列化 |
-| `streamlet.validation` | `PydanticValidationMiddleware`、`validate_value`、`get_type_adapter`、`clear_validation_cache` | 定制校验行为、复用校验器或清理校验缓存 |
-| `streamlet.runner` | `LocalRunner`、`LocalExecutor`、`default_middlewares`、`RetryMiddleware`、`TimeoutMiddleware`、`LoggingMiddleware` | 定制本地运行器、拼装中间件列表 |
+| `streamlet.plugins` | 专门的插件包（精确 24 导出）：4 个核心扩展协议（`FlowRunner`、`NodeExecutor`、`Middleware`、`ExtensionHandler`）、`ChildEvaluator`、`NextCall`、`NodeCall`（含 `.node_path`）、`ExtensionContext`（含 `.node` 与 `.node_path`）、`FlowContext`、`NodeContext`（含 `.path`）、`Result`、`ErrorRecord`（含 `.node_path`）、`NO_PIPE`、`EMPTY_MAPPING`、`current_context`、`use_flow_context`、`dumps`、`loads`、`run_node_callable`、`run_node_callable_sync`，以及 4 个内置中间件插件（`PydanticValidationMiddleware`、`TimeoutMiddleware`、`RetryMiddleware`、`LoggingMiddleware`）；校验工具函数（`validate_value`、`get_type_adapter`、`clear_validation_cache`）位于 `streamlet.plugins.validation` | 编写各类插件、选用内置中间件与跨进程序列化 |
+| `streamlet.runner` | `LocalRunner`、`LocalExecutor`、`default_middlewares`（并重导出 `RetryMiddleware`、`TimeoutMiddleware`、`LoggingMiddleware`） | 定制本地运行器、拼装中间件列表 |
 | `streamlet.runtime` | `Runtime`、`current_runtime` | 读取或管理当前活跃运行时 |
 | `streamlet.exceptions` | 全部 9 个框架异常 + `FlowControlSignal` | 精确捕获异常或编写暂停挂起类插件 |
 
-> **`streamlet.plugins` 统一入口**：4 个核心扩展协议均为 `@runtime_checkable Protocol`（**无需继承基类**），连同上下文类型、结果记录和序列化工具共 20 个公开符号全部统一通过 `from streamlet.plugins import ...` 导入。
+> **`streamlet.plugins` 插件包统一入口**：4 个核心扩展协议均为 `@runtime_checkable Protocol`（**无需继承基类**），连同上下文类型、结果记录、序列化工具和 4 个内置中间件共 24 个公开符号全部统一通过 `from streamlet.plugins import ...` 导入（`validation`/`timeout`/`retry`/`logging`/`protocols` 子模块彼此零互引）。

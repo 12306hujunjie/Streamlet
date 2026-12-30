@@ -59,6 +59,7 @@ from streamlet.plugins import (
     NextCall,
     NodeCall,
     NodeExecutor,
+    PydanticValidationMiddleware,
     dumps,
     loads,
     run_node_callable,
@@ -72,7 +73,6 @@ from streamlet.runner import (
     TimeoutMiddleware,
     default_middlewares,
 )
-from streamlet.validation import PydanticValidationMiddleware
 from tests import _worker_fixtures as wf
 from tests.conftest import ItemModel, TaggedFuncExecutor
 

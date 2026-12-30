@@ -7,6 +7,8 @@ import copy
 import gc
 import inspect
 import pickle
+import subprocess
+import sys
 import threading
 import weakref
 from dataclasses import dataclass, field
@@ -24,10 +26,14 @@ import streamlet.exceptions as exceptions_mod
 import streamlet.flow as flow_mod
 import streamlet.nodes as nodes_mod
 import streamlet.plugins as plugins_mod
+import streamlet.plugins.logging as plugins_logging_mod
+import streamlet.plugins.protocols as plugins_protocols_mod
+import streamlet.plugins.retry as plugins_retry_mod
+import streamlet.plugins.timeout as plugins_timeout_mod
+import streamlet.plugins.validation as plugins_validation_mod
 import streamlet.runner as runner_mod
 import streamlet.runtime as runtime_mod
 import streamlet.spec as spec_mod
-import streamlet.validation as validation_mod
 from streamlet import (
     CAUGHT_ERROR,
     ErrorRecord,
@@ -481,11 +487,15 @@ def test_top_level_exports_exact_20() -> None:
 def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
     assert len(exceptions_mod.__all__) == 10
     assert len(spec_mod.__all__) == 6
-    assert len(nodes_mod.__all__) == 33
+    assert len(nodes_mod.__all__) == 35
     assert len(flow_mod.__all__) == 10
     assert len(compiler_mod.__all__) == 5
-    assert len(plugins_mod.__all__) == 20
-    assert len(validation_mod.__all__) == 4
+    assert len(plugins_mod.__all__) == 24
+    assert len(plugins_protocols_mod.__all__) == 8
+    assert len(plugins_validation_mod.__all__) == 4
+    assert plugins_timeout_mod.__all__ == ["TimeoutMiddleware"]
+    assert plugins_retry_mod.__all__ == ["RetryMiddleware"]
+    assert plugins_logging_mod.__all__ == ["LoggingMiddleware"]
     assert len(runner_mod.__all__) == 6
     assert len(runtime_mod.__all__) == 2
 
@@ -571,6 +581,61 @@ def test_weak_flow_cache_zero_gc_leak_and_bound_identity_isolation() -> None:
     assert rt.run(valid_flow) == 4
     with pytest.raises(FlowDefinitionError, match="outside this workflow"):
         rt.run(invalid_flow)
+
+
+def test_weak_flow_cache_reclaims_self_capturing_closures_and_bounds_size() -> None:
+    rt = Runtime()
+
+    def _run_self_capturing_rec(idx: int) -> weakref.ref[Flow[Any]]:
+        @node(id=f"test.rec_{idx}")
+        def rec(n: int) -> Any:
+            if n <= 0:
+                return 0
+            return rec(n - 1)
+
+        assert rt.run(rec, 2) == 0
+        return weakref.ref(rec)
+
+    def _run_root_capturing_seq(idx: int) -> weakref.ref[Flow[Any]]:
+        holder: list[Flow[Any]] = []
+
+        @node(id=f"test.cap_head_{idx}")
+        def head(x: int) -> int:
+            return x + 1
+
+        @node(id=f"test.cap_tail_{idx}")
+        def tail(x: int) -> int:
+            return x + len(holder)
+
+        root_flow = head >> tail
+        holder.append(root_flow)
+        assert rt.run(root_flow, idx) == idx + 2
+        return weakref.ref(root_flow)
+
+    rec_refs = [_run_self_capturing_rec(idx) for idx in range(20)]
+    seq_refs = [_run_root_capturing_seq(idx) for idx in range(20)]
+    gc.collect()
+    assert all(ref() is None for ref in rec_refs)
+    assert all(ref() is None for ref in seq_refs)
+
+    # 3. Bounded capacity evicts oldest live entries once maxsize (4096) is exceeded
+    @node
+    def bump(x: int) -> int:
+        return x + 1
+
+    live_flows = [bump(i) >> bump for i in range(4100)]
+    first_c = live_flows[0].compile()
+    for flow_item in live_flows[1:]:
+        flow_item.compile()
+    recompiled = live_flows[0].compile()
+    assert recompiled == first_c and recompiled.pipe_modes is not first_c.pipe_modes
+    last_c1 = live_flows[-1].compile()
+    last_c2 = live_flows[-1].compile()
+    assert last_c2 == last_c1 and last_c2.pipe_modes is last_c1.pipe_modes
+    live_refs = [weakref.ref(live_flows[0]), weakref.ref(live_flows[-1])]
+    del live_flows, flow_item, first_c, recompiled, last_c1, last_c2
+    gc.collect()
+    assert all(ref() is None for ref in live_refs)
 
 
 def _dotted_module_name(pkg_dir: Path, py_file: Path) -> str:
@@ -669,15 +734,15 @@ def test_architecture_20_file_dag_layers_and_purity() -> None:
         "streamlet.nodes": (4, 0),
         "streamlet.flow": (4, 1),
         "streamlet.compiler": (5, 0),
-        "streamlet.plugins": (6, 0),
-        "streamlet.validation": (7, 0),
-        "streamlet._middlewares.timeout": (8, 0),
-        "streamlet._middlewares.retry": (8, 0),
-        "streamlet._middlewares.logging": (8, 0),
-        "streamlet._middlewares": (8, 1),
-        "streamlet.runner": (9, 0),
-        "streamlet.runtime": (10, 0),
-        "streamlet": (11, 0),
+        "streamlet.plugins.protocols": (6, 0),
+        "streamlet.plugins.validation": (6, 0),
+        "streamlet.plugins.timeout": (6, 0),
+        "streamlet.plugins.retry": (6, 0),
+        "streamlet.plugins.logging": (6, 0),
+        "streamlet.plugins": (6, 1),
+        "streamlet.runner": (7, 0),
+        "streamlet.runtime": (8, 0),
+        "streamlet": (9, 0),
     }
     actual_mods = {_dotted_module_name(pkg_dir, p) for p in py_files}
     assert actual_mods == set(layers)
@@ -692,6 +757,20 @@ def test_architecture_20_file_dag_layers_and_purity() -> None:
                 f"Layer violation: {mod} (L{layers[mod]}) imports "
                 f"{dep} (L{layers[dep]})"
             )
+
+
+def test_all_20_modules_cold_import_cleanly() -> None:
+    pkg_dir = Path(__file__).resolve().parents[1] / "src" / "streamlet"
+    mods = sorted(_dotted_module_name(pkg_dir, p) for p in pkg_dir.rglob("*.py"))
+    assert len(mods) == 20
+    for mod in mods:
+        proc = subprocess.run(
+            [sys.executable, "-W", "error", "-c", f"import {mod}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Cold import failed for {mod}: {proc.stderr}"
 
 
 def test_suite_hygiene_imports_monkeypatch_and_compact_tests() -> None:

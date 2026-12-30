@@ -32,7 +32,13 @@ from streamlet.exceptions import (
     NodeTimeoutError,
     RetryExhaustedError,
 )
-from streamlet.plugins import NextCall, NodeCall, dumps, loads
+from streamlet.plugins import (
+    NextCall,
+    NodeCall,
+    PydanticValidationMiddleware,
+    dumps,
+    loads,
+)
 from streamlet.runner import (
     LocalExecutor,
     LocalRunner,
@@ -42,7 +48,6 @@ from streamlet.runner import (
 )
 from streamlet.runtime import current_runtime
 from streamlet.spec import EMPTY_MAPPING
-from streamlet.validation import PydanticValidationMiddleware
 from tests.conftest import BaseExcGroup, ExcGroup, TaggedFuncExecutor
 
 

@@ -90,7 +90,11 @@ jobs:
             "streamlet.flow",
             "streamlet.compiler",
             "streamlet.plugins",
-            "streamlet.validation",
+            "streamlet.plugins.protocols",
+            "streamlet.plugins.validation",
+            "streamlet.plugins.timeout",
+            "streamlet.plugins.retry",
+            "streamlet.plugins.logging",
             "streamlet.runner",
             "streamlet.runtime",
         ):

@@ -11,7 +11,7 @@ import pytest
 from pydantic import BaseModel
 
 from streamlet.plugins import NodeCall
-from streamlet.validation import clear_validation_cache
+from streamlet.plugins.validation import clear_validation_cache
 
 
 def _load_exc_group(name: str) -> type[Any]:

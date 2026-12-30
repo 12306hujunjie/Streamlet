@@ -1835,7 +1835,7 @@ def test_error_origins_cleanup_for_singleton_reuse_catch_and_custom_swallow() ->
     assert err_unmatched.node_name == "unmatched_inner"
     assert err_unmatched.node_path == "/safe/try/@unmatched_inner"
 
-    # Swallowing a weakrefable exception inside a CustomStep exercises GC cleanup
+    # Swallowing a weakrefable exception inside an Extension exercises GC cleanup
     @node
     def raise_weakrefable(x: int) -> int:
         raise _WeakrefableDomainError(f"w-{x}")

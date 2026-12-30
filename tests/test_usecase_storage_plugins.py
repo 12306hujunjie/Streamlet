@@ -13,7 +13,7 @@ import anyio
 import pytest
 
 from streamlet import Runtime, node
-from streamlet.exceptions import FlowControlSignal, FlowTimeoutError
+from streamlet.exceptions import FlowControlSignal
 from streamlet.plugins import (
     CheckpointMiddleware,
     Middleware,
@@ -178,9 +178,10 @@ async def test_run_tracker_middleware_lifecycle_errors_suspend_and_cancel() -> N
     susp_state = (await tracker.get_run("r-susp"))["/@trigger_suspend"]
     assert susp_state.status == "suspended"
 
-    # 4. Cancellation (flow_timeout) records cancelled under shielded scope
-    with pytest.raises(FlowTimeoutError):
-        await rt.arun_with(slow_node, args=(1,), run_id="r-can", flow_timeout=0.02)
+    # 4. External cancellation records cancelled under shielded scope
+    with pytest.raises(TimeoutError):
+        with anyio.fail_after(0.02):
+            await rt.arun_with(slow_node, args=(1,), run_id="r-can")
     can_state = (await tracker.get_run("r-can"))["/@slow_node"]
     assert can_state.status == "cancelled" and can_state.duration_ms is not None
 
@@ -202,7 +203,7 @@ async def test_run_tracker_no_output_custom_store_and_cancel_guard() -> None:
     assert list(states) == ["/@emit_secret"]
     assert states["/@emit_secret"].output is None
 
-    # Failing store during cancellation must never mask FlowTimeoutError
+    # Failing store during cancellation must never mask TimeoutError/cancel
     flaky_store = _CustomDictStore()
     flaky_tracker = RunTrackerMiddleware(flaky_store)
 
@@ -213,8 +214,9 @@ async def test_run_tracker_no_output_custom_store_and_cancel_guard() -> None:
         return 1
 
     rt_flaky = Runtime(middlewares=default_middlewares(before_retry=[flaky_tracker]))
-    with pytest.raises(FlowTimeoutError):
-        await rt_flaky.arun_with(wait_and_flip, run_id="r-flaky", flow_timeout=0.02)
+    with pytest.raises(TimeoutError):
+        with anyio.fail_after(0.02):
+            await rt_flaky.arun_with(wait_and_flip, run_id="r-flaky")
 
 
 async def test_checkpoint_middleware_resume_none_invalidation_and_shared_store() -> (

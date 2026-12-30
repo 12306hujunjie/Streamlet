@@ -31,7 +31,6 @@ from streamlet import (
 )
 from streamlet.exceptions import (
     FlowControlSignal,
-    FlowTimeoutError,
     NodeTimeoutError,
     RetryExhaustedError,
     UnexpectedAwaitableError,
@@ -39,7 +38,6 @@ from streamlet.exceptions import (
 from streamlet.nodes import (
     EMPTY_MAPPING,
     Bound,
-    Extension,
     Route,
     structure_hash,
 )
@@ -56,7 +54,6 @@ from tests import _worker_fixtures as wf
         OutputValidationError("out"),
         RoutingError("miss", node_path="/s1/$route"),
         NodeTimeoutError("nt", timeout_seconds=2.5, node_name="n3"),
-        FlowTimeoutError("ft", timeout_seconds=9.0),
         RetryExhaustedError(
             "exhausted",
             attempts=3,
@@ -95,7 +92,7 @@ def test_cyclic_exception_and_signal_roundtrip() -> None:
     self_err.context["self"] = self_err
 
     peer_a = NodeTimeoutError("peer-a", timeout_seconds=1.5, node_name="a")
-    peer_b = FlowTimeoutError("peer-b", timeout_seconds=3.0, node_name="b")
+    peer_b = NodeTimeoutError("peer-b", timeout_seconds=3.0, node_name="b")
     peer_a.context["peer"] = peer_b
     peer_b.context["peer"] = peer_a
 
@@ -120,7 +117,7 @@ def test_cyclic_exception_and_signal_roundtrip() -> None:
         c_a = clone(peer_a)
         assert isinstance(c_a, NodeTimeoutError)
         c_b = c_a.context["peer"]
-        assert isinstance(c_b, FlowTimeoutError) and c_b.context["peer"] is c_a
+        assert isinstance(c_b, NodeTimeoutError) and c_b.context["peer"] is c_a
         assert c_a.timeout_seconds == 1.5 and c_b.timeout_seconds == 3.0
 
         c_retry = clone(retry_err)
@@ -143,7 +140,6 @@ def test_compiled_flow_context_and_transient_field_serialization() -> None:
     assert restored.loop_repeat_modes == compiled.loop_repeat_modes
     assert restored.resolved_refs == compiled.resolved_refs
     assert restored.saved_output_paths == compiled.saved_output_paths
-    assert restored.extension_kinds == compiled.extension_kinds
     assert restored.tags == compiled.tags
     assert restored.node_specs[wf.double_value.id].fn is wf.double_value.fn
     assert Runtime().run(restored, 6) == 24
@@ -156,9 +152,6 @@ def test_compiled_flow_context_and_transient_field_serialization() -> None:
     assert restored_node.spec.fn is wf.double_value.fn
     assert loads(dumps(wf.double_value >> wf.add_numbers(b=3))).run(5) == 13
     assert loads(dumps(parallel(wf.double_value, wf.double_value))).run(4) == (8, 8)
-    assert loads(dumps(Extension("hitl", "approve", config={"step": 1}))) == (
-        Extension("hitl", "approve", config={"step": 1})
-    )
 
     fc = FlowContext(
         "r1", "f1", NodeContext("/@x", 2), metadata={"m": 1}, _resources={"k": 9}
@@ -410,60 +403,43 @@ def test_structure_hash_sensitivity_and_metadata_invariance() -> None:
         Bound(s_a, args=(1, 2))
     )
     assert structure_hash(n_ab_c) != structure_hash(n_a_bc)
-    assert structure_hash(Extension(kind="a,b", name="c")) != structure_hash(
-        Extension(kind="a", name="b,c")
-    )
 
-    class KeyType:
-        def __repr__(self) -> str:
-            return "K"
+    from enum import Enum
 
-    key_a = type("KeyType", (KeyType,), {"__module__": "mod_a"})
-    key_b = type("KeyType", (KeyType,), {"__module__": "mod_b"})
-    assert structure_hash(Route(branches=((key_a(), s_a),))) != structure_hash(
-        Route(branches=((key_b(), s_a),))
+    class EnumA(Enum):
+        OK = "ok"
+
+    class EnumB(Enum):
+        OK = "ok"
+
+    assert structure_hash(Route(branches=((EnumA.OK, s_a),))) != structure_hash(
+        Route(branches=((EnumB.OK, s_a),))
     )
 
 
 def test_route_hash_and_error_formatting_determinism_across_pythonhashseed() -> None:
     probe_code = """
 import json
-from dataclasses import dataclass
 from enum import Enum
-from immutables import Map as FrozenMap
 from streamlet import RoutingError, node, route
 from streamlet.nodes import structure_hash
 
 class Mode(Enum):
     FAST = "fast"
-
-@dataclass(frozen=True)
-class KeyBox:
-    tags: frozenset[object]
-    attrs: FrozenMap[str, int]
-
-def helper_fn() -> None:
-    return None
+    SLOW = "slow"
 
 @node
 def target() -> int:
     return 1
 
 r = route({
-    frozenset({"alpha", "beta", "gamma", "delta"}): target,
-    frozenset({1, "a", True}): target,
-    FrozenMap({"z": 1, "a": 2, "m": 3, "k": 4}): target,
-    (frozenset({"x", "y"}), FrozenMap({"p": 10, "q": 20})): target,
-    KeyBox(tags=frozenset({"u", "v", 1}), attrs=FrozenMap({"b": 2, "a": 1})): target,
-    helper_fn: target,
+    "alpha": target,
+    42: target,
+    False: target,
     Mode.FAST: target,
 })
-miss_key = KeyBox(
-    tags=frozenset({"beta", "alpha", "gamma"}),
-    attrs=FrozenMap({"z": 1, "a": 2}),
-)
 try:
-    r.run(miss_key)
+    r.run(Mode.SLOW)
 except RoutingError as exc:
     err_msg = str(exc)
 print(json.dumps({
@@ -485,7 +461,4 @@ print(json.dumps({
 
     assert outputs[0] == outputs[1] == outputs[2]
     assert "0x" not in outputs[0]["err"]
-    assert (
-        "KeyBox(tags=frozenset({'alpha', 'beta', 'gamma'}), "
-        "attrs=Map({'a': 2, 'z': 1}))"
-    ) in outputs[0]["err"]
+    assert "Mode.SLOW" in outputs[0]["err"]

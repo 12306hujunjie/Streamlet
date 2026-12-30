@@ -32,14 +32,12 @@ from streamlet import (
 from streamlet.compiler import CompiledFlow, PipeMode, ResolvedRef, compile_flow
 from streamlet.exceptions import RetryExhaustedError
 from streamlet.executors import LocalExecutor, NodeExecutor
-from streamlet.flow import extension
 from streamlet.nodes import (
     Alias,
     AnyNode,
     Bound,
     Catch,
     Each,
-    Extension,
     Loop,
     Parallel,
     Route,
@@ -50,9 +48,6 @@ from streamlet.plugins import (
     EMPTY_MAPPING,
     NO_PIPE,
     CheckpointMiddleware,
-    ChildEvaluator,
-    ExtensionContext,
-    ExtensionHandler,
     LoggingMiddleware,
     Middleware,
     NextCall,
@@ -118,8 +113,6 @@ def check_any_node_exhaustiveness(item: AnyNode) -> str:
             return item.format_expr()
         case Alias():
             return item.alias
-        case Extension():
-            return item.kind
         case _ as unreachable:
             assert_never(unreachable)
 
@@ -165,8 +158,8 @@ async def check_flow_inference() -> None:
     assert_type(f_seq, Flow[str])
     assert_type(f_seq.run(1), str)
     assert_type(await f_seq.arun(1), str)
-    assert_type(f_seq.run_with(args=(1,), flow_timeout=5.0), str)
-    assert_type(await f_seq.arun_with(args=(1,), flow_timeout=5.0), str)
+    assert_type(f_seq.run_with(args=(1,)), str)
+    assert_type(await f_seq.arun_with(args=(1,)), str)
 
     rt = Runtime(validate=None)
     assert_type(rt.run(inc, 1), int)
@@ -183,7 +176,6 @@ async def check_flow_inference() -> None:
     compiled = compile_flow(f_seq)
     assert_type(compiled, CompiledFlow)
     assert_type(compiled.root, AnyNode)
-    assert_type(compiled.extension_kinds, frozenset[str])
     _ = check_any_node_exhaustiveness(compiled.root)
     mode: PipeMode = PipeMode.UNPACK_PARALLEL
     assert_type(mode, PipeMode)
@@ -273,8 +265,7 @@ async def check_combinator_inference() -> None:
     f_route_map = to_str >> {"a": inc, "b": inc}
     assert_type(f_route_map, Flow[int])
 
-    ext_node = extension("hitl", "wait", pipe_out="single", child_pipe="inherit")
-    assert_type(ext_node, Extension)
+    _ = NO_PIPE
     _ = CAUGHT_ERROR
     assert_type(ErrorRecord.from_exception(ValueError("x")), ErrorRecord)
     assert_type(current_context().node.remaining_timeout(), float | None)
@@ -306,18 +297,6 @@ class _MyMiddleware:
         return await call_next(call)
 
 
-class _MyExtHandler:
-    async def __call__(self, ctx: ExtensionContext) -> Any:
-        assert_type(ctx.node, Extension)
-        assert_type(ctx.node_path, str)
-        assert_type(ctx.active_error, ErrorRecord | None)
-        assert_type(ctx.remaining_timeout(), float | None)
-        assert_type(ctx.is_cancelled(), bool)
-        evaluator: ChildEvaluator = ctx.eval_child
-        _ = NO_PIPE
-        return await evaluator(0)
-
-
 class _WrappedRunner:
     def __init__(self, inner: LocalRunner) -> None:
         self._inner = inner
@@ -331,7 +310,6 @@ class _WrappedRunner:
         run_id: str | None = None,
         flow_name: str | None = None,
         metadata: Mapping[str, Any] = EMPTY_MAPPING,
-        flow_timeout: float | None = None,
     ) -> Any:
         return await self._inner.arun(
             compiled,
@@ -340,7 +318,6 @@ class _WrappedRunner:
             run_id=run_id,
             flow_name=flow_name,
             metadata=metadata,
-            flow_timeout=flow_timeout,
         )
 
 
@@ -417,13 +394,11 @@ def check_plugin_conformance() -> None:
     retry_mw: Middleware = RetryMiddleware()
     val_mw: Middleware = PydanticValidationMiddleware()
     to_mw: Middleware = TimeoutMiddleware()
-    ext_h: ExtensionHandler = _MyExtHandler()
 
     local = LocalRunner(
         default_executor=LocalExecutor(),
         executors=(exec_, exec_gpu),
         middlewares=default_middlewares(before_retry=[log_mw, mw]),
-        extensions={"custom": ext_h},
     )
     runner: FlowRunner = local
     wrapped: FlowRunner = _WrappedRunner(local)
@@ -431,7 +406,6 @@ def check_plugin_conformance() -> None:
     rt = Runtime(
         executors=[exec_],
         middlewares=[retry_mw, val_mw, to_mw],
-        extensions={"custom": ext_h},
     )
     assert_type(rt.runner, FlowRunner)
     assert_type(rt.override(validate=False), Runtime)
@@ -452,5 +426,3 @@ def check_negative_type_guards() -> None:
     RetryPolicy(max_duration=1.0)  # type: ignore[call-arg]
     ErrorRecord.from_exception(ValueError("x"), _seen=frozenset())  # type: ignore[call-arg]
     inc.run("bad")  # type: ignore[arg-type]
-    ctx: ExtensionContext = Any  # type: ignore[assignment]
-    _ = ctx.flow_deadline_mono  # type: ignore[attr-defined]

@@ -122,7 +122,7 @@ jobs:
         assert len(_serializers.__all__) == 5
         assert len(_executors.__all__) == 2
         assert len(_storage.__all__) == 2
-        assert len(_plugins.__all__) == 27
+        assert len(_plugins.__all__) == 24
         assert len(_runners.__all__) == 2
         assert not any(
             isinstance(mw, (_plugins.RunTrackerMiddleware, _plugins.CheckpointMiddleware))

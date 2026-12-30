@@ -36,8 +36,6 @@ from streamlet.exceptions import (
     RoutingError,
     UnexpectedAwaitableError,
 )
-from streamlet.flow import extension
-from streamlet.nodes import Route
 from streamlet.plugins import dumps, loads
 from tests import _worker_fixtures as wf
 
@@ -200,8 +198,7 @@ def test_flow_and_node_immutability_serialization_and_unhashable_meta() -> None:
     def meta_node(x: int) -> int:
         return x + 1
 
-    ext_flow = extension("k", "e", config={"box": UnhashableBox(1)})
-    composed = meta_node >> ext_flow
+    composed = meta_node >> meta_node
     compiled = composed.compile()
     assert {composed, meta_node, compiled} == {composed, meta_node, compiled}
 
@@ -236,33 +233,22 @@ def test_route_combinator_bool_int_distinction_and_default_handling() -> None:
         return f"missed:{key}:{err.matches(RoutingError)}"
 
     rt = Runtime()
-    flow_int = identity >> {1: emit("one"), None: emit("none"), ...: emit("default")}
-    flow_bool = identity >> {True: emit("true"), ...: emit("default")}
-    flow_tuple_bool = identity >> {(True, "a"): emit("true"), ...: emit("default")}
-    flow_tuple_int = identity >> {(1, "a"): emit("one"), ...: emit("default")}
-    flow_tuple_both = identity >> Route(
-        branches=(((True, "a"), emit("true")), ((1, "a"), emit("one"))),
-        default=emit("default"),
-    )
+    flow_int = identity >> {1: emit("one"), 2: emit("two"), ...: emit("default")}
+    flow_bool = identity >> {True: emit("true"), False: emit("false")}
     assert rt.run(flow_int, 1) == "one"
-    assert rt.run(flow_int, True) == "default"
-    assert rt.run(flow_int, None) == "none"
+    assert rt.run(flow_int, 2) == "two"
+    assert rt.run(flow_int, 99) == "default"
+    assert rt.run(flow_int, None) == "default"
     assert rt.run(flow_bool, True) == "true"
-    assert rt.run(flow_bool, 1) == "default"
-    assert rt.run(flow_tuple_bool, (True, "a")) == "true"
-    assert rt.run(flow_tuple_bool, (1, "a")) == "default"
-    assert rt.run(flow_tuple_int, (1, "a")) == "one"
-    assert rt.run(flow_tuple_int, (True, "a")) == "default"
-    assert rt.run(flow_tuple_both, (True, "a")) == "true"
-    assert rt.run(flow_tuple_both, (1, "a")) == "one"
-    assert rt.run(flow_tuple_both, (False, "a")) == "default"
+    assert rt.run(flow_bool, False) == "false"
 
     r_default = route({"a": emit("A"), "b": emit("B")}, default=emit("DEF"))
     assert r_default.run("a") == "A"
     assert r_default.run("z") == "DEF"
     assert (identity >> r_default).run("b") == "B"
-    assert route({1: emit("one"), ...: emit("other")}).run(True) == "other"
     assert route({}, default=emit("only-def")).run("anything") == "only-def"
+    with pytest.raises(FlowDefinitionError, match="str, int, bool, or Enum"):
+        _ = identity >> {None: emit("none")}
 
     strict_route = alias("router", route({"vip": emit("VIP")}))
     assert strict_route.run("vip") == "VIP"
@@ -374,30 +360,6 @@ async def test_loop_until_max_steps_void_and_nested_repeat_wiring() -> None:
     assert await loop(tick, until=lambda _v: False, max_steps=3).arun() is None
     assert runs == 3
 
-    probed: list[tuple[bool, Any]] = []
-
-    async def probe(ctx: Any) -> str:
-        probed.append((ctx.has_pipe, ctx.pipe))
-        return "probed"
-
-    rt = Runtime(extensions={"probe": probe})
-    assert (
-        await rt.arun(
-            loop(tick, until=lambda _v: True, max_steps=3)
-            >> extension("probe", "early")
-        )
-        == "probed"
-    )
-    assert probed[-1] == (False, None)
-    assert (
-        await rt.arun(
-            loop(tick, until=lambda _v: False, max_steps=2)
-            >> extension("probe", "full")
-        )
-        == "probed"
-    )
-    assert probed[-1] == (False, None)
-
 
 def test_lexical_out_scoping_reuse_ambiguity_and_void_rejections() -> None:
     @node
@@ -455,11 +417,6 @@ def test_lexical_out_scoping_reuse_ambiguity_and_void_rejections() -> None:
     ):
         with pytest.raises(FlowDefinitionError, match="discard_output node"):
             _ = bad_void_expr.output
-
-    with pytest.raises(FlowDefinitionError, match="pipe_out='empty'"):
-        _ = extension("k", "e", pipe_out="empty").output
-    with pytest.raises(FlowDefinitionError, match="pipe_out='empty'"):
-        _ = alias("ne", extension("k", "e", pipe_out="empty")).output
 
     for empty_named in (
         alias("empty_seq", add_one >> void_fn),
@@ -521,30 +478,19 @@ def test_bind_rejects_nested_output_ref_and_error_in_containers() -> None:
     assert isinstance(consume(val=cyclic), Flow)
 
 
-def test_void_node_and_empty_ext_produce_empty_pipe() -> None:
+def test_void_node_produces_empty_pipe() -> None:
     @node(discard_output=True)
     def void_branch() -> str:
         return "ignored"
 
-    probed: list[tuple[bool, Any]] = []
+    @node
+    def optional_arg(x: str = "default") -> str:
+        return x
 
-    async def probe(ctx: Any) -> str:
-        probed.append((ctx.has_pipe, ctx.pipe))
-        return "ok"
-
-    async def empty_ext(_ctx: Any) -> str:
-        return "ignored"
-
-    rt = Runtime(extensions={"probe": probe, "empty": empty_ext})
+    rt = Runtime()
     assert rt.run(void_branch) is None
     assert rt.run(safe(void_branch)).unwrap() is None
-    assert rt.run(void_branch >> extension("probe", "p1")) == "ok"
-    assert probed[-1] == (False, None)
-    assert (
-        rt.run(extension("empty", "e1", pipe_out="empty") >> extension("probe", "p2"))
-        == "ok"
-    )
-    assert probed[-1] == (False, None)
+    assert rt.run(void_branch >> optional_arg) == "default"
 
 
 def test_maybe_empty_pipe_propagation_across_route_catch_and_loop() -> None:
@@ -1052,12 +998,6 @@ def test_compiler_static_wiring_guards_and_compiled_metadata() -> None:
     assert loop(one_arg | {ValueError: one_arg}, max_steps=2).compile()
     assert loop(safe(one_arg) >> zero_arg, max_steps=2).compile()
     assert loop(alias("alias", one_arg), max_steps=2).compile()
-    assert loop(extension("k", "e", children=[one_arg]), max_steps=2).compile()
-    assert loop(
-        extension("k", "e", children=[zero_arg], child_pipe="empty"), max_steps=2
-    ).compile()
-    with pytest.raises(FlowDefinitionError, match=r"extension\(\)"):
-        extension("k", "e", children=[one_arg])(1).compile()
     with pytest.raises(FlowDefinitionError, match=r"each\(\) requires"):
         loop([one_arg, ...] >> void_step, max_steps=2).compile()
 
@@ -1162,7 +1102,6 @@ async def test_flow_run_with_result_helpers_and_compiled_cache_serialization() -
                 args=(7,),
                 run_id="r-sync",
                 metadata={"env": "staging"},
-                flow_timeout=5.0,
             )
 
     assert await anyio.to_thread.run_sync(_sync_run_with) == {
@@ -1176,7 +1115,6 @@ async def test_flow_run_with_result_helpers_and_compiled_cache_serialization() -
             args=(8,),
             run_id="r-async",
             metadata={"env": "prod"},
-            flow_timeout=5.0,
         )
     assert async_out == {
         "x": 8,
@@ -1197,7 +1135,7 @@ async def test_flow_run_with_result_helpers_and_compiled_cache_serialization() -
         ok_val.unwrap_error()
 
 
-def test_compact_flow_repr_all_11_nodes_and_broken_repr_bound_arg() -> None:
+def test_compact_flow_repr_all_10_nodes_and_broken_repr_bound_arg() -> None:
     @node
     def a(x: int) -> int:
         return x
@@ -1240,7 +1178,6 @@ def test_compact_flow_repr_all_11_nodes_and_broken_repr_bound_arg() -> None:
         == "Flow(loop(a, until=..., max_steps=5))"
     )
     assert repr(alias("s", a)) == "Flow(alias('s', a))"
-    assert repr(extension("hitl", "wait")) == "Flow(extension('hitl', 'wait'))"
 
 
 def test_newcomer_plain_callable_and_output_ref_error_messages() -> None:
@@ -1269,13 +1206,6 @@ def test_newcomer_plain_callable_and_output_ref_error_messages() -> None:
     ):
         (ok_node >> consumer(ref=ext.output)).compile()
 
-    ext_out = extension("k", "c1")
-    with pytest.raises(
-        FlowDefinitionError,
-        match=r"extension k:'c1' at '/s0/\$kw\[ref\]': node has not run yet",
-    ):
-        (consumer(ref=ext_out.output) >> ext_out).compile()
-
     bound_target = ok_node(1)
     with pytest.raises(
         FlowDefinitionError,
@@ -1290,7 +1220,7 @@ def test_newcomer_plain_callable_and_output_ref_error_messages() -> None:
         (ok_node >> ok_node >> consumer(ref=ok_node.output)).compile()
 
 
-def test_route_isolates_exploding_repr_in_errors_and_flow_repr() -> None:
+def test_route_isolates_exploding_repr_in_errors() -> None:
     class _BadRepr:
         def __repr__(self) -> str:
             raise RuntimeError("repr exploded")
@@ -1299,17 +1229,9 @@ def test_route_isolates_exploding_repr_in_errors_and_flow_repr() -> None:
     def emit(label: str) -> str:
         return label
 
-    bad_branch_key = _BadRepr()
-    bad_input_key = _BadRepr()
-
-    flow_with_bad_key = route({bad_branch_key: emit("A")})
-    rendered = repr(flow_with_bad_key)
-    assert "<_BadRepr repr failed>" in rendered
-    assert flow_with_bad_key.compile()
+    with pytest.raises(FlowDefinitionError, match="str, int, bool, or Enum"):
+        route({_BadRepr(): emit("A")})
 
     with pytest.raises(RoutingError, match=r"<_BadRepr repr failed>") as err_info:
-        Runtime().run(route({"a": emit("A")}), bad_input_key)
+        Runtime().run(route({"a": emit("A")}), _BadRepr())
     assert err_info.value.node_path == "/$route"
-
-    with pytest.raises(RoutingError, match=r"<_BadRepr repr failed>"):
-        Runtime().run(flow_with_bad_key, "other")

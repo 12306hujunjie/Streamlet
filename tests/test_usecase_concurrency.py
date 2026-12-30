@@ -27,7 +27,6 @@ from streamlet import (
 )
 from streamlet.exceptions import (
     FlowControlSignal,
-    FlowTimeoutError,
     InputValidationError,
     NodeTimeoutError,
     RetryExhaustedError,
@@ -238,7 +237,7 @@ async def test_parallel_exception_group_merging_and_single_branch_cause() -> Non
     assert safe_single.error.cause.matches(KeyError)
 
 
-async def test_parallel_wiring_and_flow_timeout_penetrate_safe_and_catch() -> None:
+async def test_parallel_wiring_errors_penetrate_safe_and_catch() -> None:
     @node
     async def fail_val() -> int:
         raise ValueError("branch-a")
@@ -248,23 +247,13 @@ async def test_parallel_wiring_and_flow_timeout_penetrate_safe_and_catch() -> No
         raise FlowDefinitionError("hard-wire")
 
     @node
-    async def fail_flow_timeout() -> int:
-        raise FlowTimeoutError("hard-timeout")
-
-    @node
     def make_pair() -> list[str]:
         return ["wire", "val"]
-
-    @node
-    def make_timeout_pair() -> list[str]:
-        return ["timeout", "val"]
 
     @node
     async def map_dispatch(kind: str) -> int:
         if kind == "wire":
             raise FlowDefinitionError("map-wire")
-        if kind == "timeout":
-            raise FlowTimeoutError("map-timeout")
         raise ValueError("map-val")
 
     @node
@@ -274,8 +263,6 @@ async def test_parallel_wiring_and_flow_timeout_penetrate_safe_and_catch() -> No
     for bad_par, expected_cls in (
         (parallel(fail_val, fail_wiring), FlowDefinitionError),
         (parallel(fail_wiring, fail_val), FlowDefinitionError),
-        (parallel(fail_val, fail_flow_timeout), FlowTimeoutError),
-        (parallel(fail_flow_timeout, fail_val), FlowTimeoutError),
     ):
         with pytest.raises(expected_cls):
             await safe(bad_par).arun()
@@ -288,12 +275,6 @@ async def test_parallel_wiring_and_flow_timeout_penetrate_safe_and_catch() -> No
         await safe(make_pair >> [map_dispatch, ...]).arun()
     with pytest.raises(FlowDefinitionError, match="map-wire"):
         await ((make_pair >> [map_dispatch, ...]) | fallback(err=CAUGHT_ERROR)).arun()
-    with pytest.raises(FlowTimeoutError, match="map-timeout"):
-        await safe(make_timeout_pair >> [map_dispatch, ...]).arun()
-    with pytest.raises(FlowTimeoutError, match="map-timeout"):
-        await (
-            (make_timeout_pair >> [map_dispatch, ...]) | fallback(err=CAUGHT_ERROR)
-        ).arun()
 
 
 async def test_parallel_fatal_base_exception_user_group_and_branch_cancel() -> None:
@@ -492,11 +473,10 @@ async def test_runtime_immutability_lifo_context_and_serialization() -> None:
     assert rt1.resources["k"] == 1 and rt2.resources["k"] == 10
     assert rt1.concurrency == 2 and rt2.strict_tags is True
     assert rt1.default_executor is not None
-    assert rt1.extensions == EMPTY_MAPPING and rt1.executors == ()
+    assert rt1.executors == ()
     assert rt1.override() is rt1
     assert rt1.override(concurrency=None).concurrency is None
     assert rt1.override(resources=None).resources == EMPTY_MAPPING
-    assert rt1.override(extensions=None).extensions == EMPTY_MAPPING
 
     with pytest.raises(AttributeError):
         rt1.foo = 1  # type: ignore[attr-defined]
@@ -612,8 +592,6 @@ async def test_runtime_and_local_runner_argument_validation() -> None:
         Runtime(executors=[LocalExecutor()])
     with pytest.raises(TypeError, match="frozenset"):
         Runtime(executors=[BadTagExecutor()])  # type: ignore[list-item]
-    with pytest.raises(ValueError, match="Extension kind"):
-        LocalRunner(extensions={" ": lambda ctx: None})  # type: ignore[dict-item]
     with pytest.raises(ValueError, match="concurrency"):
         LocalRunner(concurrency=0)
     with pytest.raises(FlowDefinitionError, match="Expected Flow"):
@@ -633,11 +611,7 @@ async def test_runtime_and_local_runner_argument_validation() -> None:
 
     for bad_map in ([1, 2], [], 123):
         with pytest.raises(TypeError, match="Expected a Mapping"):
-            Runtime(extensions=bad_map)  # type: ignore[arg-type]
-        with pytest.raises(TypeError, match="Expected a Mapping"):
             Runtime(resources=bad_map)  # type: ignore[arg-type]
-        with pytest.raises(TypeError, match="Expected a Mapping"):
-            LocalRunner(extensions=bad_map)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="Expected a Mapping"):
             await rt1.arun_with(add_one, args=(1,), metadata=bad_map)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="Expected a Mapping"):

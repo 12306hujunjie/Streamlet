@@ -11,8 +11,6 @@ import subprocess
 import sys
 import threading
 import weakref
-from dataclasses import dataclass, field
-from decimal import Decimal
 from enum import Enum, Flag, IntEnum
 from pathlib import Path
 from typing import Any
@@ -60,13 +58,12 @@ from streamlet import (
     node,
 )
 from streamlet.compiler import compile_flow, to_static_path
-from streamlet.flow import extension
 from streamlet.nodes import (
+    NODE_TYPES,
     Alias,
     Bound,
     Catch,
     Each,
-    Extension,
     Loop,
     OutputRef,
     Parallel,
@@ -79,8 +76,6 @@ from streamlet.nodes import (
     walk_nodes,
 )
 from streamlet.plugins import (
-    NO_PIPE,
-    ExtensionContext,
     FlowContext,
     NodeCall,
     NodeContext,
@@ -106,7 +101,6 @@ def test_public_nodes_deep_freezing_tuple_normalization_and_walk() -> None:
         is_async=False,
         metadata=raw_meta,
     )
-    ext = Extension(kind="k", name="n", config=raw_meta)
     raw_meta["items"].append(99)
     raw_meta["nested"]["k"].append(99)
     raw_meta["s"].add(99)
@@ -114,9 +108,7 @@ def test_public_nodes_deep_freezing_tuple_normalization_and_walk() -> None:
     assert spec.metadata["nested"]["k"] == (3,)
     assert spec.metadata["s"] == frozenset({4})
     assert spec.metadata["buf"] == b"hi"
-    assert ext.config["items"] == (1, 2)
     assert hash(spec) == hash(copy.deepcopy(spec))
-    assert hash(ext) == hash(copy.deepcopy(ext))
 
     nested_fm = FrozenMap({"a": FrozenMap({"b": {"c": 1}, "items": [1, 2]})})
     fc = FlowContext("r", "f", NodeContext("/@n"), metadata=nested_fm)
@@ -142,31 +134,8 @@ def test_public_nodes_deep_freezing_tuple_normalization_and_walk() -> None:
     route_list.clear()
     assert route_node.branches == ((1, leaf), (2, leaf))
 
-    ext_list = [leaf]
-    ext_with_children = Extension(kind="k", name="n", children=ext_list)  # type: ignore[arg-type]
-    ext_list.clear()
-    assert len(ext_with_children.children) == 1
-
     call = NodeCall("r", "f", "/@m", spec, args=[1, 2])  # type: ignore[arg-type]
     assert call.args == (1, 2) and isinstance(call.args, tuple)
-
-    async def _dummy_eval(index: int, pipe_override: Any = NO_PIPE) -> Any:
-        return index
-
-    ext_ctx = ExtensionContext(
-        node=Extension("k", "n"),
-        node_path="/x[k:n]",
-        run_id="r",
-        flow_name="f",
-        pipe=None,
-        has_pipe=False,
-        entry_args=[3, 4],  # type: ignore[arg-type]
-        entry_kwargs={},
-        metadata={},
-        resources={},
-        eval_child=_dummy_eval,
-    )
-    assert ext_ctx.entry_args == (3, 4) and isinstance(ext_ctx.entry_args, tuple)
 
     full_flow = Sequence(
         (
@@ -177,9 +146,9 @@ def test_public_nodes_deep_freezing_tuple_normalization_and_walk() -> None:
             Catch(primary=leaf, handlers=(((ValueError,), leaf),), default=leaf),
             Safe(leaf),
             Loop(body=leaf, max_steps=2),
-            Extension("k", "e", children=(leaf,)),
         )
     )
+    assert len(NODE_TYPES) == 10
     assert len(list(walk_nodes(full_flow))) >= 15
 
 
@@ -216,8 +185,6 @@ def test_public_nodes_and_plugins_construction_boundary_guards() -> None:
         with pytest.raises(TypeError, match="Expected a Mapping"):
             NodeSpec(id="m", name="m", fn=lambda: 1, is_async=False, metadata=bad_map)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="Expected a Mapping"):
-            extension("k", "n", config=bad_map)  # type: ignore[arg-type]
-        with pytest.raises(TypeError, match="Expected a Mapping"):
             FlowContext("r", "f", NodeContext("/@n"), metadata=bad_map)  # type: ignore[arg-type]
 
     with pytest.raises(FlowDefinitionError):
@@ -238,16 +205,6 @@ def test_public_nodes_and_plugins_construction_boundary_guards() -> None:
         Alias(alias=" ", target=leaf)
     with pytest.raises(FlowDefinitionError):
         Alias(alias=123, target=leaf)  # type: ignore[arg-type]
-    with pytest.raises(FlowDefinitionError):
-        Extension(kind=" ", name="x")
-    with pytest.raises(FlowDefinitionError):
-        Extension(kind=123, name="x")  # type: ignore[arg-type]
-    with pytest.raises(FlowDefinitionError):
-        Extension(kind="k", name=" ")
-    with pytest.raises(FlowDefinitionError):
-        Extension(kind="k", name="n", pipe_out="bad")  # type: ignore[arg-type]
-    with pytest.raises(FlowDefinitionError):
-        Extension(kind="k", name="n", child_pipe="bad")  # type: ignore[arg-type]
     with pytest.raises(FlowDefinitionError, match=r"wrap with alias\('name', flow\)"):
         OutputRef(Sequence((leaf, leaf)))
     with pytest.raises(FlowDefinitionError) as comp_exc:
@@ -272,18 +229,11 @@ def test_node_path_bijection_and_static_path_normalization() -> None:
     parsed = parse_node_path(rendered)
     assert parsed == ("s1", "@my%20node%2Fv1%20100%25")
     assert format_node_path(parsed) == rendered
-    assert to_static_path(
-        ("e²", "i٣", "c0#²", "c²#1", "c0#bad", "cx#2", "e12", "i3", "c0#2")
-    ) == (
+    assert to_static_path(("e²", "i٣", "e12", "i3")) == (
         "e²",
         "i٣",
-        "c0#²",
-        "c²#1",
-        "c0#bad",
-        "cx#2",
         "e*",
         "i*",
-        "c0",
     )
     with pytest.raises(FlowDefinitionError):
         format_node_path(("bad/seg",))
@@ -299,19 +249,10 @@ def test_node_path_bijection_and_static_path_normalization() -> None:
         parse_node_path(123)  # type: ignore[arg-type]
 
 
-def test_public_route_nan_guards_and_rich_key_hashing_and_formatting() -> None:
-    @dataclass(frozen=True)
-    class Box:
-        val: Any
-        note: str = field(default="x", compare=False)
-
-    @dataclass(frozen=True)
-    class TagKey:
-        tags: frozenset[str]
-        meta: FrozenMap[str, int]
-
+def test_public_route_scalar_keys_validation_hashing_and_dispatch() -> None:
     class Color(Enum):
         RED = "red"
+        BLUE = "blue"
 
     class Code(IntEnum):
         OK = 200
@@ -321,88 +262,6 @@ def test_public_route_nan_guards_and_rich_key_hashing_and_formatting() -> None:
         W = 2
 
     @node
-    def leaf(label: str = "ok") -> str:
-        return label
-
-    for bad_key in (
-        float("nan"),
-        (1, float("nan")),
-        (1, ("deep", (float("nan"),))),
-        Decimal("NaN"),
-        Decimal("sNaN"),
-        (1, Decimal("NaN")),
-        complex(float("nan"), 0.0),
-        complex(0.0, float("nan")),
-        (1, complex(0.0, float("nan"))),
-        frozenset({float("nan")}),
-        {float("nan")},
-        [1, float("nan")],
-        FrozenMap({"x": float("nan")}),
-        FrozenMap({float("nan"): 1}),
-        {"x": [float("nan")]},
-        Box(float("nan")),
-    ):
-        with pytest.raises(FlowDefinitionError, match="NaN"):
-            Route(branches=((bad_key, leaf),))
-
-    def sample_fn() -> int:
-        return 1
-
-    class Holder:
-        def method(self) -> int:
-            return 2
-
-    dc_key = TagKey(tags=frozenset({"b", "a"}), meta=FrozenMap({"y": 2, "x": 1}))
-    rich_route = Route(
-        branches=(
-            (Decimal("1.5"), leaf),
-            (complex(1.0, 2.0), leaf),
-            (float("inf"), leaf),
-            (None, leaf),
-            (b"\x01\x02", leaf),
-            ((), leaf),
-            ((1,), leaf),
-            ([], leaf),
-            (frozenset(), leaf),
-            (set(), leaf),
-            ({1, 2}, leaf),
-            ({"b": 2, "a": 1}, leaf),
-            (Color.RED, leaf),
-            (Code.OK, leaf),
-            (Perm.R | Perm.W, leaf),
-            (dc_key, leaf),
-            (sample_fn, leaf),
-            (Holder().method, leaf),
-            (Holder, leaf),
-        )
-    )
-    assert structure_hash(rich_route) == structure_hash(rich_route)
-
-    miss_route: Route[str] = Route(branches=(("only", leaf),))
-    for miss_key, expected_snippet in (
-        (Color.RED, "Color.RED"),
-        (sample_fn, "sample_fn"),
-        (frozenset(), "frozenset()"),
-        (set(), "set()"),
-        (dc_key, "TagKey(tags=frozenset({'a', 'b'}), meta=Map({'x': 1, 'y': 2}))"),
-    ):
-        with pytest.raises(RoutingError) as err:
-            Runtime().run(miss_route, miss_key)
-        assert expected_snippet in str(err.value)
-        assert "0x" not in str(err.value)
-
-
-def test_public_route_compound_bool_int_equality_and_dispatch() -> None:
-    @dataclass(frozen=True)
-    class Box:
-        val: Any
-        note: str = field(default="x", compare=False)
-
-    @dataclass(frozen=True)
-    class OtherBox:
-        val: Any
-
-    @node
     def identity(k: Any) -> Any:
         return k
 
@@ -410,61 +269,61 @@ def test_public_route_compound_bool_int_equality_and_dispatch() -> None:
     def leaf(label: str = "ok") -> str:
         return label
 
-    assert Route(branches=((True, leaf),)) != Route(branches=((1, leaf),))
-    assert (Route(branches=((True, leaf),)) == "not-a-route") is False
-    assert Route(branches=(((True, "a"), leaf),)) != Route(branches=(((1, "a"), leaf),))
-    assert Route(branches=((frozenset({True}), leaf),)) != Route(
-        branches=((frozenset({1}), leaf),)
+    # Reject unsupported route key types (None, float/NaN, containers, custom objects)
+    for bad_key in (
+        None,
+        1.5,
+        float("nan"),
+        [1, 2],
+        {"a": 1},
+        (1, 2),
+        frozenset({"a"}),
+        object(),
+    ):
+        with pytest.raises(FlowDefinitionError, match="str, int, bool, or Enum"):
+            Route(branches=((bad_key, leaf),))  # type: ignore[arg-type]
+
+    # Reject duplicate route keys
+    with pytest.raises(FlowDefinitionError, match="Duplicate route key"):
+        Route(branches=(("dup", leaf("a")), ("dup", leaf("b"))))
+
+    # Valid str, int, bool, Enum/IntEnum/Flag keys hash, pickle, and dispatch cleanly
+    rich_route = Route(
+        branches=(
+            ("vip", leaf("vip")),
+            (42, leaf("num")),
+            (False, leaf("no")),
+            (Color.RED, leaf("red")),
+            (Code.OK, leaf("ok200")),
+            (Perm.R | Perm.W, leaf("rw")),
+        ),
+        default=leaf("fallback"),
     )
-    assert Route(branches=((frozenset({1}), leaf),)) != Route(
-        branches=((frozenset({1, 2}), leaf),)
+    assert structure_hash(rich_route) == structure_hash(rich_route)
+    assert hash(rich_route) == hash(copy.deepcopy(rich_route))
+    picklable_route = Route(
+        branches=(("vip", wf.double_value), (42, wf.double_value)),
+        default=wf.double_value,
     )
-    assert Route(branches=((FrozenMap({"a": True}), leaf),)) != Route(
-        branches=((FrozenMap({"a": 1}), leaf),)
-    )
-    assert Route(branches=((FrozenMap({"a": 1}), leaf),)) != Route(
-        branches=((FrozenMap({"a": 1, "b": 2}), leaf),)
-    )
-    assert Route(branches=(([True, 1], leaf),)) != Route(branches=(([1, 1], leaf),))
-    assert Route(branches=(([True, 1], leaf),)) != Route(branches=(((True, 1), leaf),))
-    assert Route(branches=((Box(True, note="a"), leaf),)) == Route(
-        branches=((Box(True, note="b"), leaf),)
-    )
-    assert Route(branches=((Box(True), leaf),)) != Route(branches=((Box(1), leaf),))
-    assert Route(branches=((Box(True), leaf),)) != Route(
-        branches=((OtherBox(True), leaf),)
-    )
+    assert pickle.loads(pickle.dumps(picklable_route)) == picklable_route
+    assert "Color.RED" in repr(rich_route)
 
     rt = Runtime()
-    r_set = Sequence(
-        (
-            identity,
-            Route(
-                branches=(
-                    (frozenset({True}), leaf("bool-set")),
-                    (frozenset({1}), leaf("int-set")),
-                )
-            ),
-        )
-    )
-    assert rt.run(r_set, frozenset({True})) == "bool-set"
-    assert rt.run(r_set, frozenset({1})) == "int-set"
-    assert rt.run(r_set, {True}) == "bool-set"
+    flow = identity >> rich_route
+    assert rt.run(flow, "vip") == "vip"
+    assert rt.run(flow, 42) == "num"
+    assert rt.run(flow, False) == "no"
+    assert rt.run(flow, Color.RED) == "red"
+    assert rt.run(flow, Code.OK) == "ok200"
+    assert rt.run(flow, Perm.R | Perm.W) == "rw"
+    assert rt.run(flow, "other") == "fallback"
+    assert rt.run(flow, {"unhashable": 1}) == "fallback"
 
-    r_map = Sequence(
-        (
-            identity,
-            Route(
-                branches=(
-                    (FrozenMap({"a": True}), leaf("bool-map")),
-                    (FrozenMap({"a": 1}), leaf("int-map")),
-                )
-            ),
-        )
-    )
-    assert rt.run(r_map, FrozenMap({"a": True})) == "bool-map"
-    assert rt.run(r_map, FrozenMap({"a": 1})) == "int-map"
-    assert rt.run(r_map, {"a": True}) == "bool-map"
+    strict_route: Route[str] = Route(branches=(("only", leaf),))
+    with pytest.raises(RoutingError, match="Color.BLUE"):
+        rt.run(identity >> strict_route, Color.BLUE)
+    with pytest.raises(RoutingError, match="available keys: 'only'"):
+        rt.run(identity >> strict_route, [1, 2])
 
 
 def test_top_level_exports_exact_20() -> None:
@@ -499,10 +358,11 @@ def test_top_level_exports_exact_20() -> None:
 
 
 def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
-    assert len(exceptions_mod.__all__) == 10
+    assert len(exceptions_mod.__all__) == 9
     assert len(spec_mod.__all__) == 6
     assert len(nodes_mod.__all__) == 35
-    assert len(flow_mod.__all__) == 10
+    assert len(nodes_mod.NODE_TYPES) == 10
+    assert len(flow_mod.__all__) == 9
     assert len(compiler_mod.__all__) == 5
     assert serializers_mod.__all__ == [
         "CloudPickleSerializer",
@@ -524,9 +384,10 @@ def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
     assert storage_mod.__all__ == ["MemoryStore", "StateStore"]
     assert storage_protocol_mod.__all__ == ["StateStore"]
     assert storage_memory_mod.__all__ == ["MemoryStore"]
-    assert len(plugins_mod.__all__) == 27
+    assert len(plugins_mod.__all__) == 24
     assert "FlowRunner" not in plugins_mod.__all__
-    assert len(plugins_protocols_mod.__all__) == 7
+    assert "ExtensionHandler" not in plugins_mod.__all__
+    assert len(plugins_protocols_mod.__all__) == 4
     assert len(plugins_validation_mod.__all__) == 4
     assert plugins_timeout_mod.__all__ == ["TimeoutMiddleware"]
     assert plugins_retry_mod.__all__ == ["RetryMiddleware"]
@@ -545,7 +406,6 @@ def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
     assert not hasattr(runners_mod, "toggle_validation_middleware")
     assert "freeze_mapping" not in nodes_mod.__all__
     assert "EMPTY_MAPPING" in plugins_mod.__all__
-    assert "ChildEvaluator" in plugins_mod.__all__
     assert "_seen" not in inspect.signature(ErrorRecord.from_exception).parameters
 
     expected_rt_kw = [
@@ -556,7 +416,6 @@ def test_public_api_purity_node_call_helpers_and_flow_guard() -> None:
         "executors",
         "default_executor",
         "strict_tags",
-        "extensions",
     ]
     assert list(inspect.signature(Runtime.__init__).parameters)[2:] == expected_rt_kw
     assert list(inspect.signature(Runtime.override).parameters)[2:] == expected_rt_kw
@@ -762,12 +621,11 @@ def _inspect_module_purity(py_file: Path, mod: str, actual_mods: set[str]) -> se
     return deps
 
 
-def test_architecture_34_file_dag_layers_dip_and_purity() -> None:
+def test_architecture_33_file_dag_layers_dip_and_purity() -> None:
     pkg_dir = Path(__file__).resolve().parents[1] / "src" / "streamlet"
     py_files = sorted(pkg_dir.rglob("*.py"))
     layers: dict[str, tuple[int, int]] = {
         "streamlet.exceptions": (0, 0),
-        "streamlet._route_key": (0, 0),
         "streamlet._helpers": (1, 0),
         "streamlet._node_path": (1, 1),
         "streamlet.spec": (1, 2),
@@ -803,7 +661,7 @@ def test_architecture_34_file_dag_layers_dip_and_purity() -> None:
     }
     actual_mods = {_dotted_module_name(pkg_dir, p) for p in py_files}
     assert actual_mods == set(layers)
-    assert len(py_files) == 34
+    assert len(py_files) == 33
     assert (pkg_dir / "py.typed").is_file()
 
     deps_by_mod: dict[str, set[str]] = {}
@@ -832,10 +690,10 @@ def test_architecture_34_file_dag_layers_dip_and_purity() -> None:
     assert "streamlet.storage" in deps_by_mod["streamlet.plugins.checkpoint"]
 
 
-def test_all_34_modules_cold_import_cleanly() -> None:
+def test_all_33_modules_cold_import_cleanly() -> None:
     pkg_dir = Path(__file__).resolve().parents[1] / "src" / "streamlet"
     mods = sorted(_dotted_module_name(pkg_dir, p) for p in pkg_dir.rglob("*.py"))
-    assert len(mods) == 34
+    assert len(mods) == 33
     for mod in mods:
         proc = subprocess.run(
             [sys.executable, "-W", "error", "-c", f"import {mod}"],

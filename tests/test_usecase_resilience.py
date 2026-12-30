@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import gc
 import logging
 import math
 import pickle
@@ -38,7 +36,6 @@ from streamlet import (
 )
 from streamlet.exceptions import (
     FlowControlSignal,
-    FlowTimeoutError,
     InputValidationError,
     NodeTimeoutError,
     OutputValidationError,
@@ -46,15 +43,11 @@ from streamlet.exceptions import (
     RoutingError,
     UnexpectedAwaitableError,
 )
-from streamlet.flow import extension
 from streamlet.plugins import (
-    ExtensionContext,
     LoggingMiddleware,
     NextCall,
     NodeCall,
     NodeContext,
-    RetryMiddleware,
-    TimeoutMiddleware,
     dumps,
     loads,
 )
@@ -73,8 +66,6 @@ def test_exception_hierarchy_and_retryable_defaults() -> None:
     assert isinstance(RoutingError("rt"), StreamletError)
     assert NodeTimeoutError("t", timeout_seconds=1.5).retryable is True
     assert isinstance(NodeTimeoutError("t"), TimeoutError)
-    assert FlowTimeoutError("ft", timeout_seconds=5.0).retryable is False
-    assert isinstance(FlowTimeoutError("ft"), TimeoutError)
     assert RetryExhaustedError("r").retryable is False
     assert UnexpectedAwaitableError("s").retryable is False
     assert isinstance(UnexpectedAwaitableError("s"), TypeError)
@@ -327,13 +318,11 @@ def test_passthrough_errors_and_routing_map_isolation() -> None:
         rt.run(safe(raise_wiring))
     with pytest.raises(FlowDefinitionError, match="hard wire"):
         rt.run(raise_wiring | ok_vip)
-    with pytest.raises(FlowDefinitionError, match="ExtensionHandler"):
-        rt.run(safe(extension("unregistered", "x")))
 
     class SubDefinitionError(FlowDefinitionError):
         pass
 
-    for bad_exc in (FlowDefinitionError, FlowTimeoutError, SubDefinitionError):
+    for bad_exc in (FlowDefinitionError, SubDefinitionError):
         with pytest.raises(FlowDefinitionError, match="uncatchable"):
             _ = inc | {bad_exc: inc}
         with pytest.raises(FlowDefinitionError, match="uncatchable"):
@@ -397,7 +386,6 @@ def test_retry_policy_validation_should_retry_and_delay() -> None:
     for hard_err in (
         FlowDefinitionError("w"),
         InputValidationError("i"),
-        FlowTimeoutError("ft"),
         RetryExhaustedError("r"),
         UnexpectedAwaitableError("s"),
     ):
@@ -457,14 +445,6 @@ async def test_retry_budgets_backoff_and_single_attempt_passthrough() -> None:
     with pytest.raises(RetryExhaustedError, match="max_total_seconds"):
         await Runtime().arun(slow_backoff)
 
-    @node(retry=RetryPolicy(max_attempts=5, delay_seconds=1.0))
-    def long_backoff() -> int:
-        raise RuntimeError("boom")
-
-    with pytest.raises(FlowTimeoutError) as ft_backoff:
-        await Runtime().arun_with(long_backoff, flow_timeout=0.05)
-    assert ft_backoff.value.timeout_seconds == 0.05
-
     @node(retry=RetryPolicy(max_attempts=1, delay_seconds=0.0))
     def single_attempt_fail() -> int:
         raise ValueError("direct-err")
@@ -485,17 +465,8 @@ async def test_retry_budgets_backoff_and_single_attempt_passthrough() -> None:
     assert await Runtime().arun(recover_after_backoff) == 99
     assert backoff_tries == 2
 
-    @node(timeout=0.01, retry=RetryPolicy(max_attempts=20, delay_seconds=0.0))
-    async def retry_past_flow_deadline() -> int:
-        await asyncio.sleep(0.03)
-        return 1
 
-    with pytest.raises(FlowTimeoutError) as ft_reclamp:
-        await Runtime().arun_with(retry_past_flow_deadline, flow_timeout=0.05)
-    assert ft_reclamp.value.timeout_seconds == 0.05
-
-
-async def test_timeout_attribution_node_vs_flow_and_middleware_override() -> None:
+async def test_timeout_attribution_node_and_middleware_override() -> None:
     seen_timeouts: list[float | None] = []
     attempts = 0
 
@@ -521,7 +492,7 @@ async def test_timeout_attribution_node_vs_flow_and_middleware_override() -> Non
             before_retry=[CapTimeoutMW()], per_attempt=[InspectMW()]
         )
     )
-    assert await rt_cap.arun_with(fail_twice, flow_timeout=5.0) == 77
+    assert await rt_cap.arun(fail_twice) == 77
     assert len(seen_timeouts) == 3
     assert all(t is not None and t <= 0.2 for t in seen_timeouts)
 
@@ -531,23 +502,9 @@ async def test_timeout_attribution_node_vs_flow_and_middleware_override() -> Non
         return 1
 
     with pytest.raises(NodeTimeoutError) as nt_exc:
-        await Runtime().arun_with(short_node, flow_timeout=5.0)
+        await Runtime().arun(short_node)
     assert nt_exc.value.timeout_seconds == 0.02
     assert nt_exc.value.node_name == "short_node"
-
-    flow_attempts = 0
-
-    @node(timeout=1.0, retry=RetryPolicy(max_attempts=3, delay_seconds=0.0))
-    async def long_retryable() -> str:
-        nonlocal flow_attempts
-        flow_attempts += 1
-        await anyio.sleep(1.0)
-        return "never"
-
-    with pytest.raises(FlowTimeoutError) as ft_exc:
-        await Runtime().arun_with(safe(long_retryable), flow_timeout=0.03)
-    assert ft_exc.value.timeout_seconds == 0.03
-    assert flow_attempts == 1
 
     class ShortInjectMW:
         async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
@@ -559,40 +516,22 @@ async def test_timeout_attribution_node_vs_flow_and_middleware_override() -> Non
         return "done"
 
     rt_inject = Runtime(middlewares=default_middlewares(before_retry=[ShortInjectMW()]))
-    injected_safe = await rt_inject.arun_with(safe(unconfigured_slow), flow_timeout=5.0)
+    injected_safe = await rt_inject.arun(safe(unconfigured_slow))
     assert not injected_safe.ok and injected_safe.error is not None
     assert injected_safe.error.matches(NodeTimeoutError)
-    assert not injected_safe.error.matches(FlowTimeoutError)
     assert injected_safe.error.node_name == "unconfigured_slow"
 
 
-async def test_business_timeout_swallowed_cancel_and_pre_expired_flow_budget() -> None:
+async def test_business_timeout_and_swallowed_cancel() -> None:
     @node(timeout=2.0)
     async def biz_timeout() -> int:
         raise TimeoutError("upstream socket")
 
     with pytest.raises(TimeoutError, match="upstream socket") as biz_exc:
-        await Runtime().arun_with(biz_timeout, flow_timeout=5.0)
-    assert not isinstance(biz_exc.value, (NodeTimeoutError, FlowTimeoutError))
+        await Runtime().arun(biz_timeout)
+    assert not isinstance(biz_exc.value, NodeTimeoutError)
 
-    # Non-yielding step overruns flow_timeout; next step detects expired budget
-    @node
-    async def overrun_budget() -> int:
-        deadline = time.monotonic() + 0.035
-        while time.monotonic() < deadline:
-            pass
-        return 1
-
-    @node
-    async def step_b(x: int) -> int:
-        return x + 1
-
-    with pytest.raises(FlowTimeoutError, match=r"^Flow .* exceeded") as pre_expired:
-        await Runtime().arun_with(overrun_budget >> step_b, flow_timeout=0.015)
-    assert pre_expired.value.node_name == "step_b"
-    assert pre_expired.value.timeout_seconds == 0.015
-
-    # Inner node swallowing CancelledError still raises Node/FlowTimeoutError
+    # Inner node swallowing CancelledError still raises NodeTimeoutError
     @node(timeout=0.03)
     async def swallow_cancel_node() -> str:
         try:
@@ -601,20 +540,8 @@ async def test_business_timeout_swallowed_cancel_and_pre_expired_flow_budget() -
             return "swallowed"
         return "done"
 
-    @node
-    async def swallow_cancel_flow() -> str:
-        try:
-            await asyncio.sleep(1.0)
-        except asyncio.CancelledError:
-            return "swallowed"
-        return "done"
-
     with pytest.raises(NodeTimeoutError):
         await Runtime().arun(swallow_cancel_node)
-    with pytest.raises(FlowTimeoutError):
-        await Runtime().arun_with(swallow_cancel_flow, flow_timeout=0.03)
-    with pytest.raises(FlowTimeoutError):
-        await Runtime(middlewares=()).arun_with(swallow_cancel_flow, flow_timeout=0.03)
 
 
 async def test_outer_cancel_with_shielded_cleanup_penetrates_timeouts() -> None:
@@ -648,10 +575,6 @@ async def test_outer_cancel_with_shielded_cleanup_penetrates_timeouts() -> None:
         await rt.arun(shielded_node)
     assert outer_node.cancelled_caught is True
 
-    with anyio.move_on_after(0.02) as outer_flow:
-        await rt.arun_with(shielded_node, flow_timeout=0.015)
-    assert outer_flow.cancelled_caught is True
-
     safe_res: Any = "unset"
     with anyio.move_on_after(0.02) as outer_safe:
         safe_res = await rt.arun(safe(shielded_node))
@@ -662,7 +585,7 @@ async def test_outer_cancel_with_shielded_cleanup_penetrates_timeouts() -> None:
         await rt.arun(shielded_retry_node)
     assert outer_retry.cancelled_caught is True
     assert retry_attempts == 1
-    assert cleanup_completed == 3
+    assert cleanup_completed == 2
 
 
 async def test_cancellation_symmetry_across_scopes_and_shielded_cleanup() -> None:
@@ -713,9 +636,7 @@ async def test_cancellation_symmetry_across_scopes_and_shielded_cleanup() -> Non
     assert cleanup_seen == [False]
 
 
-async def test_cancel_event_isolation_par_fail_fast_and_flow_timeout_sync_node() -> (
-    None
-):
+async def test_cancel_event_isolation_and_sync_node_cancel() -> None:
     external_cancel = threading.Event()
     attempts = 0
     seen_cancelled: list[bool] = []
@@ -775,10 +696,10 @@ async def test_cancel_event_isolation_par_fail_fast_and_flow_timeout_sync_node()
     post_err_cancel.set()
     assert err_ctx_holder[0].node.is_cancelled() is False
 
-    # Blocking sync node sees flow_timeout cancel even with middlewares=()
+    # Blocking sync node sees NodeTimeoutError cancel
     cancelled_seen = threading.Event()
 
-    @node
+    @node(timeout=0.05)
     def blocking_sync() -> int:
         ctx = current_context()
         for _ in range(100):
@@ -788,12 +709,12 @@ async def test_cancel_event_isolation_par_fail_fast_and_flow_timeout_sync_node()
             time.sleep(0.01)
         return 0
 
-    with pytest.raises(FlowTimeoutError):
-        await Runtime(middlewares=()).arun_with(blocking_sync, flow_timeout=0.05)
+    with pytest.raises(NodeTimeoutError):
+        await Runtime().arun(blocking_sync)
     assert cancelled_seen.wait(timeout=1.0)
 
 
-async def test_siblings_is_cancelled_on_par_fail_fast_and_flow_timeout() -> None:
+async def test_siblings_is_cancelled_on_par_fail_fast_and_outer_cancel() -> None:
     saved_ctxs: list[Any] = []
 
     @node(timeout=2.0)
@@ -883,8 +804,9 @@ async def test_siblings_is_cancelled_on_par_fail_fast_and_flow_timeout() -> None
             raise
         return 0
 
-    with pytest.raises(FlowTimeoutError):
-        await Runtime().arun_with(slow_no_timeout, flow_timeout=0.03)
+    with pytest.raises(TimeoutError):
+        with anyio.fail_after(0.03):
+            await Runtime().arun(slow_no_timeout)
     assert ft_in_except == [True]
     assert ft_ctx_holder[0].node.is_cancelled() is True
 
@@ -974,23 +896,6 @@ async def test_shielded_cleanup_flow_succeeds_under_timeout_and_par_cancel() -> 
         await rt.arun(timed_with_cleanup)
     assert node_to_results == [("cleaned:node_timeout:done", True, True)]
 
-    flow_to_results: list[tuple[str, bool]] = []
-
-    @node
-    async def flow_timed_with_cleanup() -> str:
-        ctx = current_context()
-        try:
-            await anyio.sleep(5.0)
-            return "never"
-        finally:
-            with anyio.CancelScope(shield=True):
-                res = await rt.arun(cleanup_flow, "flow_timeout")
-            flow_to_results.append((res, ctx.node.is_cancelled()))
-
-    with pytest.raises(FlowTimeoutError):
-        await rt.arun_with(flow_timed_with_cleanup, flow_timeout=0.02)
-    assert flow_to_results == [("cleaned:flow_timeout:done", True)]
-
     par_started = asyncio.Event()
     par_results: list[tuple[str, bool]] = []
 
@@ -1017,8 +922,6 @@ async def test_shielded_cleanup_flow_succeeds_under_timeout_and_par_cancel() -> 
     assert cleanup_records == [
         ("node_timeout:a", False),
         ("cleaned:node_timeout", False),
-        ("flow_timeout:a", False),
-        ("cleaned:flow_timeout", False),
         ("par_fail_fast:a", False),
         ("cleaned:par_fail_fast", False),
     ]
@@ -1064,211 +967,19 @@ async def test_unshielded_nested_arun_and_dynamic_subflow_inherit_cancellation()
     async def spawn_sub() -> Any:
         return slow_sub_leaf
 
-    with pytest.raises(FlowTimeoutError):
-        await rt.arun_with(spawn_sub, flow_timeout=0.06)
+    with pytest.raises(TimeoutError):
+        with anyio.fail_after(0.06):
+            await rt.arun(spawn_sub)
     assert sub_cancelled == [True]
 
 
-async def test_flow_timeout_during_retry_backoff_preserves_node_name() -> None:
-    @node(
-        name="retrying_node",
-        retry=RetryPolicy(max_attempts=5, delay_seconds=0.05),
-    )
-    async def overrun_then_fail() -> int:
-        deadline = time.monotonic() + 0.03
-        while time.monotonic() < deadline:
-            pass
-        raise RuntimeError("transient-overrun")
-
-    with pytest.raises(FlowTimeoutError) as ft_overrun:
-        await Runtime().arun_with(overrun_then_fail, flow_timeout=0.015)
-    assert ft_overrun.value.node_name == "retrying_node"
-    assert "during retry backoff" in str(ft_overrun.value)
-    assert isinstance(ft_overrun.value.__cause__, RuntimeError)
-    assert not isinstance(ft_overrun.value.__cause__, FlowTimeoutError)
-
-    @node(
-        name="retrying_node",
-        retry=RetryPolicy(max_attempts=5, delay_seconds=1.0),
-    )
-    def fast_fail_long_backoff() -> int:
-        raise ValueError("transient-fast")
-
-    with pytest.raises(FlowTimeoutError) as ft_fast:
-        await Runtime().arun_with(fast_fail_long_backoff, flow_timeout=0.05)
-    assert ft_fast.value.node_name == "retrying_node"
-    assert "during retry backoff" in str(ft_fast.value)
-    assert isinstance(ft_fast.value.__cause__, ValueError)
-    assert not isinstance(ft_fast.value.__cause__, FlowTimeoutError)
-
-    rt_outer_timeout = Runtime(middlewares=[TimeoutMiddleware(), RetryMiddleware()])
-    with pytest.raises(FlowTimeoutError) as ft_tm:
-        await rt_outer_timeout.arun_with(overrun_then_fail, flow_timeout=0.015)
-    assert ft_tm.value.node_name == "retrying_node"
-    assert "during retry backoff" in str(ft_tm.value)
-    assert not isinstance(ft_tm.value.__cause__, FlowTimeoutError)
-
-
-async def test_flow_timeout_attribution_across_combinators_and_pre_expired_mw() -> None:
-    @node(name="slow_single")
-    async def slow_single() -> str:
-        await anyio.sleep(5.0)
-        return "never"
-
-    rt = Runtime()
-    for _ in range(5):
-        with pytest.raises(FlowTimeoutError) as single_err:
-            await rt.arun_with(slow_single, flow_timeout=0.02)
-        assert single_err.value.node_name == "slow_single"
-        assert single_err.value.timeout_seconds == 0.02
-
-    with pytest.raises(FlowTimeoutError) as bare_err:
-        await Runtime(middlewares=()).arun_with(slow_single, flow_timeout=0.02)
-    assert bare_err.value.node_name == "slow_single"
-
-    # Pre-expired flow budget at TimeoutMiddleware latches cancel and preserves node
-    attempt_cancelled: list[bool] = []
-
-    class SlowAttemptMW:
-        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
-            deadline = time.monotonic() + 0.03
-            while time.monotonic() < deadline:
-                pass
-            try:
-                return await call_next(call)
-            finally:
-                attempt_cancelled.append(call.is_cancelled())
-
-    rt_pre = Runtime(middlewares=default_middlewares(per_attempt=[SlowAttemptMW()]))
-    with pytest.raises(FlowTimeoutError) as pre_err:
-        await rt_pre.arun_with(slow_single, flow_timeout=0.015)
-    assert pre_err.value.node_name == "slow_single"
-    assert attempt_cancelled == [True]
-
-    # Catch, Safe, Loop, and dynamic subflow preserve exact executing node_name
-    fallback_ran = False
-
-    @node
-    def fallback() -> str:
-        nonlocal fallback_ran
-        fallback_ran = True
-        return "fallback"
-
-    @node
-    def fast_step(x: int) -> int:
-        return x + 1
-
-    @node(name="slow_loop_leaf")
-    async def slow_loop_leaf(x: int) -> int:
-        await anyio.sleep(5.0)
-        return x
-
-    @node(name="slow_sub_leaf")
-    async def slow_sub_leaf() -> str:
-        await anyio.sleep(5.0)
-        return "never"
-
-    @node
-    def spawn_sub() -> Any:
-        return slow_sub_leaf
-
-    with pytest.raises(FlowTimeoutError) as catch_err:
-        await rt.arun_with(slow_single | fallback, flow_timeout=0.02)
-    assert catch_err.value.node_name == "slow_single"
-    assert fallback_ran is False
-
-    with pytest.raises(FlowTimeoutError) as safe_err:
-        await rt.arun_with(safe(slow_single), flow_timeout=0.02)
-    assert safe_err.value.node_name == "slow_single"
-
-    with pytest.raises(FlowTimeoutError) as loop_err:
-        await rt.arun_with(
-            loop(fast_step >> slow_loop_leaf, max_steps=5),
-            args=(1,),
-            flow_timeout=0.02,
-        )
-    assert loop_err.value.node_name == "slow_loop_leaf"
-
-    with pytest.raises(FlowTimeoutError) as sub_err:
-        await rt.arun_with(spawn_sub, flow_timeout=0.02)
-    assert sub_err.value.node_name == "slow_sub_leaf"
-
-
-async def test_flow_timeout_in_par_map_race_unwraps_cleanly() -> None:
-    @node(name="slow_p1")
-    async def slow_p1() -> int:
-        await anyio.sleep(5.0)
-        return 1
-
-    @node(name="slow_p2")
-    async def slow_p2() -> int:
-        await anyio.sleep(5.0)
-        return 2
-
-    @node
-    def items_seed() -> list[int]:
-        return [1, 2, 3]
-
-    @node(name="slow_map_item")
-    async def slow_map_item(x: int) -> int:
-        await anyio.sleep(5.0)
-        return x
-
-    async def race_handler(ctx: Any) -> Any:
-        winner: Any = None
-
-        async def _run(idx: int) -> None:
-            nonlocal winner
-            winner = await ctx.eval_child(idx)
-            tg.cancel_scope.cancel()
-
-        async with anyio.create_task_group() as tg:
-            for idx in range(len(ctx.node.children)):
-                tg.start_soon(_run, idx)
-        return winner
-
-    rt = Runtime(extensions={"race": race_handler})
-
-    with pytest.raises(FlowTimeoutError) as par_err:
-        await rt.arun_with(parallel(slow_p1, slow_p2), flow_timeout=0.02)
-    assert par_err.value.node_name in {"slow_p1", "slow_p2"}
-
-    with pytest.raises(FlowTimeoutError) as map_err:
-        await rt.arun_with(items_seed >> each(slow_map_item), flow_timeout=0.02)
-    assert map_err.value.node_name == "slow_map_item"
-
-    with pytest.raises(FlowTimeoutError) as race_err:
-        await rt.arun_with(
-            extension("race", "r", children=[slow_p1, slow_p2]), flow_timeout=0.02
-        )
-    assert race_err.value.node_name in {"slow_p1", "slow_p2"}
-
-    # Child raising FlowTimeoutError inside TaskGroup still unwraps cleanly
-    class PreExpireMW:
-        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
-            deadline = time.monotonic() + 0.025
-            while time.monotonic() < deadline:
-                pass
-            return await call_next(call)
-
-    rt_race_pre = Runtime(
-        extensions={"race": race_handler},
-        middlewares=default_middlewares(per_attempt=[PreExpireMW()]),
-    )
-    with pytest.raises(FlowTimeoutError) as race_pre_err:
-        await rt_race_pre.arun_with(
-            extension("race", "rp", children=[slow_p1, slow_p2]), flow_timeout=0.015
-        )
-    assert race_pre_err.value.node_name in {"slow_p1", "slow_p2"}
-
-
-async def test_external_cancel_beats_flow_timeout_across_scopes() -> None:
+async def test_external_cancel_beats_node_timeout_across_scopes() -> None:
     rt = Runtime()
     entered = anyio.Event()
     in_cleanup = anyio.Event()
     release_cleanup: anyio.Event | None = None
 
-    @node(name="shielded_cleanup")
+    @node(name="shielded_cleanup", timeout=0.05)
     async def shielded_cleanup() -> str:
         entered.set()
         try:
@@ -1297,14 +1008,7 @@ async def test_external_cancel_beats_flow_timeout_across_scopes() -> None:
         await asyncio.sleep(0.01)
         rel.set()
 
-    # Across Python 3.10-3.14: normal wait_for and overlapping anyio.fail_after win
-    _reset(manual_release=False)
-    with pytest.raises(asyncio.TimeoutError) as wf_err:
-        await asyncio.wait_for(
-            rt.arun_with(shielded_cleanup, flow_timeout=1.0), timeout=0.05
-        )
-    assert entered.is_set() and not isinstance(wf_err.value, FlowTimeoutError)
-
+    # Across Python 3.10-3.14: overlapping anyio.fail_after beats inner NodeTimeoutError
     rel = _reset(manual_release=True)
     assert rel is not None
     outer_scope = anyio.CancelScope()
@@ -1316,20 +1020,17 @@ async def test_external_cancel_beats_flow_timeout_across_scopes() -> None:
     with pytest.raises(TimeoutError) as anyio_err:
         with anyio.fail_after(5.0) as active_scope:
             outer_scope = active_scope
-            await rt.arun_with(shielded_cleanup, flow_timeout=0.05)
+            await rt.arun(shielded_cleanup)
     await trigger_task
     assert entered.is_set() and outer_scope.cancelled_caught is True
-    assert not isinstance(anyio_err.value, FlowTimeoutError)
+    assert not isinstance(anyio_err.value, NodeTimeoutError)
 
-    # Python 3.11+ adds Task.cancelling()/uncancel(), letting AnyIO distinguish
-    # bare asyncio cancel arriving during shield=True after flow_timeout fired.
+    # Python 3.11+ adds Task.cancelling()/uncancel() for bare asyncio cancel
     if sys.version_info >= (3, 11):
         _reset(manual_release=False)
         with pytest.raises(asyncio.TimeoutError) as overlap_wf:
-            await asyncio.wait_for(
-                rt.arun_with(shielded_cleanup, flow_timeout=0.06), timeout=0.10
-            )
-        assert entered.is_set() and not isinstance(overlap_wf.value, FlowTimeoutError)
+            await asyncio.wait_for(rt.arun(shielded_cleanup), timeout=0.10)
+        assert entered.is_set() and not isinstance(overlap_wf.value, NodeTimeoutError)
 
         rel = _reset(manual_release=True)
         assert rel is not None
@@ -1341,13 +1042,13 @@ async def test_external_cancel_beats_flow_timeout_across_scopes() -> None:
         )
         with pytest.raises(TimeoutError) as ato_err:
             async with timeout_cm:
-                await rt.arun_with(shielded_cleanup, flow_timeout=0.05)
+                await rt.arun(shielded_cleanup)
         await trigger_task
-        assert entered.is_set() and not isinstance(ato_err.value, FlowTimeoutError)
+        assert entered.is_set() and not isinstance(ato_err.value, NodeTimeoutError)
 
         rel = _reset(manual_release=True)
         assert rel is not None
-        task = asyncio.create_task(rt.arun_with(shielded_cleanup, flow_timeout=0.05))
+        task = asyncio.create_task(rt.arun(shielded_cleanup))
         await in_cleanup.wait()
         task.cancel()
         await asyncio.sleep(0.01)
@@ -1415,7 +1116,6 @@ def test_retry_policy_retry_if_filtering_hashability_and_cloudpickle() -> None:
     # Always-true retry_if NEVER overrides unretryable errors or OutputValidationError
     always = RetryPolicy(retry_if=lambda _e: True)
     for blocked in (
-        FlowTimeoutError("t"),
         InputValidationError("i"),
         FlowDefinitionError("d"),
         FlowControlSignal("pause"),
@@ -1685,7 +1385,7 @@ async def test_frozen_exception_singleton_notes_and_timeout_node_paths() -> None
         ]
         assert len(streamlet_notes) == 1
 
-    # NodeTimeoutError & FlowTimeoutError carry node_path and node_name in message
+    # NodeTimeoutError carries node_path and node_name
     @node
     def step_a(x: int) -> int:
         return x + 1
@@ -1698,17 +1398,6 @@ async def test_frozen_exception_singleton_notes_and_timeout_node_paths() -> None
     with pytest.raises(NodeTimeoutError) as nt_err:
         await rt.arun(step_a >> slow_node, 1)
     assert nt_err.value.node_path == "/s1/@slow_node"
-
-    @node
-    async def slow_flow_node() -> int:
-        await anyio.sleep(0.5)
-        return 1
-
-    with pytest.raises(FlowTimeoutError) as ft_err:
-        await rt.arun_with(slow_flow_node, flow_timeout=0.02)
-    assert ft_err.value.node_name == "slow_flow_node"
-    assert ft_err.value.node_path == "/@slow_flow_node"
-    assert "while running 'slow_flow_node'" in str(ft_err.value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1780,7 +1469,7 @@ def test_error_origins_survive_address_reuse_across_each_loop_and_sequence() -> 
     ]
 
 
-def test_error_origins_cleanup_for_singleton_reuse_catch_and_custom_swallow() -> None:
+def test_error_origins_cleanup_for_singleton_reuse_and_catch() -> None:
     shared_val = ValueError("shared-value-error")
     recorded_a: list[ErrorRecord] = []
 
@@ -1833,31 +1522,6 @@ def test_error_origins_cleanup_for_singleton_reuse_catch_and_custom_swallow() ->
     assert err_unmatched.node_name == "unmatched_inner"
     assert err_unmatched.node_path == "/safe/try/@unmatched_inner"
 
-    # Swallowing a weakrefable exception inside an Extension exercises GC cleanup
-    @node
-    def raise_weakrefable(x: int) -> int:
-        raise _WeakrefableDomainError(f"w-{x}")
-
-    async def swallow_handler(ctx: ExtensionContext) -> str:
-        with contextlib.suppress(_WeakrefableDomainError):
-            await ctx.eval_child(0)
-        gc.collect()
-        return "swallowed"
-
-    swallow_step = extension(
-        "swallow",
-        "drop",
-        children=(raise_weakrefable,),
-        child_pipe="inherit",
-        pipe_out="single",
-    )
-    rt = Runtime(extensions={"swallow": swallow_handler})
-    assert rt.run(each(swallow_step, concurrency=1), [1, 2, 3]) == [
-        "swallowed",
-        "swallowed",
-        "swallowed",
-    ]
-
 
 def test_retry_middleware_notes_real_attempt_on_second_attempt_escape() -> None:
     @node(
@@ -1901,7 +1565,7 @@ def test_retry_middleware_notes_real_attempt_on_second_attempt_escape() -> None:
         assert "attempt=2" in pred_notes and "attempt=1" not in pred_notes
 
 
-async def test_frozen_dataclass_exceptions_survive_node_and_flow_timeouts() -> None:
+async def test_frozen_dataclass_exceptions_survive_node_timeouts() -> None:
     rt = Runtime()
 
     @node(timeout=10.0)
@@ -1910,14 +1574,6 @@ async def test_frozen_dataclass_exceptions_survive_node_and_flow_timeouts() -> N
 
     @node(timeout=10.0)
     async def fail_slotted_timed(code: str) -> str:
-        raise _FrozenSlottedDomainError(code)
-
-    @node
-    async def fail_frozen_plain(code: str) -> str:
-        raise _FrozenDomainError(code)
-
-    @node
-    async def fail_slotted_plain(code: str) -> str:
         raise _FrozenSlottedDomainError(code)
 
     @node
@@ -1932,27 +1588,11 @@ async def test_frozen_dataclass_exceptions_survive_node_and_flow_timeouts() -> N
             await rt.arun(step, "N1")
         assert node_to_err.value.code == "N1"
 
-        with pytest.raises(err_cls) as both_to_err:
-            await rt.arun_with(step, args=("B1",), flow_timeout=10.0)
-        assert both_to_err.value.code == "B1"
-
-        safe_res = await rt.arun_with(safe(step), args=("S1",), flow_timeout=10.0)
+        safe_res = await rt.arun(safe(step), "S1")
         assert safe_res.unwrap_error().matches(err_cls)
 
-        caught = await rt.arun_with(
-            step | {err_cls: recover(err=CAUGHT_ERROR)},
-            args=("C1",),
-            flow_timeout=10.0,
-        )
+        caught = await rt.arun(step | {err_cls: recover(err=CAUGHT_ERROR)}, "C1")
         assert caught == f"recovered:C1:{err_cls.__name__}"
-
-    for step, err_cls in (
-        (fail_frozen_plain, _FrozenDomainError),
-        (fail_slotted_plain, _FrozenSlottedDomainError),
-    ):
-        with pytest.raises(err_cls) as flow_to_err:
-            await rt.arun_with(step, args=("F1",), flow_timeout=10.0)
-        assert flow_to_err.value.code == "F1"
 
 
 def test_custom_exception_with_non_exception_exceptions_tuple_is_not_group() -> None:

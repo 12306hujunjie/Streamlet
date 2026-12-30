@@ -9,10 +9,10 @@
 ## 核心特色
 
 - **函数直接拼成流程**：用 `>>` 串联、`parallel()` / `[a, b]` 并行、`each()` / `[fn, ...]` 批量并发限流、`route()` / `{k: b}` 条件分支、`|` 异常兜底、`loop()` 循环，以及 `alias()` + `.output` 跨步引用前面步骤的结果。
-- **同步与异步无缝混排**：`def` 与 `async def` 函数随意混用，内置并发上限、单步超时、整条流程超时与指数退避重试，不再手写信号量和重试样板代码。
+- **同步与异步无缝混排**：`def` 与 `async def` 函数随意混用，内置并发上限、单步超时与指数退避重试，不再手写信号量和重试样板代码。
 - **开箱即用的 Pydantic 校验与输出自愈**：直接根据函数类型注解自动校验和转换输入输出；配合 `RetryPolicy`，当模型返回格式不合法时自动重试直到输出合格。
 - **保留普通 Python 函数体验**：被 `@node` 装饰的函数保留完整类型提示，通过 `.fn` 随时独立做单元测试。
-- **按需扩展，不改业务代码**：本地直接运行；需要时通过中间件或执行器插件即可挂载追踪日志、缓存断点、多进程/GPU 派发或人工审批等自定义步骤。
+- **按需扩展，不改业务代码**：本地直接运行；需要时通过中间件、执行器、存储或序列化插件即可挂载追踪日志、缓存断点或多进程/GPU 派发。
 
 ## 30 秒快速开始
 
@@ -151,7 +151,7 @@ assert route_flow.run("u-99") == "normal:u-99"
 
 ### 3. 故障隔离 `safe()`、异常兜底、条件重试与超时
 
-用 `@node(retry=..., timeout=...)` 给不稳定接口加重试和超时，通过 `RetryPolicy(retry_if=...)` 按状态码等条件精准过滤可重试异常（例如只重试 429/503，400 立刻停止）；用 `|` 指定异常兜底并用 `CAUGHT_ERROR` 拿到出错详情；在批量处理中用 `safe()` 把单条失败包成 `Result`，搭配 `unwrap_or()` / `unwrap_error()` 简洁处理结果（如需显式捕获超时或重试耗尽异常，可从 `streamlet.exceptions` 导入 `NodeTimeoutError`、`FlowTimeoutError`、`RetryExhaustedError`）：
+用 `@node(retry=..., timeout=...)` 给不稳定接口加重试和超时，通过 `RetryPolicy(retry_if=...)` 按状态码等条件精准过滤可重试异常（例如只重试 429/503，400 立刻停止）；用 `|` 指定异常兜底并用 `CAUGHT_ERROR` 拿到出错详情；在批量处理中用 `safe()` 把单条失败包成 `Result`，搭配 `unwrap_or()` / `unwrap_error()` 简洁处理结果（如需显式捕获超时或重试耗尽异常，可从 `streamlet.exceptions` 导入 `NodeTimeoutError`、`RetryExhaustedError`）：
 
 ```python
 from streamlet import CAUGHT_ERROR, ErrorRecord, Result, RetryPolicy, node, safe
@@ -284,7 +284,7 @@ assert dynamic_plan.run(True) == "sent:[SMS] done"
 
 ### 6. 运行时配置、覆盖、测试与自定义中间件
 
-用 `Runtime` 统一注入共享资源、并发上限与中间件，用 `rt.override(...)` 派生不同环境配置，用 `with rt:` + `flow.run_with(...)`（或 `rt.run_with(...)`）传入 `run_id`、`metadata` 或整条流程超时 `flow_timeout`；编写单元测试时，优先通过 `Runtime(resources=...)` 注入假依赖，如需无侵入替换已有节点（含远端/GPU 标签节点），可使用 [插件开发指南中的 `MockExecutor` 测试配方](docs/插件开发指南.md#51-业务流单元测试配方依赖注入与-mockexecutor)：
+用 `Runtime` 统一注入共享资源、并发上限与中间件，用 `rt.override(...)` 派生不同环境配置，用 `with rt:` + `flow.run_with(...)`（或 `rt.run_with(...)`）传入 `run_id` 与 `metadata`；编写单元测试时，优先通过 `Runtime(resources=...)` 注入假依赖，如需无侵入替换已有节点（含远端/GPU 标签节点），可使用 [插件开发指南中的 `MockExecutor` 测试配方](docs/插件开发指南.md#4-实用插件配方业务流单元测试依赖注入与-mockexecutor)：
 
 ```python
 from typing import Any
@@ -321,7 +321,6 @@ with prod_rt:
         args=("ORD-7",),
         run_id="req-1",
         metadata={"env": "prod"},
-        flow_timeout=5.0,
     )
 assert out == "prod:PROD:ORD-7"
 assert trace == ["req-1:format_order"]
@@ -430,8 +429,8 @@ assert rt.run(
 ## 文档导航
 
 - **[API 参考手册](docs/API参考.md)**：全部 20 个顶层导出与日常接口速查——`@node`、流程编排、`Runtime` 与上下文、重试/超时/校验、完整异常表。
-- **[插件开发指南](docs/插件开发指南.md)**：手把手编写中间件（含内置 `RunTrackerMiddleware`/`CheckpointMiddleware` 与可插拔 `StateStore`/`Serializer`）、自定义执行器（多进程/GPU 标签路由）、整图运行器与自定义流程扩展节点。
-- **[核心架构设计文档](docs/核心架构设计文档.md)**：34 文件（L0–L9 无环反转分层、5 个对称扩展包 `serializers/` + `storage/` + `executors/` + `plugins/` + `runners/` 与纯 DIP 装配）统一 `Flow + Node` 节点树设计、代码阅读顺序规范、统一领域语言与并发/超时内部机制（供维护者与深度定制者查阅）。
+- **[插件开发指南](docs/插件开发指南.md)**：手把手使用 5 大 1 对 1 扩展包——中间件（含内置 `RunTrackerMiddleware`/`CheckpointMiddleware`）、存储后端（`StateStore`）、序列化器（`Serializer`）、自定义执行器（多进程/GPU 标签路由）与整图运行器（`FlowRunner`）。
+- **[核心架构设计文档](docs/核心架构设计文档.md)**：33 文件（L0–L9 无环反转分层、10 核心节点、5 个 1 对 1 对称扩展包与纯 DIP 装配）统一 `Flow + Node` 节点树设计、代码阅读顺序规范、统一领域语言与并发/超时内部机制（供维护者与深度定制者查阅）。
 
 ## 本地开发与测试
 

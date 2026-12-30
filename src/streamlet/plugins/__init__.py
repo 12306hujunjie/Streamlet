@@ -1,19 +1,17 @@
-"""Layer 6b: Plugin protocols, context/outcomes, and built-in middlewares.
+"""Layer 6b: Middleware protocol, execution context/outcomes, and built-in middlewares.
 
-Structural ``@runtime_checkable`` protocols require **no base class
-inheritance** (explicit inheritance is optional for static checks):
+The :class:`Middleware` ``@runtime_checkable`` protocol requires **no base
+class inheritance** (explicit inheritance is optional for static checks);
+implement either as an ``async def mw(call, call_next)`` function or as a class
+defining ``async def __call__(self, call, call_next)``.
 
-- :class:`Middleware` (``async def`` fn or class) — intercept leaf execution
-- :class:`ExtensionHandler` (``async def`` fn or class) — run :class:`Extension`
-- :class:`NodeExecutor` (re-exported from :mod:`streamlet.executors`) — run
-  tagged nodes via ``Runtime(executors=...)``
-
-Companion protocol packages: :mod:`streamlet.runners` (:class:`FlowRunner`),
-:mod:`streamlet.storage` (:class:`StateStore`), and :mod:`streamlet.serializers`
-(:class:`Serializer`).
+Companion 1-to-1 protocol packages:
+- :mod:`streamlet.serializers` (:class:`Serializer`)
+- :mod:`streamlet.storage` (:class:`StateStore`)
+- :mod:`streamlet.executors` (:class:`NodeExecutor`, also re-exported here)
+- :mod:`streamlet.runners` (:class:`FlowRunner`)
 
 Built-in middleware plugins shipped in ``streamlet.plugins``:
-
 - Core middlewares (4): :class:`PydanticValidationMiddleware`,
   :class:`TimeoutMiddleware`, :class:`RetryMiddleware`,
   :class:`LoggingMiddleware`
@@ -59,15 +57,6 @@ from streamlet.plugins.checkpoint import (
 )
 from streamlet.plugins.logging import LoggingMiddleware as LoggingMiddleware
 from streamlet.plugins.protocols import (
-    ChildEvaluator as ChildEvaluator,
-)
-from streamlet.plugins.protocols import (
-    ExtensionContext as ExtensionContext,
-)
-from streamlet.plugins.protocols import (
-    ExtensionHandler as ExtensionHandler,
-)
-from streamlet.plugins.protocols import (
     Middleware as Middleware,
 )
 from streamlet.plugins.protocols import (
@@ -95,20 +84,17 @@ from streamlet.plugins.validation import (
 )
 
 __all__ = [
-    # Plugin protocols & callback types (5)
-    "NodeExecutor",
+    # Middleware protocol & callback types (3)
     "Middleware",
-    "ExtensionHandler",
-    "ChildEvaluator",
+    "NodeExecutor",
     "NextCall",
     # Execution context (4)
     "FlowContext",
     "NodeContext",
     "current_context",
     "use_flow_context",
-    # Envelopes, outcomes & sentinels (6)
+    # Envelopes, outcomes & sentinels (5)
     "NodeCall",
-    "ExtensionContext",
     "Result",
     "ErrorRecord",
     "NO_PIPE",
@@ -118,7 +104,7 @@ __all__ = [
     "loads",
     "run_node_callable",
     "run_node_callable_sync",
-    # 4 default middleware plugins (4)
+    # 4 core middleware plugins (4)
     "PydanticValidationMiddleware",
     "TimeoutMiddleware",
     "RetryMiddleware",

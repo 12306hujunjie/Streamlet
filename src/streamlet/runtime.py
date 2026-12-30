@@ -32,7 +32,6 @@ from streamlet.exceptions import FlowDefinitionError
 from streamlet.executors import LocalExecutor, NodeExecutor
 from streamlet.nodes import AnyNode, CompiledFlow, Flow
 from streamlet.plugins import (
-    ExtensionHandler,
     Middleware,
     PydanticValidationMiddleware,
     RetryMiddleware,
@@ -93,7 +92,6 @@ class Runtime:
         executors: Sequence[NodeExecutor] = (),
         default_executor: NodeExecutor | None = None,
         strict_tags: bool = False,
-        extensions: Mapping[str, ExtensionHandler] | None = None,
     ) -> None: ...
 
     def __init__(
@@ -107,7 +105,6 @@ class Runtime:
         executors: Sequence[NodeExecutor] = (),
         default_executor: NodeExecutor | None = None,
         strict_tags: bool = False,
-        extensions: Mapping[str, ExtensionHandler] | None = None,
     ) -> None:
         validated_strict = _helpers.validate_bool("strict_tags", strict_tags)
         if runner is not None:
@@ -118,7 +115,6 @@ class Runtime:
                         default_executor,
                         middlewares,
                         resources,
-                        extensions,
                         concurrency,
                         validate,
                     )
@@ -153,7 +149,6 @@ class Runtime:
             executors=tuple(executors),
             middlewares=effective_middlewares,
             resources=EMPTY_MAPPING if resources is None else resources,
-            extensions=EMPTY_MAPPING if extensions is None else extensions,
             concurrency=concurrency,
             strict_tags=validated_strict,
         )
@@ -191,7 +186,6 @@ class Runtime:
         run_id: str | None = None,
         flow_name: str | None = None,
         metadata: Mapping[str, Any] | None = None,
-        flow_timeout: float | None = None,
     ) -> OutT_co: ...
 
     @overload
@@ -204,7 +198,6 @@ class Runtime:
         run_id: str | None = None,
         flow_name: str | None = None,
         metadata: Mapping[str, Any] | None = None,
-        flow_timeout: float | None = None,
     ) -> Any: ...
 
     def run_with(
@@ -216,7 +209,6 @@ class Runtime:
         run_id: str | None = None,
         flow_name: str | None = None,
         metadata: Mapping[str, Any] | None = None,
-        flow_timeout: float | None = None,
     ) -> Any:
         """Compile and execute ``flow`` synchronously with explicit run options."""
         coro_factory = functools.partial(
@@ -227,7 +219,6 @@ class Runtime:
             run_id=run_id,
             flow_name=flow_name,
             metadata=metadata,
-            flow_timeout=flow_timeout,
         )
         return _run_sync(coro_factory)
 
@@ -241,7 +232,6 @@ class Runtime:
         run_id: str | None = None,
         flow_name: str | None = None,
         metadata: Mapping[str, Any] | None = None,
-        flow_timeout: float | None = None,
     ) -> OutT_co: ...
 
     @overload
@@ -254,7 +244,6 @@ class Runtime:
         run_id: str | None = None,
         flow_name: str | None = None,
         metadata: Mapping[str, Any] | None = None,
-        flow_timeout: float | None = None,
     ) -> Any: ...
 
     async def arun_with(
@@ -266,17 +255,12 @@ class Runtime:
         run_id: str | None = None,
         flow_name: str | None = None,
         metadata: Mapping[str, Any] | None = None,
-        flow_timeout: float | None = None,
     ) -> Any:
         """Compile and execute ``flow`` asynchronously with explicit run options."""
         if isinstance(args, (str, bytes, bytearray)):
             raise TypeError(
                 f"args must be a sequence of arguments (e.g. args=({args!r},)), "
                 f"not {type(args).__name__}"
-            )
-        if flow_timeout is not None:
-            flow_timeout = _helpers.validate_positive_finite(
-                "flow_timeout", flow_timeout
             )
         compiled = _ensure_compiled(flow)
         effective_run_id = run_id or uuid.uuid4().hex
@@ -290,7 +274,6 @@ class Runtime:
             run_id=effective_run_id,
             flow_name=effective_flow_name,
             metadata=call_metadata,
-            flow_timeout=flow_timeout,
         )
 
     @overload
@@ -307,7 +290,6 @@ class Runtime:
         executors: Sequence[NodeExecutor] | EllipsisType = ...,
         default_executor: NodeExecutor | None | EllipsisType = ...,
         strict_tags: bool | EllipsisType = ...,
-        extensions: Mapping[str, ExtensionHandler] | None | EllipsisType = ...,
     ) -> Runtime: ...
 
     def override(
@@ -321,7 +303,6 @@ class Runtime:
         executors: Sequence[NodeExecutor] | EllipsisType = ...,
         default_executor: NodeExecutor | None | EllipsisType = ...,
         strict_tags: bool | EllipsisType = ...,
-        extensions: Mapping[str, ExtensionHandler] | None | EllipsisType = ...,
     ) -> Runtime:
         """Derive a new immutable :class:`Runtime` overriding selected options."""
         current_middlewares = (
@@ -337,7 +318,6 @@ class Runtime:
                 "strict_tags": strict_tags,
                 "executors": executors,
                 "resources": resources,
-                "extensions": extensions,
             },
         )
         if not isinstance(runner, EllipsisType):
@@ -385,13 +365,6 @@ class Runtime:
         """Read-only resource mapping when backed by :class:`LocalRunner`."""
         if isinstance(self._runner, LocalRunner):
             return self._runner.resources
-        return EMPTY_MAPPING
-
-    @property
-    def extensions(self) -> Mapping[str, ExtensionHandler]:
-        """Read-only extension handler mapping when backed by :class:`LocalRunner`."""
-        if isinstance(self._runner, LocalRunner):
-            return self._runner.extensions
         return EMPTY_MAPPING
 
     @property
@@ -606,7 +579,6 @@ def _build_local_updates(
         "strict_tags": lambda val: _helpers.validate_bool("strict_tags", val),
         "executors": tuple,
         "resources": lambda val: EMPTY_MAPPING if val is None else val,
-        "extensions": lambda val: EMPTY_MAPPING if val is None else val,
     }
     for key, value in raw_fields.items():
         if not isinstance(value, EllipsisType):

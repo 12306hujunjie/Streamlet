@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import functools
 import inspect
-from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Iterable, Mapping
 from typing import (
     Any,
     Literal,
@@ -18,7 +18,7 @@ from streamlet import _helpers, nodes
 from streamlet._helpers import EMPTY_MAPPING
 from streamlet._results import Result
 from streamlet.exceptions import FlowDefinitionError
-from streamlet.nodes import Alias, Each, Extension, Flow, Loop, Node, Parallel, Safe
+from streamlet.nodes import Alias, Each, Flow, Loop, Node, Parallel, Safe
 from streamlet.spec import NodeSpec, RetryPolicy
 
 P = ParamSpec("P")
@@ -33,7 +33,7 @@ _T5 = TypeVar("_T5")
 _T6 = TypeVar("_T6")
 
 
-# --- Flow Builders (8 Symmetric Pairs with Node Classes) ---
+# --- Flow Builders (7 Symmetric Pairs with Node Classes) ---
 
 
 @overload
@@ -189,28 +189,6 @@ def alias(name: str, target: list[Any]) -> Flow[Any]: ...
 def alias(name: str, target: Flow[Any] | list[Any]) -> Flow[Any]:
     """Attach a ``name`` to ``target`` for unambiguous ``.output`` references."""
     return Alias(alias=name, target=nodes._coerce_flow(target))
-
-
-def extension(
-    kind: str,
-    name: str,
-    *,
-    config: Mapping[str, Any] | None = None,
-    children: Sequence[Flow[Any] | list[Any]] = (),
-    pipe_out: Literal["single", "empty"] = "single",
-    child_pipe: Literal["inherit", "single", "empty"] = "inherit",
-) -> Extension:
-    """Construct an extension node backed by :class:`~streamlet.nodes.Extension`."""
-    resolved_config = EMPTY_MAPPING if config is None else config
-    child_nodes = tuple(nodes._coerce_flow(child) for child in children)
-    return Extension(
-        kind=kind,
-        name=name,
-        config=resolved_config,
-        children=child_nodes,
-        pipe_out=pipe_out,
-        child_pipe=child_pipe,
-    )
 
 
 # --- @node Decorator & Typed Overloads ---
@@ -453,7 +431,6 @@ __all__ = [
     "Node",
     "alias",
     "each",
-    "extension",
     "loop",
     "node",
     "parallel",

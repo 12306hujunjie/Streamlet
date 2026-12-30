@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import inspect
+import json
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from collections.abc import Sequence as PySequence
@@ -14,7 +15,6 @@ from typing import (
     Any,
     Final,
     Generic,
-    Literal,
     ParamSpec,
     Protocol,
     TypeAlias,
@@ -23,7 +23,7 @@ from typing import (
     overload,
 )
 
-from streamlet import _concurrency, _helpers, _node_path, _route_key
+from streamlet import _concurrency, _helpers, _node_path
 from streamlet._context import NO_PIPE
 from streamlet._node_path import NodePath, format_node_path, parse_node_path
 from streamlet._results import ErrorRecord, Result
@@ -83,7 +83,6 @@ class Flow(ABC, Generic[OutT_co]):
         run_id: str | None = None,
         flow_name: str | None = None,
         metadata: Mapping[str, Any] | None = None,
-        flow_timeout: float | None = None,
     ) -> OutT_co:
         """Execute synchronously via the active runtime with explicit run options."""
         return cast(
@@ -95,7 +94,6 @@ class Flow(ABC, Generic[OutT_co]):
                 run_id=run_id,
                 flow_name=flow_name,
                 metadata=metadata,
-                flow_timeout=flow_timeout,
             ),
         )
 
@@ -107,7 +105,6 @@ class Flow(ABC, Generic[OutT_co]):
         run_id: str | None = None,
         flow_name: str | None = None,
         metadata: Mapping[str, Any] | None = None,
-        flow_timeout: float | None = None,
     ) -> OutT_co:
         """Execute asynchronously via the active runtime with explicit run options."""
         return cast(
@@ -119,7 +116,6 @@ class Flow(ABC, Generic[OutT_co]):
                 run_id=run_id,
                 flow_name=flow_name,
                 metadata=metadata,
-                flow_timeout=flow_timeout,
             ),
         )
 
@@ -512,20 +508,32 @@ class Each(Flow[OutT_co]):
         return [_no_pipe_to_none(result) for result in results]
 
 
+RouteKey: TypeAlias = str | int | bool | Enum
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class Route(Flow[OutT_co]):
-    """Conditional branch table keyed by upstream output."""
+    """Conditional branch table keyed by upstream ``str | int | bool | Enum``."""
 
-    branches: tuple[tuple[Any, Flow[Any]], ...] = ()
+    branches: tuple[tuple[RouteKey, Flow[Any]], ...] = ()
     default: Flow[Any] | None = None
 
     def __post_init__(self) -> None:
         branches = tuple((key, branch) for key, branch in self.branches)
         if not branches and self.default is None:
             raise FlowDefinitionError("Route requires at least one branch or a default")
+        seen: set[RouteKey] = set()
         for key, _ in branches:
-            if _route_key.contains_nan(key):
-                raise FlowDefinitionError("Route key cannot contain NaN")
+            if not isinstance(key, (str, int, Enum)):
+                raise FlowDefinitionError(
+                    "Route key must be str, int, bool, or Enum, "
+                    f"got {type(key).__name__!r}"
+                )
+            if key in seen:
+                raise FlowDefinitionError(
+                    f"Duplicate route key: {_format_route_key(key)}"
+                )
+            seen.add(key)
         object.__setattr__(self, "branches", branches)
 
     def _output_label(self) -> str:
@@ -539,15 +547,23 @@ class Route(Flow[OutT_co]):
             yield ((_node_path.PATH_ROUTE_DEFAULT,), self.default)
 
     def hash_tokens(self, output_paths: Mapping[int, list[str]]) -> list[Any]:
-        """Return deterministic hash tokens including normalized route keys."""
+        """Return deterministic hash tokens including route keys."""
         del output_paths
-        keys = [_route_key.normalize_route_key(key) for key, _ in self.branches]
+        keys = [
+            [
+                _helpers.qualified_name(type(key)),
+                key.name
+                if isinstance(key, Enum) and key.name
+                else (key.value if isinstance(key, Enum) else key),
+            ]
+            for key, _ in self.branches
+        ]
         return ["Route", len(self.branches), keys, self.default is not None]
 
     def format_expr(self) -> str:
         """Format this route branch table."""
         parts = [
-            f"{_route_key.format_route_key(key)}: {branch.format_expr()}"
+            f"{_format_route_key(key)}: {branch.format_expr()}"
             for key, branch in self.branches
         ]
         if self.default is not None:
@@ -566,14 +582,19 @@ class Route(Flow[OutT_co]):
         return await selected_node._eval(session, next_ctx, _clone_outputs(saved))
 
     def _match_branch(self, key: Any, decision_path: str) -> tuple[str, Flow[Any]]:
-        for index, (branch_key, branch_node) in enumerate(self.branches):
-            if _route_key.route_key_equals(branch_key, key):
-                return _node_path.route_branch_segment(index), branch_node
+        lookup = {
+            branch_key: (_node_path.route_branch_segment(index), branch_node)
+            for index, (branch_key, branch_node) in enumerate(self.branches)
+        }
+        try:
+            matched = lookup.get(key)
+        except TypeError:
+            matched = None
+        if matched is not None:
+            return matched
         if self.default is not None:
             return _node_path.PATH_ROUTE_DEFAULT, self.default
-        formatted = [
-            _route_key.format_route_key(branch_key) for branch_key, _ in self.branches
-        ]
+        formatted = [_format_route_key(branch_key) for branch_key, _ in self.branches]
         preview = (
             ", ".join(formatted[:8]) + ", ..."
             if len(formatted) > 8
@@ -581,28 +602,10 @@ class Route(Flow[OutT_co]):
         )
         raise RoutingError(
             f"route() at {decision_path!r} has no branch matching "
-            f"{_route_key.format_route_key(key)} "
+            f"{_format_route_key(key)} "
             f"(available keys: {preview}; add a branch or pass default=...)",
             node_path=decision_path,
         )
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, Route):
-            return NotImplemented
-        return (
-            self.default == other.default
-            and len(self.branches) == len(other.branches)
-            and all(
-                _route_key.route_key_equals(left_key, right_key)
-                and left_branch == right_branch
-                for (left_key, left_branch), (right_key, right_branch) in zip(
-                    self.branches, other.branches, strict=True
-                )
-            )
-        )
-
-    def __hash__(self) -> int:
-        return hash((tuple(branch for _, branch in self.branches), self.default))
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -635,7 +638,7 @@ class Loop(Flow[OutT_co]):
         return [
             "Loop",
             self.max_steps,
-            _route_key.qualified_name(self.until) if self.until else None,
+            _helpers.qualified_name(self.until) if self.until else None,
         ]
 
     def format_expr(self) -> str:
@@ -756,7 +759,7 @@ class Catch(Flow[OutT_co]):
         """Return deterministic hash tokens including qualified exception names."""
         del output_paths
         handlers = [
-            [_route_key.qualified_name(exc_type) for exc_type in exc_types]
+            [_helpers.qualified_name(exc_type) for exc_type in exc_types]
             for exc_types, _ in self.handlers
         ]
         return ["Catch", len(self.handlers), handlers, self.default is not None]
@@ -854,60 +857,6 @@ class Alias(Flow[OutT_co]):
         return result
 
 
-@dataclass(frozen=True, slots=True, repr=False)
-class Extension(Flow[Any]):
-    """Open extension node interpreted by custom ``ExtensionHandler`` plugins."""
-
-    kind: str
-    name: str
-    config: Mapping[str, Any] = field(default=EMPTY_MAPPING, hash=False)
-    children: tuple[Flow[Any], ...] = ()
-    pipe_out: Literal["single", "empty"] = "single"
-    child_pipe: Literal["inherit", "single", "empty"] = "inherit"
-
-    def __post_init__(self) -> None:
-        _node_path.require_non_empty_str("Extension kind", self.kind)
-        _node_path.require_non_empty_str("Extension name", self.name)
-        if self.pipe_out not in ("single", "empty"):
-            raise FlowDefinitionError(f"Invalid Extension pipe_out: {self.pipe_out!r}")
-        if self.child_pipe not in ("inherit", "single", "empty"):
-            raise FlowDefinitionError(
-                f"Invalid Extension child_pipe: {self.child_pipe!r}"
-            )
-        object.__setattr__(self, "config", _node_path.freeze_node_mapping(self.config))
-        object.__setattr__(self, "children", tuple(self.children))
-
-    def _output_path(self, base: NodePath) -> NodePath | None:
-        return (*base, _node_path.extension_segment(self.kind, self.name))
-
-    def children_with_segments(self) -> Iterator[tuple[NodePath, Flow[Any]]]:
-        """Yield extension children under ``x[{kind}:{name}]/c{index}``."""
-        segment = _node_path.extension_segment(self.kind, self.name)
-        for index, child in enumerate(self.children):
-            yield ((segment, _node_path.extension_child_segment(index)), child)
-
-    def hash_tokens(self, output_paths: Mapping[int, list[str]]) -> list[Any]:
-        """Return structure-hash tokens for this extension (excluding config)."""
-        del output_paths
-        return [
-            "Extension",
-            self.kind,
-            self.name,
-            self.pipe_out,
-            self.child_pipe,
-            len(self.children),
-        ]
-
-    def format_expr(self) -> str:
-        """Format this extension expression."""
-        return f"extension({self.kind!r}, {self.name!r})"
-
-    async def _eval(
-        self, session: RunSession, ctx: EvalContext, saved: SavedOutputs
-    ) -> Any:
-        return await session.run_extension(self, ctx, saved)
-
-
 # --- Closed Node Union, OutputRef, and Evaluation Protocols ---
 
 
@@ -922,7 +871,6 @@ AnyNode: TypeAlias = (
     | Safe[Any]
     | Catch[Any]
     | Alias[Any]
-    | Extension
 )
 
 NODE_TYPES: Final[tuple[type[Any], ...]] = (
@@ -936,18 +884,17 @@ NODE_TYPES: Final[tuple[type[Any], ...]] = (
     Safe,
     Catch,
     Alias,
-    Extension,
 )
 
 
 @dataclass(frozen=True, slots=True)
 class OutputRef:
-    """Output reference to a ``Node``, ``Bound``, ``Alias``, or ``Extension``."""
+    """Output reference to a ``Node``, ``Bound``, or ``Alias``."""
 
     target: Flow[Any]
 
     def __post_init__(self) -> None:
-        if not isinstance(self.target, (Node, Bound, Alias, Extension)):
+        if not isinstance(self.target, (Node, Bound, Alias)):
             target_label = (
                 self.target._output_label()
                 if isinstance(self.target, Flow)
@@ -962,11 +909,6 @@ class OutputRef:
             raise FlowDefinitionError(
                 f"Cannot reference .output of discard_output node "
                 f"{underlying.spec.name!r}"
-            )
-        if isinstance(underlying, Extension) and underlying.pipe_out == "empty":
-            raise FlowDefinitionError(
-                "Cannot reference .output of pipe_out='empty' extension "
-                f"{underlying.kind}:{underlying.name!r}"
             )
 
 
@@ -985,7 +927,6 @@ class EvalContext:
     bound_kwargs: Mapping[str, Any] = EMPTY_MAPPING
     repeat_loop_path: NodePath | None = None
     bind_depth: int = 0
-    pipe_overridden: bool = False
 
     def enter(self, *segments: str, **updates: Any) -> EvalContext:
         """Return a child context with ``segments`` appended to ``node_path``."""
@@ -1007,7 +948,7 @@ class EvalContext:
 
 
 class RunSession(Protocol):
-    """Thin engine protocol (6 methods + 1 property) consumed by node ``_eval``."""
+    """Thin engine protocol (5 methods + 1 property) consumed by node ``_eval``."""
 
     @property
     def concurrency(self) -> int | None:
@@ -1021,14 +962,6 @@ class RunSession(Protocol):
         ctx: EvalContext,
     ) -> Any:
         """Execute a leaf node through middlewares and optional dynamic subflow."""
-
-    async def run_extension(
-        self,
-        node: Extension,
-        ctx: EvalContext,
-        saved: SavedOutputs,
-    ) -> Any:
-        """Execute an :class:`Extension` node through its registered handler."""
 
     def capture_error(self, exc: BaseException) -> ErrorRecord:
         """Snapshot ``exc`` into an :class:`ErrorRecord` with tracked origins."""
@@ -1087,7 +1020,6 @@ class CompiledFlow:
     loop_repeat_modes: Mapping[tuple[NodePath, NodePath], PipeMode]
     resolved_refs: Mapping[NodePath, ResolvedRef]
     saved_output_paths: frozenset[NodePath]
-    extension_kinds: frozenset[str]
 
     @property
     def tags(self) -> frozenset[str]:
@@ -1109,7 +1041,6 @@ class _RuntimeFacade(Protocol):
         run_id: str | None = None,
         flow_name: str | None = None,
         metadata: Mapping[str, Any] | None = None,
-        flow_timeout: float | None = None,
     ) -> Any: ...
 
     async def arun_with(
@@ -1121,7 +1052,6 @@ class _RuntimeFacade(Protocol):
         run_id: str | None = None,
         flow_name: str | None = None,
         metadata: Mapping[str, Any] | None = None,
-        flow_timeout: float | None = None,
     ) -> Any: ...
 
 
@@ -1277,13 +1207,26 @@ def _describe_bound_arg(value: Any, output_paths: Mapping[int, list[str]]) -> An
     return "V"
 
 
+def _format_route_key(key: Any) -> str:
+    if isinstance(key, Enum) and key.name:
+        return f"{type(key).__name__}.{key.name}"
+    try:
+        return repr(key)
+    except Exception:
+        return f"<{type(key).__name__} repr failed>"
+
+
+def _encode_json(payload: Any) -> str:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
 def _append_hash_tokens(
     node: Flow[Any], tokens: list[str], output_paths: Mapping[int, list[str]]
 ) -> None:
     tokens.append("(")
-    tokens.append(_route_key.encode_json(node.hash_tokens(output_paths)))
+    tokens.append(_encode_json(node.hash_tokens(output_paths)))
     for segments, child in node.children_with_segments():
-        tokens.append(_route_key.encode_json(list(segments)))
+        tokens.append(_encode_json(list(segments)))
         _append_hash_tokens(child, tokens, output_paths)
     tokens.append(")")
 
@@ -1451,7 +1394,6 @@ __all__ = [
     "Each",
     "ErrorSentinel",
     "EvalContext",
-    "Extension",
     "Flow",
     "Loop",
     "Node",
@@ -1463,6 +1405,7 @@ __all__ = [
     "ResolvedRef",
     "RetryPolicy",
     "Route",
+    "RouteKey",
     "RunSession",
     "Safe",
     "SavedOutputs",

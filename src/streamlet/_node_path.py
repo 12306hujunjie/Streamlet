@@ -55,7 +55,7 @@ def parse_node_path(rendered: str) -> NodePath:
 
 
 def to_static_path(path: NodePath) -> NodePath:
-    """Normalize dynamic ``e{i}`` / ``i{i}`` / ``c{i}#{n}`` segments to static form."""
+    """Normalize dynamic ``e{i}`` and ``i{i}`` segments to static wildcards."""
     return tuple(_normalize_segment(segment) for segment in path)
 
 
@@ -100,16 +100,6 @@ def alias_segment(alias: str) -> str:
 def node_segment(name: str) -> str:
     """Return bijectively escaped leaf node segment ``@{name}``."""
     return f"@{_escape_segment(name)}"
-
-
-def extension_segment(kind: str, name: str) -> str:
-    """Return bijectively escaped ``Extension`` segment ``x[{kind}:{name}]``."""
-    return f"x[{_escape_segment(kind)}:{_escape_segment(name)}]"
-
-
-def extension_child_segment(index: int, invocation: int = 1) -> str:
-    """Return canonical ``Extension`` child segment ``c{i}`` or ``c{i}#{n}``."""
-    return f"c{index}" if invocation == 1 else f"c{index}#{invocation}"
 
 
 def bound_arg_path(base: NodePath, bind_depth: int, index: int) -> NodePath:
@@ -170,10 +160,6 @@ def _normalize_segment(segment: str) -> str:
             return PATH_EACH_WILDCARD
         if segment[0] == "i":
             return PATH_LOOP_WILDCARD
-    if segment.startswith("c") and "#" in segment:
-        base, _, count = segment.partition("#")
-        if len(base) > 1 and _is_ascii_digits(base[1:]) and _is_ascii_digits(count):
-            return base
     return segment
 
 

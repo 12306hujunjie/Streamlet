@@ -1,4 +1,4 @@
-"""Layer 3 (internal): AnyIO parallel task-group, cancel-scope, and timeout helpers."""
+"""Layer 3 (internal): AnyIO parallel task-group and cancel-scope helpers."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar, Token
-from dataclasses import dataclass
 from typing import Any, Final, TypeVar
 
 import anyio
@@ -19,7 +18,6 @@ from streamlet._helpers import UNCATCHABLE_ERRORS, flatten_exception_group
 from streamlet.exceptions import (
     FlowControlSignal,
     FlowDefinitionError,
-    FlowTimeoutError,
     StreamletError,
 )
 
@@ -82,20 +80,18 @@ async def _run_indexed_pool(
 
 
 class _ScopedCancelEvent(threading.Event):
-    """Cancel event scoped to active AnyIO scopes, deadlines, and attempt lifetime."""
+    """Cancel event scoped to active AnyIO scopes and attempt lifetime."""
 
     def __init__(
         self,
         parent: threading.Event | None = None,
         scopes: tuple[anyio.CancelScope, ...] = (),
-        deadline_mono: float | None = None,
         *,
         is_attempt_scoped: bool = False,
     ) -> None:
         super().__init__()
         self._parent = parent
         self._scopes = scopes
-        self._deadline_mono = deadline_mono
         self._is_attempt_scoped = is_attempt_scoped
         self._owner_thread = threading.get_ident()
         self._finished = False
@@ -115,7 +111,7 @@ class _ScopedCancelEvent(threading.Event):
             return True
         if self._finished:
             return False
-        if self._is_outer_or_deadline_cancelled():
+        if self._is_outer_cancelled():
             super().set()
             return True
         if self._is_async_task_cancelled():
@@ -127,7 +123,7 @@ class _ScopedCancelEvent(threading.Event):
     def wait(self, timeout: float | None = None) -> bool:
         if self.is_set():
             return True
-        if self._parent is None and not self._scopes and self._deadline_mono is None:
+        if self._parent is None and not self._scopes:
             return super().wait(timeout)
         deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
         while True:
@@ -143,58 +139,15 @@ class _ScopedCancelEvent(threading.Event):
             if super().wait(poll_interval_seconds):
                 return True
 
-    def _is_outer_or_deadline_cancelled(self) -> bool:
+    def _is_outer_cancelled(self) -> bool:
         if self._parent is not None and self._parent.is_set():
             return True
-        if any(scope.cancel_called for scope in self._scopes):
-            return True
-        return (
-            self._deadline_mono is not None and time.monotonic() >= self._deadline_mono
-        )
+        return any(scope.cancel_called for scope in self._scopes)
 
     def _is_async_task_cancelled(self) -> bool:
         return (
             threading.get_ident() == self._owner_thread and _is_current_task_cancelled()
         )
-
-
-@dataclass(slots=True)
-class _FlowTimeoutTracker:
-    scope: anyio.CancelScope | None = None
-    timed_out_node: str | None = None
-    timed_out_path: str | None = None
-
-    def record_node(self, node_name: str | None, node_path: str | None = None) -> None:
-        if self.timed_out_node is None and self.timed_out_path is None:
-            self.timed_out_node = node_name
-            self.timed_out_path = node_path
-
-
-def cap_timeout_to_flow_deadline(
-    node_timeout_seconds: float | None,
-    *,
-    flow_deadline_mono: float | None,
-    flow_timeout_seconds: float | None,
-    run_id: str,
-    node_name: str,
-    detail: str,
-    node_path: str | None = None,
-) -> float | None:
-    """Cap a node attempt timeout to the remaining flow deadline."""
-    if flow_deadline_mono is None:
-        return node_timeout_seconds
-    remaining_seconds = flow_deadline_mono - time.monotonic()
-    if remaining_seconds <= 0.0:
-        raise _build_flow_timeout_error(
-            run_id,
-            flow_timeout_seconds,
-            detail=detail,
-            node_name=node_name,
-            node_path=node_path,
-        )
-    if node_timeout_seconds is None:
-        return remaining_seconds
-    return min(node_timeout_seconds, remaining_seconds)
 
 
 # --- ContextVar Tracking & Internal Helpers ---
@@ -208,9 +161,6 @@ _ACTIVE_CANCEL_SCOPES: ContextVar[tuple[anyio.CancelScope, ...]] = ContextVar(
 )
 _ACTIVE_CONCURRENCY_LIMITED_RUNNERS: ContextVar[frozenset[int]] = ContextVar(
     "streamlet_active_concurrency_limited_runners", default=frozenset()
-)
-_FLOW_TIMEOUT_TRACKER: ContextVar[_FlowTimeoutTracker | None] = ContextVar(
-    "streamlet_flow_timeout_tracker", default=None
 )
 
 
@@ -236,12 +186,8 @@ def _with_cancel_scope(scope: anyio.CancelScope) -> _ContextVarScope:
     )
 
 
-def _with_flow_timeout_tracker(tracker: _FlowTimeoutTracker) -> _ContextVarScope:
-    return _ContextVarScope((_FLOW_TIMEOUT_TRACKER, tracker))
-
-
 def _reset_cancel_scopes() -> _ContextVarScope:
-    return _ContextVarScope((_ACTIVE_CANCEL_SCOPES, ()), (_FLOW_TIMEOUT_TRACKER, None))
+    return _ContextVarScope((_ACTIVE_CANCEL_SCOPES, ()))
 
 
 def _prevent_concurrency_reentry(
@@ -271,19 +217,6 @@ async def _check_not_cancelled(
     cancel_event: threading.Event | None = None,
 ) -> None:
     await anyio.lowlevel.checkpoint()
-    if (
-        call._flow_deadline_mono is not None
-        and time.monotonic() >= call._flow_deadline_mono
-    ):
-        if isinstance(call.cancel_event, _ScopedCancelEvent):
-            call.cancel_event.set()
-        raise _build_flow_timeout_error(
-            call.run_id,
-            call._flow_timeout_seconds,
-            detail=f"before {call.node_path!r}",
-            node_name=call.spec.name,
-            node_path=call.node_path,
-        )
     effective_event = call.cancel_event if cancel_event is None else cancel_event
     if effective_event is not None and effective_event.is_set():
         raise StreamletError(
@@ -292,23 +225,6 @@ async def _check_not_cancelled(
             node_path=call.node_path,
             retryable=False,
         )
-
-
-def _build_flow_timeout_error(
-    run_id: str,
-    timeout_seconds: float | None,
-    *,
-    detail: str,
-    node_name: str | None,
-    node_path: str | None = None,
-) -> FlowTimeoutError:
-    suffix = f" while running {node_name!r}" if node_name else ""
-    return FlowTimeoutError(
-        f"Flow {run_id!r} exceeded flow_timeout {detail}{suffix}",
-        timeout_seconds=timeout_seconds,
-        node_name=node_name,
-        node_path=node_path,
-    )
 
 
 def _unwrap_task_group_error(exc: BaseException) -> BaseException:

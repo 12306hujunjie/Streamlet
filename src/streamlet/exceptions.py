@@ -44,7 +44,11 @@ class RoutingError(StreamletError):
     """Runtime route key matched no branch and no default branch was defined."""
 
 
-class _TimeoutError(StreamletError, TimeoutError):
+class NodeTimeoutError(StreamletError, TimeoutError):
+    """Single node attempt exceeded its configured timeout budget."""
+
+    retryable: bool = True
+
     def __init__(
         self,
         message: str,
@@ -63,16 +67,6 @@ class _TimeoutError(StreamletError, TimeoutError):
             retryable=retryable,
             context=context,
         )
-
-
-class NodeTimeoutError(_TimeoutError):
-    """Single node attempt exceeded its configured timeout budget."""
-
-    retryable: bool = True
-
-
-class FlowTimeoutError(_TimeoutError):
-    """Entire workflow execution exceeded its configured ``flow_timeout``."""
 
 
 class RetryExhaustedError(StreamletError):
@@ -135,7 +129,6 @@ __all__ = [
     "OutputValidationError",
     "RoutingError",
     "NodeTimeoutError",
-    "FlowTimeoutError",
     "RetryExhaustedError",
     "UnexpectedAwaitableError",
     "FlowControlSignal",

@@ -12,7 +12,6 @@ from immutables import Map as FrozenMap
 
 from streamlet.exceptions import (
     FlowDefinitionError,
-    FlowTimeoutError,
     InputValidationError,
     RetryExhaustedError,
     StreamletError,
@@ -21,15 +20,11 @@ from streamlet.exceptions import (
 
 EMPTY_MAPPING: Final[FrozenMap[Any, Any]] = FrozenMap()
 
-UNCATCHABLE_ERRORS: Final[tuple[type[Exception], ...]] = (
-    FlowDefinitionError,
-    FlowTimeoutError,
-)
+UNCATCHABLE_ERRORS: Final[tuple[type[Exception], ...]] = (FlowDefinitionError,)
 
 _NEVER_RETRYABLE_ERRORS: Final[tuple[type[BaseException], ...]] = (
     FlowDefinitionError,
     InputValidationError,
-    FlowTimeoutError,
     RetryExhaustedError,
     UnexpectedAwaitableError,
 )
@@ -44,6 +39,13 @@ def safe_str(obj: Any) -> str:
         return str(obj)
     except Exception as exc:
         return f"<{type(obj).__name__}: __str__ raised {type(exc).__name__}>"
+
+
+def qualified_name(obj: Any) -> str:
+    """Return a deterministic ``module.qualname`` string for ``obj`` or its type."""
+    module = getattr(obj, "__module__", None) or type(obj).__module__
+    qualname = getattr(obj, "__qualname__", None) or type(obj).__qualname__
+    return f"{module}.{qualname}"
 
 
 # --- Immutability & Snapshot Freezing ---

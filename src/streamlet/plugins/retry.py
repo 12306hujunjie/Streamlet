@@ -9,10 +9,9 @@ from typing import Any, Final
 
 import anyio
 
-from streamlet import _concurrency, _helpers
+from streamlet import _helpers
 from streamlet._concurrency import (
     _ACTIVE_CANCEL_SCOPES,
-    _build_flow_timeout_error,
     _check_not_cancelled,
     _ScopedCancelEvent,
 )
@@ -38,19 +37,9 @@ class RetryMiddleware:
         while True:
             await _check_not_cancelled(call)
             try:
-                effective_timeout = _concurrency.cap_timeout_to_flow_deadline(
-                    call.timeout_seconds,
-                    flow_deadline_mono=call._flow_deadline_mono,
-                    flow_timeout_seconds=call._flow_timeout_seconds,
-                    run_id=call.run_id,
-                    node_name=call.spec.name,
-                    detail="before retry",
-                    node_path=call.node_path,
-                )
                 attempt_call = replace(
                     call,
                     attempt=attempt,
-                    timeout_seconds=effective_timeout,
                     last_error=last_error,
                 )
                 return await _invoke_attempt(attempt_call, call_next)
@@ -156,17 +145,6 @@ def _check_retry_budgets(
         )
         _attach_attempt_history_note(err, summaries)
         raise err from exc
-    if (
-        call._flow_deadline_mono is not None
-        and time.monotonic() + delay_seconds >= call._flow_deadline_mono
-    ):
-        raise _build_flow_timeout_error(
-            call.run_id,
-            call._flow_timeout_seconds,
-            detail="during retry backoff",
-            node_name=node_name,
-            node_path=call.node_path,
-        ) from exc
     return delay_seconds
 
 
@@ -174,7 +152,6 @@ async def _invoke_attempt(call: NodeCall, call_next: NextCall) -> Any:
     attempt_event = _ScopedCancelEvent(
         parent=call.cancel_event,
         scopes=_ACTIVE_CANCEL_SCOPES.get(),
-        deadline_mono=call._flow_deadline_mono,
         is_attempt_scoped=True,
     )
     attempt_call = replace(call, cancel_event=attempt_event)

@@ -19,8 +19,7 @@ class FlowRunner(Protocol):
 
     Required method:
         ``async def arun(self, compiled, args=(), kwargs=EMPTY_MAPPING, *,
-        run_id=None, flow_name=None, metadata=EMPTY_MAPPING,
-        flow_timeout=None) -> Any``
+        run_id=None, flow_name=None, metadata=EMPTY_MAPPING) -> Any``
 
     Note:
         ``@runtime_checkable`` only verifies attribute names at runtime; it
@@ -37,7 +36,6 @@ class FlowRunner(Protocol):
         run_id: str | None = None,
         flow_name: str | None = None,
         metadata: Mapping[str, Any] = EMPTY_MAPPING,
-        flow_timeout: float | None = None,
     ) -> Any:
         """Execute ``compiled`` asynchronously and return its final value."""
 

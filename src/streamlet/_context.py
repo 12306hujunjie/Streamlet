@@ -127,8 +127,6 @@ class NodeCall:
     cancel_event: threading.Event | None = None
     last_error: ErrorRecord | None = None
     _deadline_mono: float | None = field(default=None, repr=False, compare=False)
-    _flow_deadline_mono: float | None = field(default=None, repr=False, compare=False)
-    _flow_timeout_seconds: float | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "args", tuple(self.args))
@@ -144,9 +142,7 @@ class NodeCall:
 
     def remaining_timeout(self) -> float | None:
         """Return remaining seconds for this attempt, or ``None`` if unbounded."""
-        return _compute_remaining_timeout(
-            self._deadline_mono, self._flow_deadline_mono, self.timeout_seconds
-        )
+        return _compute_remaining_timeout(self._deadline_mono, self.timeout_seconds)
 
     def is_cancelled(self) -> bool:
         """Return ``True`` when cancellation or timeout has been signaled."""
@@ -222,23 +218,17 @@ _LOCAL_ONLY_CALL_FIELDS: Final[frozenset[str]] = frozenset(
         "resources",
         "cancel_event",
         "_deadline_mono",
-        "_flow_deadline_mono",
-        "_flow_timeout_seconds",
     }
 )
 
 
 def _compute_remaining_timeout(
     deadline_mono: float | None,
-    flow_deadline_mono: float | None,
     timeout_seconds: float | None,
 ) -> float | None:
-    now = time.monotonic()
     bounds: list[float] = []
     if deadline_mono is not None:
-        bounds.append(deadline_mono - now)
-    if flow_deadline_mono is not None:
-        bounds.append(flow_deadline_mono - now)
+        bounds.append(deadline_mono - time.monotonic())
     if timeout_seconds is not None:
         bounds.append(timeout_seconds)
     if not bounds:
@@ -258,10 +248,9 @@ def _build_flow_context(call: NodeCall) -> FlowContext:
         if remaining_at_start is not None
         else None
     )
-    flow_deadline_mono = call._flow_deadline_mono
 
     def _remaining_timeout() -> float | None:
-        return _compute_remaining_timeout(deadline_mono, flow_deadline_mono, None)
+        return _compute_remaining_timeout(deadline_mono, None)
 
     def _is_cancelled() -> bool:
         return cancel_event is not None and cancel_event.is_set()

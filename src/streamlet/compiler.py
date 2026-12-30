@@ -38,7 +38,6 @@ class _CachedPlan:
     loop_repeat_modes: Mapping[tuple[NodePath, NodePath], PipeMode]
     resolved_refs: Mapping[NodePath, ResolvedRef]
     saved_output_paths: frozenset[NodePath]
-    extension_kinds: frozenset[str]
 
     def materialize(self, root: AnyNode) -> CompiledFlow:
         return CompiledFlow(
@@ -49,7 +48,6 @@ class _CachedPlan:
             loop_repeat_modes=self.loop_repeat_modes,
             resolved_refs=self.resolved_refs,
             saved_output_paths=self.saved_output_paths,
-            extension_kinds=self.extension_kinds,
         )
 
 
@@ -90,7 +88,6 @@ def _compile_plan(root: AnyNode) -> _CachedPlan:
         loop_repeat_modes=_helpers.freeze_mapping(state.loop_repeat_modes),
         resolved_refs=_helpers.freeze_mapping(state.resolved_refs),
         saved_output_paths=saved_output_paths,
-        extension_kinds=frozenset(state.extension_kinds),
     )
 
 
@@ -184,7 +181,6 @@ class _CompileState:
         default_factory=dict
     )
     resolved_refs: dict[NodePath, ResolvedRef] = field(default_factory=dict)
-    extension_kinds: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True, slots=True)
@@ -231,8 +227,6 @@ def _compile_any_node(
             return _compile_loop(node, ctx, state)
         case nodes.Alias():
             return _compile_alias(node, ctx, state)
-        case nodes.Extension():
-            return _compile_extension(node, ctx, state)
         case _ as unreachable:
             _assert_never(unreachable)
 
@@ -466,41 +460,6 @@ def _compile_alias(
     return _export_output_target(node, result.output, target)
 
 
-def _compile_extension(
-    node: nodes.Extension, ctx: _CompileContext, state: _CompileState
-) -> _CompileResult:
-    _require_no_bind(node, ctx.pending_bind)
-    segment = _node_path.extension_segment(node.kind, node.name)
-    state.extension_kinds.add(node.kind)
-    child_overrides: dict[str, Any] = {"pending_bind": _NO_BIND}
-    if node.child_pipe != "inherit":
-        child_overrides["is_entry"] = False
-        child_overrides["pipe"] = (
-            _PIPE_SINGLE if node.child_pipe == "single" else _PIPE_EMPTY
-        )
-    for index, child in enumerate(node.children):
-        child_ctx = replace(
-            ctx,
-            static_path=(
-                *ctx.static_path,
-                segment,
-                _node_path.extension_child_segment(index),
-            ),
-            relative_path=(),
-            scope_depth=ctx.scope_depth + 1,
-            bind_depth=0,
-            **child_overrides,
-        )
-        _compile_any_node(nodes._as_node(child), child_ctx, state)
-    output_shape = _PIPE_EMPTY if node.pipe_out == "empty" else _PIPE_SINGLE
-    target = ResolvedRef(
-        target_static_path=(*ctx.static_path, segment),
-        scope_depth=ctx.scope_depth,
-        relative_path=(*ctx.relative_path, segment),
-    )
-    return _export_output_target(node, output_shape, target)
-
-
 # --- Bottom Helpers: Parameter-Count Checking & Loop Frontier Recheck ---
 
 
@@ -673,8 +632,6 @@ def _describe_output_target(target: Flow[Any]) -> str:
         return f"node {target.spec.name!r}"
     if isinstance(target, nodes.Alias):
         return f"alias {target.alias!r}"
-    if isinstance(target, nodes.Extension):
-        return f"extension {target.kind}:{target.name!r}"
     if isinstance(target, nodes.Bound):
         return f"bound {_describe_output_target(target.target)}"
     return type(target).__name__
@@ -733,8 +690,8 @@ def _require_no_bind(node: Flow[Any], pending_bind: _PendingBind) -> None:
     if not pending_bind.is_empty:
         del node
         raise FlowDefinitionError(
-            "Cannot pre-fill arguments directly on route() / each() / fallback / "
-            "extension(); pre-fill an inner node instead"
+            "Cannot pre-fill arguments directly on route() / each() / fallback; "
+            "pre-fill an inner node instead"
         )
 
 
@@ -838,24 +795,6 @@ def _check_loop_catch(
         )
 
 
-def _check_loop_extension(
-    node: nodes.Extension,
-    static_path: NodePath,
-    pending_bind: _PendingBind,
-    repeat: _LoopRepeatSpec,
-) -> None:
-    _require_no_bind(node, pending_bind)
-    if node.child_pipe == "inherit":
-        segment = _node_path.extension_segment(node.kind, node.name)
-        for index, child in enumerate(node.children):
-            _check_loop_entry_frontier(
-                nodes._as_node(child),
-                (*static_path, segment, _node_path.extension_child_segment(index)),
-                _NO_BIND,
-                repeat,
-            )
-
-
 def _check_loop_entry_frontier(
     node: AnyNode,
     static_path: NodePath,
@@ -910,8 +849,6 @@ def _check_loop_entry_frontier(
                 pending_bind,
                 repeat,
             )
-        case nodes.Extension():
-            _check_loop_extension(node, static_path, pending_bind, repeat)
         case _ as unreachable:
             _assert_never(unreachable)
 

@@ -471,12 +471,16 @@ def _require_optional_str(data: Mapping[str, Any], key: str) -> str | None:
 
 
 def _parse_nested_error(
-    cls: type[ErrorRecord], raw: Any, *, field_name: str
+    cls: type[ErrorRecord],
+    raw: Any,
+    *,
+    field_name: str,
+    seen: frozenset[int],
 ) -> ErrorRecord:
     if isinstance(raw, cls):
         return raw
     if isinstance(raw, Mapping):
-        return _error_record_from_dict(cls, raw)
+        return _error_record_from_dict(cls, raw, seen)
     raise TypeError(
         f"ErrorRecord.{field_name} must be a Mapping or ErrorRecord, "
         f"got {type(raw).__name__}"
@@ -484,12 +488,18 @@ def _parse_nested_error(
 
 
 def _error_record_from_dict(
-    cls: type[ErrorRecord], data: Mapping[str, Any]
+    cls: type[ErrorRecord],
+    data: Mapping[str, Any],
+    seen: frozenset[int] = frozenset(),
 ) -> ErrorRecord:
     if not isinstance(data, Mapping):
         raise TypeError(
             f"ErrorRecord.from_dict() expects a Mapping, got {type(data).__name__}"
         )
+    data_id = id(data)
+    if data_id in seen:
+        raise ValueError("Cyclic ErrorRecord mapping")
+    next_seen = seen | {data_id}
     type_name = _require_field_str(data, "type_name")
     raw_mro = data["type_mro"]
     if isinstance(raw_mro, (str, bytes, bytearray)) or not isinstance(
@@ -512,7 +522,7 @@ def _error_record_from_dict(
     cause = (
         None
         if raw_cause is None
-        else _parse_nested_error(cls, raw_cause, field_name="cause")
+        else _parse_nested_error(cls, raw_cause, field_name="cause", seen=next_seen)
     )
     raw_subs = data.get("sub_errors", ())
     if isinstance(raw_subs, (str, bytes, bytearray)) or not isinstance(
@@ -523,7 +533,8 @@ def _error_record_from_dict(
             f"got {type(raw_subs).__name__}"
         )
     sub_errors = tuple(
-        _parse_nested_error(cls, item, field_name="sub_errors") for item in raw_subs
+        _parse_nested_error(cls, item, field_name="sub_errors", seen=next_seen)
+        for item in raw_subs
     )
     attempts = data.get("attempts", 1)
     if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 1:

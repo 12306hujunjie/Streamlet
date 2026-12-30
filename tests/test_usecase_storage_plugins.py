@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import concurrent.futures
 import copy
+import gc
 import pickle
+import weakref
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Any
@@ -784,3 +786,173 @@ async def test_error_record_and_node_state_dict_validation_and_compat() -> None:
         await tracker.get_run("r1", store="bad")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="StateStore"):
         await CheckpointMiddleware().clear_run("r1", store="bad")  # type: ignore[arg-type]
+
+
+async def test_nested_arun_does_not_pollute_outer_attempt_tracking() -> None:
+    inner_rt = Runtime()
+    tracker = RunTrackerMiddleware()
+    outer_rt = Runtime(middlewares=default_middlewares(before_retry=[tracker]))
+    inner_tries = 0
+
+    @node(retry=RetryPolicy(max_attempts=3, delay_seconds=0.0))
+    async def inner_flaky() -> int:
+        nonlocal inner_tries
+        inner_tries += 1
+        if inner_tries < 3:
+            raise ValueError(f"inner-{inner_tries}")
+        return 42
+
+    @node
+    async def outer_ok() -> int:
+        return await inner_rt.arun(inner_flaky)
+
+    @node(fallback=lambda err: err)
+    async def outer_fail_after_nested() -> int:
+        nonlocal inner_tries
+        inner_tries = 0
+        val = await inner_rt.arun(inner_flaky)
+        raise RuntimeError(f"outer-fail:{val}")
+
+    assert await outer_rt.arun_with(outer_ok, run_id="nest-ok") == 42
+    assert inner_tries == 3
+    ok_state = (await tracker.get_run("nest-ok"))["/@outer_ok"]
+    assert ok_state.status == "succeeded" and ok_state.attempt == 1
+
+    fb_err = await outer_rt.arun_with(outer_fail_after_nested, run_id="nest-fb")
+    assert isinstance(fb_err, ErrorRecord)
+    assert fb_err.attempts == 1
+    assert fb_err.message == "outer-fail:42"
+    fb_state = (await tracker.get_run("nest-fb"))["/@outer_fail_after_nested"]
+    assert fb_state.status == "succeeded" and fb_state.attempt == 1
+
+
+async def test_checkpoint_skips_dynamic_subflow_ast_on_json_and_memory_stores() -> None:
+    class _JsonStore:
+        def __init__(self) -> None:
+            self._data: dict[str, dict[str, bytes]] = {}
+            self._ser = JsonSerializer()
+
+        async def get(self, namespace: str, key: str) -> tuple[bool, Any]:
+            bucket = self._data.get(namespace)
+            if bucket is None or key not in bucket:
+                return (False, None)
+            return (True, self._ser.loads(bucket[key]))
+
+        async def set(self, namespace: str, key: str, value: Any) -> None:
+            self._data.setdefault(namespace, {})[key] = self._ser.dumps(value)
+
+        async def delete(self, namespace: str, key: str) -> None:
+            if namespace in self._data:
+                self._data[namespace].pop(key, None)
+
+        async def list_items(self, namespace: str) -> Mapping[str, Any]:
+            bucket = self._data.get(namespace, {})
+            return MappingProxyType({k: self._ser.loads(v) for k, v in bucket.items()})
+
+        async def clear_namespace(self, namespace: str) -> None:
+            self._data.pop(namespace, None)
+
+    leaf_calls = 0
+
+    @node
+    def leaf_step() -> int:
+        nonlocal leaf_calls
+        leaf_calls += 1
+        return 99
+
+    @node
+    def make_subflow() -> Flow[int]:
+        return leaf_step
+
+    json_store = _JsonStore()
+    cp = CheckpointMiddleware()
+    rt_json = Runtime(
+        store=json_store,
+        serializer=JsonSerializer(),
+        middlewares=default_middlewares(before_retry=[cp]),
+    )
+    assert await rt_json.arun_with(make_subflow, run_id="sub-json") == 99
+    assert await rt_json.arun_with(make_subflow, run_id="sub-json") == 99
+    assert leaf_calls == 1
+    cp_items = await json_store.list_items("checkpoint:sub-json")
+    assert all("/@make_subflow:" not in key for key in cp_items)
+    assert any("/@make_subflow/$sub/@leaf_step:" in key for key in cp_items)
+
+    mem_store = MemoryStore()
+    rt_mem = Runtime(
+        store=mem_store,
+        middlewares=default_middlewares(before_retry=[CheckpointMiddleware()]),
+    )
+
+    async def _run_self_capturing_subflow() -> weakref.ref[Flow[Any]]:
+        holder: list[Flow[Any]] = []
+
+        @node
+        def inner_leaf() -> int:
+            return len(holder)
+
+        subflow = inner_leaf >> node(lambda x: x + 1, name="bump")
+        holder.append(subflow)
+
+        @node
+        def factory() -> Flow[int]:
+            return subflow
+
+        assert await rt_mem.arun_with(factory, run_id="sub-gc") == 2
+        return weakref.ref(subflow)
+
+    sub_ref = await _run_self_capturing_subflow()
+    mem_items = await mem_store.list_items("checkpoint:sub-gc")
+    assert all(not isinstance(val, Flow) for val in mem_items.values())
+    gc.collect()
+    assert sub_ref() is None
+
+
+def test_error_record_from_dict_cycle_detection_and_dag_sharing() -> None:
+    self_cause: dict[str, Any] = {
+        "type_name": "builtins.ValueError",
+        "type_mro": ["builtins.ValueError", "builtins.Exception"],
+        "message": "loop",
+    }
+    self_cause["cause"] = self_cause
+    with pytest.raises(ValueError, match="Cyclic ErrorRecord mapping"):
+        ErrorRecord.from_dict(self_cause)
+
+    node_a: dict[str, Any] = {
+        "type_name": "builtins.RuntimeError",
+        "type_mro": ["builtins.RuntimeError"],
+        "message": "a",
+    }
+    node_b: dict[str, Any] = {
+        "type_name": "builtins.ValueError",
+        "type_mro": ["builtins.ValueError"],
+        "message": "b",
+        "cause": node_a,
+    }
+    node_a["cause"] = node_b
+    with pytest.raises(ValueError, match="Cyclic ErrorRecord mapping"):
+        ErrorRecord.from_dict(node_a)
+
+    self_sub: dict[str, Any] = {
+        "type_name": "builtins.ExceptionGroup",
+        "type_mro": ["builtins.ExceptionGroup"],
+        "message": "grp",
+    }
+    self_sub["sub_errors"] = [self_sub]
+    with pytest.raises(ValueError, match="Cyclic ErrorRecord mapping"):
+        ErrorRecord.from_dict(self_sub)
+
+    shared_leaf = {
+        "type_name": "builtins.KeyError",
+        "type_mro": ["builtins.KeyError"],
+        "message": "k",
+    }
+    dag = {
+        "type_name": "builtins.ExceptionGroup",
+        "type_mro": ["builtins.ExceptionGroup"],
+        "message": "dag",
+        "sub_errors": [shared_leaf, shared_leaf],
+    }
+    parsed = ErrorRecord.from_dict(dag)
+    assert len(parsed.sub_errors) == 2
+    assert parsed.sub_errors[0] == parsed.sub_errors[1]

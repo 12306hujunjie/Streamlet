@@ -31,7 +31,13 @@ from typing import Any, Final, cast
 import anyio
 
 from streamlet import _concurrency, _helpers, _node_path, _session, nodes
-from streamlet._context import NO_PIPE, NextCall, NodeCall, RunState
+from streamlet._context import (
+    NO_PIPE,
+    NextCall,
+    NodeCall,
+    RunState,
+    _reset_attempt_tracker,
+)
 from streamlet._helpers import EMPTY_MAPPING
 from streamlet._session import EvalContext
 from streamlet.compiler import CompiledFlow, PipeMode, compile_flow
@@ -136,6 +142,7 @@ class LocalRunner:
         with (
             _concurrency._prevent_concurrency_reentry(id(self), self.concurrency),
             _concurrency._reset_cancel_scopes(),
+            _reset_attempt_tracker(),
         ):
             return await session.eval_root(compiled.root, root_ctx)
 

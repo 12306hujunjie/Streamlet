@@ -6,6 +6,7 @@ from collections.abc import Callable
 from typing import Any
 
 from streamlet._context import NextCall, NodeCall
+from streamlet.nodes import Flow
 from streamlet.storage.protocol import StateStore
 
 
@@ -61,7 +62,8 @@ class CheckpointMiddleware:
         if found:
             return cached
         result = await call_next(call)
-        await target_store.set(namespace, key, result)
+        if not isinstance(result, Flow):
+            await target_store.set(namespace, key, result)
         return result
 
     async def clear_run(self, run_id: str, *, store: StateStore | None = None) -> None:
@@ -76,8 +78,9 @@ class CheckpointMiddleware:
         if self._store is not None:
             return self._store
         if call.state is not None:
-            self._bound_store = call.state.store
-            return self._bound_store
+            store = call.state.store
+            self._bound_store = store
+            return store
         raise RuntimeError(
             "CheckpointMiddleware has no StateStore: pass store= to "
             "CheckpointMiddleware(...) or run via Runtime(store=...)"

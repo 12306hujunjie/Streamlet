@@ -215,8 +215,9 @@ class RunTrackerMiddleware:
         if self._store is not None:
             return self._store
         if call.state is not None:
-            self._bound_store = call.state.store
-            return self._bound_store
+            store = call.state.store
+            self._bound_store = store
+            return store
         raise RuntimeError(
             "RunTrackerMiddleware has no StateStore: pass store= to "
             "RunTrackerMiddleware(...) or run via Runtime(store=...)"

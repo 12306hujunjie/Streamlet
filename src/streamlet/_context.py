@@ -343,6 +343,30 @@ def _record_attempt(attempt: int) -> None:
         box[0] = attempt
 
 
+class _ResetAttemptTrackerScope(AbstractContextManager[None]):
+    __slots__ = ("_token",)
+
+    def __init__(self) -> None:
+        self._token: Token[list[int] | None] | None = None
+
+    def __enter__(self) -> None:
+        self._token = _CURRENT_ATTEMPT_BOX.set(None)
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        if self._token is not None:
+            _CURRENT_ATTEMPT_BOX.reset(self._token)
+            self._token = None
+
+
+def _reset_attempt_tracker() -> AbstractContextManager[None]:
+    return _ResetAttemptTrackerScope()
+
+
 # --- Private State, Timeout, and Reconstruction Helpers ---
 
 
@@ -352,14 +376,16 @@ _CURRENT_CONTEXT: ContextVar[FlowContext | None] = ContextVar(
 
 
 class _FlowContextScope(AbstractContextManager[FlowContext]):
-    __slots__ = ("_ctx", "_token")
+    __slots__ = ("_ctx", "_token", "_attempt_token")
 
     def __init__(self, ctx: FlowContext) -> None:
         self._ctx = ctx
         self._token: Token[FlowContext | None] | None = None
+        self._attempt_token: Token[list[int] | None] | None = None
 
     def __enter__(self) -> FlowContext:
         self._token = _CURRENT_CONTEXT.set(self._ctx)
+        self._attempt_token = _CURRENT_ATTEMPT_BOX.set(None)
         return self._ctx
 
     def __exit__(
@@ -368,6 +394,9 @@ class _FlowContextScope(AbstractContextManager[FlowContext]):
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
+        if self._attempt_token is not None:
+            _CURRENT_ATTEMPT_BOX.reset(self._attempt_token)
+            self._attempt_token = None
         if self._token is not None:
             _CURRENT_CONTEXT.reset(self._token)
             self._token = None

@@ -11,6 +11,7 @@ composing, and running workflows. Advanced building blocks live in
 
 from __future__ import annotations
 
+from streamlet._context import RunState, current_context
 from streamlet.exceptions import (
     ErrorRecord,
     FlowDefinitionError,
@@ -28,7 +29,6 @@ from streamlet.flow import (
     parallel,
     route,
 )
-from streamlet.plugins import RunState, current_context
 from streamlet.runtime import Runtime
 from streamlet.spec import RetryPolicy
 

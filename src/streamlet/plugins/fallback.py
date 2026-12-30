@@ -78,7 +78,7 @@ async def _invoke_fallback(
     fallback_call = replace(
         call,
         last_error=error_record,
-        timeout_seconds=None,
+        timeout=None,
     )
     if _helpers.is_async_callable(target):
         with use_flow_context(_build_flow_context(fallback_call)):

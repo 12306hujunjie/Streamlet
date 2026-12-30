@@ -232,24 +232,21 @@ def bind_signature(
     signature: inspect.Signature,
     args: tuple[Any, ...],
     kwargs: Mapping[str, Any],
-    *,
-    partial: bool = False,
 ) -> inspect.BoundArguments:
     """Bind ``args``/``kwargs`` to ``signature`` with ``POSITIONAL_ONLY + **kw``.
 
     Python routes keyword arguments whose name matches an omitted optional
     ``POSITIONAL_ONLY`` parameter into ``**kwargs``, whereas stdlib
     ``Signature.bind`` raises ``TypeError``. Separating those keys before
-    binding keeps compile-time and validation binding faithful to runtime calls.
+    binding keeps validation binding faithful to runtime calls.
     """
-    bind_fn = signature.bind_partial if partial else signature.bind
     params = tuple(signature.parameters.values())
     var_kw_name = next(
         (param.name for param in params if param.kind is inspect.Parameter.VAR_KEYWORD),
         None,
     )
     if var_kw_name is None or not kwargs:
-        return bind_fn(*args, **kwargs)
+        return signature.bind(*args, **kwargs)
     pos_only = {
         param.name
         for param in params
@@ -257,9 +254,9 @@ def bind_signature(
     }
     pos_only_kwargs = {key: value for key, value in kwargs.items() if key in pos_only}
     if not pos_only_kwargs:
-        return bind_fn(*args, **kwargs)
+        return signature.bind(*args, **kwargs)
     rest_kwargs = {key: value for key, value in kwargs.items() if key not in pos_only}
-    bound = bind_fn(*args, **rest_kwargs)
+    bound = signature.bind(*args, **rest_kwargs)
     existing = dict(bound.arguments.get(var_kw_name, ()))
     bound.arguments[var_kw_name] = {
         key: (pos_only_kwargs[key] if key in pos_only_kwargs else existing[key])

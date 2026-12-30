@@ -152,7 +152,7 @@ class CompiledFlow:
 
     root: Flow[Any]
     structure_hash: str
-    node_specs: Mapping[str, NodeSpec]
+    node_specs: Mapping[NodePath, NodeSpec]
     pipe_modes: Mapping[NodePath, PipeMode]
     loop_repeat_modes: Mapping[tuple[NodePath, NodePath], PipeMode]
 

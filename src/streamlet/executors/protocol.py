@@ -19,7 +19,8 @@ class NodeExecutor(Protocol):
     Required members:
         - ``tags`` property returning ``frozenset[str]`` (or ``set[str]``).
           Executors registered in ``Runtime(executors=...)`` must advertise a
-          non-empty tag set; use ``default_executor=`` for an untagged fallback.
+          non-empty tag set (may include ``"*"`` for wildcard routing over
+          tagged nodes); use ``default_executor=`` for an untagged fallback.
         - ``async def execute(self, call: NodeCall) -> Any``
 
     Note:

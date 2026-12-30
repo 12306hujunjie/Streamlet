@@ -14,6 +14,7 @@ from typing import Any, Final, TypeAlias
 
 import anyio
 import anyio.from_thread
+import anyio.to_thread
 
 from streamlet import _helpers
 from streamlet._helpers import EMPTY_MAPPING
@@ -64,6 +65,11 @@ class RunState:
         self._store = store
         self._run_id = run_id
         self._namespace = f"state:{run_id}"
+
+    @property
+    def store(self) -> StateStore:
+        """Return the underlying :class:`~streamlet.storage.StateStore` backend."""
+        return self._store
 
     @property
     def run_id(self) -> str:
@@ -221,7 +227,7 @@ class NodeCall:
     args: tuple[Any, ...] = ()
     kwargs: Mapping[str, Any] = EMPTY_MAPPING
     attempt: int = 1
-    timeout_seconds: float | None = None
+    timeout: float | None = None
     retry: RetryPolicy | None = None
     metadata: Mapping[str, Any] = EMPTY_MAPPING
     resources: Mapping[str, Any] = EMPTY_MAPPING
@@ -245,7 +251,7 @@ class NodeCall:
 
     def remaining_timeout(self) -> float | None:
         """Return remaining seconds for this attempt, or ``None`` if unbounded."""
-        return _compute_remaining_timeout(self._deadline_mono, self.timeout_seconds)
+        return _compute_remaining_timeout(self._deadline_mono, self.timeout)
 
     def is_cancelled(self) -> bool:
         """Return ``True`` when cancellation or timeout has been signaled."""
@@ -277,16 +283,23 @@ def run_node_callable_sync(call: NodeCall) -> Any:
 
 
 async def run_node_callable(call: NodeCall) -> Any:
-    """Invoke a sync or async ``NodeCall`` with :func:`current_context` mounted."""
-    with use_flow_context(_build_flow_context(call)):
-        if call.spec.is_async:
+    """Invoke a sync or async ``NodeCall`` with :func:`current_context` mounted.
+
+    Async nodes execute directly on the active event loop; synchronous nodes
+    are offloaded to an AnyIO worker thread so they do not block the loop and
+    can safely call ``ctx.state.*_sync()``.
+    """
+    if call.spec.is_async:
+        with use_flow_context(_build_flow_context(call)):
             return await call.spec.fn(*call.args, **call.kwargs)
-        return _check_sync_result(
-            call.spec, call.spec.fn(*call.args, **call.kwargs), node_path=call.node_path
-        )
+    return await anyio.to_thread.run_sync(
+        run_node_callable_sync,
+        call,
+        abandon_on_cancel=True,
+    )
 
 
-# --- Attempt Tracking Across Fallback & Retry Middlewares ---
+# --- Attempt Tracking Across Fallback, Retry & Tracker Middlewares ---
 
 
 _CURRENT_ATTEMPT_BOX: ContextVar[list[int] | None] = ContextVar(
@@ -295,13 +308,15 @@ _CURRENT_ATTEMPT_BOX: ContextVar[list[int] | None] = ContextVar(
 
 
 class _AttemptTrackerScope(AbstractContextManager[list[int]]):
-    __slots__ = ("_box", "_token")
+    __slots__ = ("_box", "_parent", "_token")
 
     def __init__(self, initial: int) -> None:
         self._box = [initial]
+        self._parent: list[int] | None = None
         self._token: Token[list[int] | None] | None = None
 
     def __enter__(self) -> list[int]:
+        self._parent = _CURRENT_ATTEMPT_BOX.get()
         self._token = _CURRENT_ATTEMPT_BOX.set(self._box)
         return self._box
 
@@ -311,6 +326,8 @@ class _AttemptTrackerScope(AbstractContextManager[list[int]]):
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
+        if self._parent is not None and self._box[0] > self._parent[0]:
+            self._parent[0] = self._box[0]
         if self._token is not None:
             _CURRENT_ATTEMPT_BOX.reset(self._token)
             self._token = None
@@ -386,24 +403,21 @@ def _run_state_sync(
             f"thread; use 'await ctx.state.{method_name}(...)' instead"
         )
     try:
-        return anyio.from_thread.run(coro_fn, *args)
-    except RuntimeError as exc:
-        raise RuntimeError(
-            f"ctx.state.{method_name}_sync() requires an active AnyIO worker thread "
-            f"(e.g. a sync @node); use 'await ctx.state.{method_name}(...)' in "
-            "async code"
-        ) from exc
+        anyio.from_thread.check_cancelled()
+    except RuntimeError:
+        return anyio.run(coro_fn, *args)
+    return anyio.from_thread.run(coro_fn, *args)
 
 
 def _compute_remaining_timeout(
     deadline_mono: float | None,
-    timeout_seconds: float | None,
+    timeout: float | None,
 ) -> float | None:
     bounds: list[float] = []
     if deadline_mono is not None:
         bounds.append(deadline_mono - time.monotonic())
-    if timeout_seconds is not None:
-        bounds.append(timeout_seconds)
+    if timeout is not None:
+        bounds.append(timeout)
     if not bounds:
         return None
     return max(0.0, min(bounds))

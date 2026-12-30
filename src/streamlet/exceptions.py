@@ -54,13 +54,13 @@ class NodeTimeoutError(StreamletError, TimeoutError):
         self,
         message: str,
         *,
-        timeout_seconds: float | None = None,
+        timeout: float | None = None,
         node_name: str | None = None,
         node_path: str | None = None,
         retryable: bool | None = None,
         context: Mapping[str, Any] | None = None,
     ) -> None:
-        self.timeout_seconds = timeout_seconds
+        self.timeout = timeout
         super().__init__(
             message,
             node_name=node_name,
@@ -178,6 +178,15 @@ class ErrorRecord:
             attempts=attempts,
             include_exception=True,
         )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this error record into a pure JSON-compatible dictionary."""
+        return _error_record_to_dict(self, frozenset())
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ErrorRecord:
+        """Reconstruct an :class:`ErrorRecord` from a :meth:`to_dict` mapping."""
+        return _error_record_from_dict(cls, data)
 
     def __reduce__(self) -> tuple[Any, ...]:
         return (
@@ -417,6 +426,118 @@ def _error_record_from_exception(
         sub_errors=sub_errors,
         attempts=_resolve_attempts(exc, attempts),
         exception=exc if include_exception else None,
+    )
+
+
+def _error_record_to_dict(record: ErrorRecord, seen: frozenset[int]) -> dict[str, Any]:
+    next_seen = seen | {id(record)}
+    cause_dict = (
+        _error_record_to_dict(record.cause, next_seen)
+        if record.cause is not None and id(record.cause) not in next_seen
+        else None
+    )
+    sub_dicts = [
+        _error_record_to_dict(sub, next_seen)
+        for sub in record.sub_errors
+        if id(sub) not in next_seen
+    ]
+    return {
+        "type_name": record.type_name,
+        "type_mro": list(record.type_mro),
+        "message": record.message,
+        "retryable": record.retryable,
+        "cause": cause_dict,
+        "node_name": record.node_name,
+        "node_path": record.node_path,
+        "sub_errors": sub_dicts,
+        "attempts": record.attempts,
+    }
+
+
+def _require_field_str(data: Mapping[str, Any], key: str) -> str:
+    value = data[key]
+    if not isinstance(value, str):
+        raise TypeError(f"ErrorRecord.{key} must be a str, got {type(value).__name__}")
+    return value
+
+
+def _require_optional_str(data: Mapping[str, Any], key: str) -> str | None:
+    value = data.get(key)
+    if value is not None and not isinstance(value, str):
+        raise TypeError(
+            f"ErrorRecord.{key} must be str or None, got {type(value).__name__}"
+        )
+    return value
+
+
+def _parse_nested_error(
+    cls: type[ErrorRecord], raw: Any, *, field_name: str
+) -> ErrorRecord:
+    if isinstance(raw, cls):
+        return raw
+    if isinstance(raw, Mapping):
+        return _error_record_from_dict(cls, raw)
+    raise TypeError(
+        f"ErrorRecord.{field_name} must be a Mapping or ErrorRecord, "
+        f"got {type(raw).__name__}"
+    )
+
+
+def _error_record_from_dict(
+    cls: type[ErrorRecord], data: Mapping[str, Any]
+) -> ErrorRecord:
+    if not isinstance(data, Mapping):
+        raise TypeError(
+            f"ErrorRecord.from_dict() expects a Mapping, got {type(data).__name__}"
+        )
+    type_name = _require_field_str(data, "type_name")
+    raw_mro = data["type_mro"]
+    if isinstance(raw_mro, (str, bytes, bytearray)) or not isinstance(
+        raw_mro, (list, tuple)
+    ):
+        raise TypeError(
+            f"ErrorRecord.type_mro must be a list or tuple of str, "
+            f"got {type(raw_mro).__name__}"
+        )
+    type_mro = tuple(raw_mro)
+    if any(not isinstance(item, str) for item in type_mro):
+        raise TypeError("ErrorRecord.type_mro elements must be str")
+    message = _require_field_str(data, "message")
+    retryable = data.get("retryable", False)
+    if not isinstance(retryable, bool):
+        raise TypeError(
+            f"ErrorRecord.retryable must be bool, got {type(retryable).__name__}"
+        )
+    raw_cause = data.get("cause")
+    cause = (
+        None
+        if raw_cause is None
+        else _parse_nested_error(cls, raw_cause, field_name="cause")
+    )
+    raw_subs = data.get("sub_errors", ())
+    if isinstance(raw_subs, (str, bytes, bytearray)) or not isinstance(
+        raw_subs, (list, tuple)
+    ):
+        raise TypeError(
+            f"ErrorRecord.sub_errors must be a list or tuple, "
+            f"got {type(raw_subs).__name__}"
+        )
+    sub_errors = tuple(
+        _parse_nested_error(cls, item, field_name="sub_errors") for item in raw_subs
+    )
+    attempts = data.get("attempts", 1)
+    if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 1:
+        raise ValueError(f"ErrorRecord.attempts must be an int >= 1, got {attempts!r}")
+    return cls(
+        type_name=type_name,
+        type_mro=type_mro,
+        message=message,
+        retryable=retryable,
+        cause=cause,
+        node_name=_require_optional_str(data, "node_name"),
+        node_path=_require_optional_str(data, "node_path"),
+        sub_errors=sub_errors,
+        attempts=attempts,
     )
 
 

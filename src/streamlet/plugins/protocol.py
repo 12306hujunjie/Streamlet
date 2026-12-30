@@ -1,13 +1,10 @@
-"""Layer 6a: Middleware structural protocol and companion re-exports."""
+"""Layer 6a: Structural Middleware protocol for leaf node interception."""
 
 from __future__ import annotations
 
 from typing import Any, Protocol, runtime_checkable
 
 from streamlet._context import NextCall, NodeCall
-from streamlet.executors import NodeExecutor as NodeExecutor
-from streamlet.serializers import dumps as dumps
-from streamlet.serializers import loads as loads
 
 
 @runtime_checkable
@@ -32,9 +29,4 @@ class Middleware(Protocol):
         """Intercept ``call`` and delegate downstream via ``call_next``."""
 
 
-__all__ = [
-    "Middleware",
-    "NodeExecutor",
-    "dumps",
-    "loads",
-]
+__all__ = ["Middleware"]

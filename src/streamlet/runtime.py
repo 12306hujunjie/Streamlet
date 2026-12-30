@@ -2,8 +2,8 @@
 
 :class:`Runtime` is the single Composition Root of Streamlet: it is the only
 module that wires concrete default implementations (:class:`LocalRunner`,
-:class:`LocalExecutor`, :class:`MemoryStore`, and core middlewares via
-:func:`default_middlewares`: :class:`FallbackMiddleware`,
+:class:`LocalExecutor`, :class:`MemoryStore`, :class:`CloudPickleSerializer`,
+and core middlewares via :func:`default_middlewares`: :class:`FallbackMiddleware`,
 :class:`RetryMiddleware`, :class:`PydanticValidationMiddleware`, and
 :class:`TimeoutMiddleware`, with :class:`LoggingMiddleware` available on
 demand). Opt-in stateful plugins (:class:`RunTrackerMiddleware` and
@@ -41,6 +41,7 @@ from streamlet.plugins import (
     TimeoutMiddleware,
 )
 from streamlet.runners import FlowRunner, LocalRunner
+from streamlet.serializers import CloudPickleSerializer, Serializer
 from streamlet.storage import MemoryStore, StateStore
 
 OutT_co = TypeVar("OutT_co", covariant=True)
@@ -102,6 +103,7 @@ class Runtime:
         default_executor: NodeExecutor | None = None,
         strict_tags: bool = False,
         store: StateStore | None = None,
+        serializer: Serializer | None = None,
     ) -> None: ...
 
     def __init__(
@@ -116,6 +118,7 @@ class Runtime:
         default_executor: NodeExecutor | None = None,
         strict_tags: bool = False,
         store: StateStore | None = None,
+        serializer: Serializer | None = None,
     ) -> None:
         validated_strict = _helpers.validate_bool("strict_tags", strict_tags)
         if runner is not None:
@@ -129,6 +132,7 @@ class Runtime:
                         concurrency,
                         validate,
                         store,
+                        serializer,
                     )
                 )
                 or bool(executors)
@@ -155,6 +159,7 @@ class Runtime:
             else tuple(middlewares)
         )
         effective_store = _validate_store(store)
+        effective_serializer = _validate_serializer(serializer)
         local_runner = LocalRunner(
             default_executor=(
                 default_executor if default_executor is not None else LocalExecutor()
@@ -165,6 +170,7 @@ class Runtime:
             concurrency=concurrency,
             strict_tags=validated_strict,
             store=effective_store,
+            serializer=effective_serializer,
         )
         object.__setattr__(self, "_runner", local_runner)
 
@@ -305,6 +311,7 @@ class Runtime:
         default_executor: NodeExecutor | None | EllipsisType = ...,
         strict_tags: bool | EllipsisType = ...,
         store: StateStore | None | EllipsisType = ...,
+        serializer: Serializer | None | EllipsisType = ...,
     ) -> Runtime: ...
 
     def override(
@@ -319,6 +326,7 @@ class Runtime:
         default_executor: NodeExecutor | None | EllipsisType = ...,
         strict_tags: bool | EllipsisType = ...,
         store: StateStore | None | EllipsisType = ...,
+        serializer: Serializer | None | EllipsisType = ...,
     ) -> Runtime:
         """Derive a new immutable :class:`Runtime` overriding selected options."""
         current_middlewares = (
@@ -335,6 +343,7 @@ class Runtime:
                 "executors": executors,
                 "resources": resources,
                 "store": store,
+                "serializer": serializer,
             },
         )
         if not isinstance(runner, EllipsisType):
@@ -403,6 +412,13 @@ class Runtime:
         """Configured :class:`~streamlet.storage.StateStore` backing ``ctx.state``."""
         if isinstance(self._runner, LocalRunner):
             return self._runner.store
+        return None
+
+    @property
+    def serializer(self) -> Serializer | None:
+        """Configured :class:`~streamlet.serializers.Serializer` for this runtime."""
+        if isinstance(self._runner, LocalRunner):
+            return self._runner.serializer
         return None
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -551,6 +567,16 @@ def _validate_store(store: Any) -> StateStore:
     return store
 
 
+def _validate_serializer(serializer: Any) -> Serializer:
+    if serializer is None:
+        return CloudPickleSerializer()
+    if not isinstance(serializer, Serializer):
+        raise TypeError(
+            f"serializer must implement Serializer, got {type(serializer).__name__}"
+        )
+    return serializer
+
+
 def _toggle_validation_middleware(
     current: tuple[Middleware, ...], validate: bool
 ) -> tuple[Middleware, ...]:
@@ -608,6 +634,7 @@ def _build_local_updates(
         "executors": tuple,
         "resources": lambda val: EMPTY_MAPPING if val is None else val,
         "store": _validate_store,
+        "serializer": _validate_serializer,
     }
     for key, value in raw_fields.items():
         if not isinstance(value, EllipsisType):

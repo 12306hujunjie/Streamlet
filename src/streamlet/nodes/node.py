@@ -12,7 +12,7 @@ from streamlet._node_path import NodePath
 from streamlet._session import EvalContext, RunSession
 from streamlet.exceptions import ErrorRecord, FlowDefinitionError
 from streamlet.nodes.base import Flow
-from streamlet.spec import NodeSpec
+from streamlet.spec import NodeSpec, RetryPolicy
 
 P = ParamSpec("P")
 R_co = TypeVar("R_co", covariant=True)
@@ -31,14 +31,24 @@ class Node(Flow[R_co], Generic[P, R_co]):
         return cast(Callable[P, Any], self.spec.fn)
 
     @property
-    def id(self) -> str:
-        """Return the deterministic node identifier."""
-        return self.spec.id
-
-    @property
     def name(self) -> str:
         """Return the logical display and node-path name."""
         return self.spec.name
+
+    @property
+    def tags(self) -> frozenset[str]:
+        """Return capability tags declared on this leaf node."""
+        return self.spec.tags
+
+    @property
+    def retry(self) -> RetryPolicy | None:
+        """Return the configured retry policy, or ``None``."""
+        return self.spec.retry
+
+    @property
+    def timeout(self) -> float | None:
+        """Return the configured per-attempt timeout in seconds, or ``None``."""
+        return self.spec.timeout
 
     @property
     def discard_output(self) -> bool:
@@ -107,11 +117,14 @@ class Node(Flow[R_co], Generic[P, R_co]):
         return iter(())
 
     def hash_tokens(self) -> list[Any]:
-        """Return structure-hash tokens for this leaf node."""
+        """Return deterministic structure-hash tokens for this leaf node."""
         return [
             "Node",
-            self.spec.id,
+            _helpers.qualified_name(self.spec.fn),
             self.spec.name,
+            sorted(self.spec.tags),
+            self.spec.timeout,
+            _retry_hash_tokens(self.spec.retry),
             self.spec.discard_output,
             _helpers.qualified_name(self.spec.fallback)
             if self.spec.fallback is not None
@@ -134,12 +147,27 @@ class Node(Flow[R_co], Generic[P, R_co]):
         return (Node, (self.spec,))
 
     def __repr__(self) -> str:
-        parts = [repr(self.spec.id)]
-        if self.spec.name != self.spec.id.rsplit(".", 1)[-1]:
-            parts.append(f"name={self.spec.name!r}")
+        parts = [repr(self.spec.name)]
         if self.spec.fallback is not None:
             parts.append("fallback=...")
         return f"Node({', '.join(parts)})"
+
+
+def _retry_hash_tokens(policy: RetryPolicy | None) -> list[Any] | None:
+    if policy is None:
+        return None
+    return [
+        policy.max_attempts,
+        policy.delay_seconds,
+        policy.backoff_factor,
+        policy.max_delay_seconds,
+        policy.max_total_seconds,
+        [_helpers.qualified_name(exc_type) for exc_type in policy.retry_on],
+        policy.jitter,
+        _helpers.qualified_name(policy.retry_if)
+        if policy.retry_if is not None
+        else None,
+    ]
 
 
 __all__ = ["Node"]

@@ -220,7 +220,6 @@ def node(
     fn: Callable[P, Any],
     /,
     *,
-    id: str | None = None,
     name: str | None = None,
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
@@ -236,7 +235,6 @@ def node(
     fn: Callable[P, Coroutine[Any, Any, Flow[R]]],
     /,
     *,
-    id: str | None = None,
     name: str | None = None,
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
@@ -252,7 +250,6 @@ def node(
     fn: Callable[P, Coroutine[Any, Any, R]],
     /,
     *,
-    id: str | None = None,
     name: str | None = None,
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
@@ -268,7 +265,6 @@ def node(
     fn: Callable[P, Flow[R]],
     /,
     *,
-    id: str | None = None,
     name: str | None = None,
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
@@ -284,7 +280,6 @@ def node(
     fn: Callable[P, R],
     /,
     *,
-    id: str | None = None,
     name: str | None = None,
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
@@ -300,7 +295,6 @@ def node(
     fn: Callable[P, Coroutine[Any, Any, Flow[R]]],
     /,
     *,
-    id: str | None = None,
     name: str | None = None,
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
@@ -317,7 +311,6 @@ def node(
     fn: Callable[P, Coroutine[Any, Any, Flow[R]]],
     /,
     *,
-    id: str | None = None,
     name: str | None = None,
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
@@ -333,7 +326,6 @@ def node(
     fn: Callable[P, Coroutine[Any, Any, R]],
     /,
     *,
-    id: str | None = None,
     name: str | None = None,
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
@@ -350,7 +342,6 @@ def node(
     fn: Callable[P, Coroutine[Any, Any, R]],
     /,
     *,
-    id: str | None = None,
     name: str | None = None,
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
@@ -366,7 +357,6 @@ def node(
     fn: Callable[P, Flow[R]],
     /,
     *,
-    id: str | None = None,
     name: str | None = None,
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
@@ -383,7 +373,6 @@ def node(
     fn: Callable[P, Flow[R]],
     /,
     *,
-    id: str | None = None,
     name: str | None = None,
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
@@ -399,7 +388,6 @@ def node(
     fn: Callable[P, R],
     /,
     *,
-    id: str | None = None,
     name: str | None = None,
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
@@ -416,7 +404,6 @@ def node(
     fn: Callable[P, R],
     /,
     *,
-    id: str | None = None,
     name: str | None = None,
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
@@ -432,7 +419,6 @@ def node(
     fn: Callable[P, Any],
     /,
     *,
-    id: str | None = None,
     name: str | None = None,
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
@@ -449,7 +435,6 @@ def node(
 @overload
 def node(
     *,
-    id: str | None = None,
     name: str | None = None,
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
@@ -463,7 +448,6 @@ def node(
 @overload
 def node(
     *,
-    id: str | None = None,
     name: str | None = None,
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
@@ -477,7 +461,6 @@ def node(
 @overload
 def node(
     *,
-    id: str | None = None,
     name: str | None = None,
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
@@ -491,7 +474,6 @@ def node(
 @overload
 def node(
     *,
-    id: str | None = None,
     name: str | None = None,
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
@@ -505,7 +487,6 @@ def node(
 @overload
 def node(
     *,
-    id: str | None = None,
     name: str | None = None,
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
@@ -519,7 +500,6 @@ def node(
 @overload
 def node(
     *,
-    id: str | None = None,
     name: str | None = None,
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
@@ -533,7 +513,6 @@ def node(
 @overload
 def node(
     *,
-    id: str | None = None,
     name: str | None = None,
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
@@ -548,7 +527,6 @@ def node(
     fn: Callable[..., Any] | None = None,
     /,
     *,
-    id: str | None = None,
     name: str | None = None,
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
@@ -563,8 +541,6 @@ def node(
         if isinstance(target, staticmethod):
             target = target.__func__
         _validate_callable(target)
-        module = getattr(target, "__module__", None) or type(target).__module__
-        qualname = getattr(target, "__qualname__", None) or type(target).__qualname__
         target_name = getattr(target, "__name__", None) or type(target).__name__
         resolved_name = target_name if name is None else name
         _helpers.inspect_signature(target, node_name=resolved_name)
@@ -581,13 +557,12 @@ def node(
                 max_attempts=_helpers.validate_positive_int("retry", retry)
             )
         spec = NodeSpec(
-            id=f"{module}.{qualname}" if id is None else id,
             name=resolved_name,
             fn=target,
             is_async=is_async,
             tags=_helpers.normalize_tags(tags),
             retry=retry_policy,
-            timeout_seconds=timeout,
+            timeout=timeout,
             discard_output=discard_output,
             metadata=EMPTY_MAPPING if metadata is None else metadata,
             fallback=fallback,

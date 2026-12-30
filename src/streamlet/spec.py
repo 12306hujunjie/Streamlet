@@ -111,19 +111,17 @@ class RetryPolicy:
 class NodeSpec:
     """Immutable specification of a leaf workflow node."""
 
-    id: str
     name: str
     fn: Callable[..., Any]
     is_async: bool
     tags: frozenset[str] = frozenset()
     retry: RetryPolicy | None = None
-    timeout_seconds: float | None = None
+    timeout: float | None = None
     discard_output: bool = False
     metadata: Mapping[str, Any] = field(default=EMPTY_MAPPING, hash=False)
     fallback: Callable[..., Any] | None = field(default=None, hash=False)
 
     def __post_init__(self) -> None:
-        _node_path.require_non_empty_str("NodeSpec id", self.id)
         _node_path.require_non_empty_str("NodeSpec name", self.name)
         if not callable(self.fn):
             raise FlowDefinitionError(
@@ -137,17 +135,29 @@ class NodeSpec:
                 "NodeSpec retry must be RetryPolicy or None, "
                 f"got {type(self.retry).__name__}"
             )
-        if self.timeout_seconds is not None:
+        if self.timeout is not None:
             validated_timeout = _helpers.validate_positive_finite(
-                "timeout_seconds", self.timeout_seconds
+                "timeout", self.timeout
             )
-            object.__setattr__(self, "timeout_seconds", validated_timeout)
+            object.__setattr__(self, "timeout", validated_timeout)
         if self.fallback is not None:
             _helpers.validate_fallback_arity(self.fallback, node_name=self.name)
-        object.__setattr__(self, "tags", _helpers.normalize_tags(self.tags))
+        normalized_tags = _helpers.normalize_tags(self.tags)
+        if "*" in normalized_tags:
+            raise FlowDefinitionError(
+                "Node tags cannot contain wildcard '*'; declare concrete tags "
+                "on nodes and use '*' only on NodeExecutor.tags",
+                node_name=self.name,
+            )
+        object.__setattr__(self, "tags", normalized_tags)
         object.__setattr__(
             self, "metadata", _node_path.freeze_node_mapping(self.metadata)
         )
+
+    @property
+    def ref(self) -> tuple[str, str] | None:
+        """Importable ``(module, qualname)`` reference for ``fn``, or ``None``."""
+        return _importable_node_ref(self.fn)
 
     def __reduce__(self) -> tuple[Any, ...]:
         # Serialize importable @node functions by (module, qualname) reference
@@ -165,13 +175,12 @@ class NodeSpec:
         return (
             NodeSpec,
             (
-                self.id,
                 self.name,
                 self.fn,
                 self.is_async,
                 self.tags,
                 self.retry,
-                self.timeout_seconds,
+                self.timeout,
                 self.discard_output,
                 self.metadata,
                 self.fallback,
@@ -180,13 +189,12 @@ class NodeSpec:
 
     def __deepcopy__(self, memo: dict[int, Any]) -> NodeSpec:
         copied = NodeSpec(
-            id=self.id,
             name=self.name,
             fn=self.fn,
             is_async=self.is_async,
             tags=self.tags,
             retry=copy.deepcopy(self.retry, memo),
-            timeout_seconds=self.timeout_seconds,
+            timeout=self.timeout,
             discard_output=self.discard_output,
             metadata=copy.deepcopy(self.metadata, memo),
             fallback=copy.deepcopy(self.fallback, memo),
@@ -195,7 +203,7 @@ class NodeSpec:
         return copied
 
 
-# --- Private Helpers: Importable Node Reconstruction ---
+# --- Public & Private Helpers: Importable Node Reconstruction ---
 
 
 def _lookup_qualname(module_obj: Any, qualname: str) -> Any:
@@ -205,16 +213,26 @@ def _lookup_qualname(module_obj: Any, qualname: str) -> Any:
     return current
 
 
-def _resolve_node_fn(module: str, qualname: str) -> Callable[..., Any]:
+def resolve_node_ref(module: str, qualname: str) -> Callable[..., Any]:
+    """Import ``module`` and resolve ``qualname`` to its underlying callable.
+
+    If the resolved attribute is a :class:`~streamlet.Node` (exposing a
+    callable ``.spec.fn``), its wrapped function is returned automatically;
+    otherwise a plain callable attribute is returned directly.
+    """
+    _node_path.require_non_empty_str("module", module)
+    _node_path.require_non_empty_str("qualname", qualname)
     mod = importlib.import_module(module)
     attr = _lookup_qualname(mod, qualname)
     spec = getattr(attr, "spec", None)
     fn = getattr(spec, "fn", None)
-    if not callable(fn):
-        raise AttributeError(
-            f"Resolved target {module}.{qualname} does not expose a callable .spec.fn"
-        )
-    return cast(Callable[..., Any], fn)
+    if callable(fn):
+        return cast(Callable[..., Any], fn)
+    if callable(attr):
+        return cast(Callable[..., Any], attr)
+    raise AttributeError(
+        f"Resolved target {module}.{qualname} is neither a Node nor a callable"
+    )
 
 
 def _reconstruct_node_spec_by_ref(
@@ -222,15 +240,15 @@ def _reconstruct_node_spec_by_ref(
     qualname: str,
     state: Mapping[str, Any],
 ) -> NodeSpec:
-    return NodeSpec(fn=_resolve_node_fn(module, qualname), **state)
+    return NodeSpec(fn=resolve_node_ref(module, qualname), **state)
 
 
 def _importable_node_ref(fn: Callable[..., Any]) -> tuple[str, str] | None:
     # Top-level @node binds a Node instance on the module rather than the raw
     # function, so plain pickle/cloudpickle cannot look up fn by name. Verify
-    # the live module attribute's .spec.fn is still this exact function before
-    # serializing by reference; closures, lambdas, __main__, and shadowed or
-    # redefined functions safely fall back to by-value pickling.
+    # the live module attribute (or its .spec.fn) is still this exact function
+    # before serializing by reference; closures, lambdas, __main__, and shadowed
+    # or redefined functions safely fall back to by-value pickling.
     if not inspect.isfunction(fn):
         return None
     module = getattr(fn, "__module__", None)
@@ -251,7 +269,7 @@ def _importable_node_ref(fn: Callable[..., Any]) -> tuple[str, str] | None:
         target_fn = getattr(getattr(attr, "spec", None), "fn", None)
     except Exception:
         return None
-    if target_fn is fn:
+    if target_fn is fn or attr is fn:
         return (module, qualname)
     return None
 
@@ -261,4 +279,5 @@ __all__ = [
     "NodePath",
     "NodeSpec",
     "RetryPolicy",
+    "resolve_node_ref",
 ]

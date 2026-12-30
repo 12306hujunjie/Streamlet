@@ -11,7 +11,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from functools import lru_cache
-from typing import Any, Final, ForwardRef, TypeAlias, get_type_hints
+from typing import Any, Final, ForwardRef, TypeAlias, cast, get_type_hints
 
 from pydantic import ConfigDict, PydanticUserError, TypeAdapter, ValidationError
 
@@ -84,7 +84,7 @@ class PydanticValidationMiddleware:
         )
 
 
-def validate_value(
+def _validate_value(
     value: Any,
     annotation: Any,
     *,
@@ -93,7 +93,6 @@ def validate_value(
     node_name: str | None = None,
     node_path: str | None = None,
 ) -> Any:
-    """Validate and coerce ``value`` against ``annotation`` using Pydantic v2."""
     validator = _get_validator(annotation)
     if validator is None:
         return value
@@ -110,13 +109,7 @@ def validate_value(
     )
 
 
-def get_type_adapter(annotation: Any) -> TypeAdapter[Any] | None:
-    """Return a cached Pydantic :class:`TypeAdapter` for ``annotation``, or ``None``."""
-    return _get_validator(annotation)
-
-
-def clear_validation_cache() -> None:
-    """Clear the Pydantic adapter, reflection, and warning deduplication caches."""
+def _clear_validation_cache() -> None:
     _cached_validator.cache_clear()
     with _WARNED_LOCK:
         _WARNED_UNRESOLVED.clear()
@@ -151,17 +144,16 @@ def _run_validator(
     except ValidationError as exc:
         message = f"{context}: {exc}" if context else str(exc)
         raise error_cls(message, node_name=node_name, node_path=node_path) from exc
-    if (
-        _LAZY_VALIDATOR_ITERATOR_TYPE is not None
-        and type(validated) is _LAZY_VALIDATOR_ITERATOR_TYPE
-    ):
-        return _ValidatingIterator(
-            validated,
-            error_cls=error_cls,
-            context=context,
-            node_name=node_name,
-            node_path=node_path,
-        )
+    if isinstance(validated, Iterator):
+        lazy_iter_type = _get_lazy_validator_iterator_type()
+        if lazy_iter_type is not None and type(validated) is lazy_iter_type:
+            return _ValidatingIterator(
+                validated,
+                error_cls=error_cls,
+                context=context,
+                node_name=node_name,
+                node_path=node_path,
+            )
     return validated
 
 
@@ -510,9 +502,20 @@ def _detect_lazy_validator_iterator_type() -> type[Any] | None:
     )
 
 
-_LAZY_VALIDATOR_ITERATOR_TYPE: Final[type[Any] | None] = (
-    _detect_lazy_validator_iterator_type()
-)
+_LAZY_VALIDATOR_ITERATOR_UNSET: Final[object] = object()
+_LAZY_VALIDATOR_ITERATOR_TYPE: Any = _LAZY_VALIDATOR_ITERATOR_UNSET
+_LAZY_ITERATOR_LOCK: Final = threading.Lock()
+
+
+def _get_lazy_validator_iterator_type() -> type[Any] | None:
+    global _LAZY_VALIDATOR_ITERATOR_TYPE
+    cached = _LAZY_VALIDATOR_ITERATOR_TYPE
+    if cached is not _LAZY_VALIDATOR_ITERATOR_UNSET:
+        return cast(type[Any] | None, cached)
+    with _LAZY_ITERATOR_LOCK:
+        if _LAZY_VALIDATOR_ITERATOR_TYPE is _LAZY_VALIDATOR_ITERATOR_UNSET:
+            _LAZY_VALIDATOR_ITERATOR_TYPE = _detect_lazy_validator_iterator_type()
+        return cast(type[Any] | None, _LAZY_VALIDATOR_ITERATOR_TYPE)
 
 
 def _get_validator(annotation: Any) -> TypeAdapter[Any] | None:
@@ -577,26 +580,20 @@ class _ValidatingIterator(Iterator[Any]):
             raise self._error_cls(
                 message, node_name=self._node_name, node_path=self._node_path
             ) from exc
-        if (
-            _LAZY_VALIDATOR_ITERATOR_TYPE is not None
-            and type(item) is _LAZY_VALIDATOR_ITERATOR_TYPE
-        ):
-            return _ValidatingIterator(
-                item,
-                error_cls=self._error_cls,
-                context=self._context,
-                node_name=self._node_name,
-                node_path=self._node_path,
-            )
+        if isinstance(item, Iterator):
+            lazy_iter_type = _get_lazy_validator_iterator_type()
+            if lazy_iter_type is not None and type(item) is lazy_iter_type:
+                return _ValidatingIterator(
+                    item,
+                    error_cls=self._error_cls,
+                    context=self._context,
+                    node_name=self._node_name,
+                    node_path=self._node_path,
+                )
         return item
 
     def __repr__(self) -> str:
         return repr(self._inner)
 
 
-__all__ = [
-    "PydanticValidationMiddleware",
-    "clear_validation_cache",
-    "get_type_adapter",
-    "validate_value",
-]
+__all__ = ["PydanticValidationMiddleware"]

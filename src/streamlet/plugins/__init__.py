@@ -8,7 +8,7 @@ defining ``async def __call__(self, call, call_next)``.
 Companion 1-to-1 protocol packages:
 - :mod:`streamlet.serializers` (:class:`Serializer`)
 - :mod:`streamlet.storage` (:class:`StateStore`)
-- :mod:`streamlet.executors` (:class:`NodeExecutor`, also re-exported here)
+- :mod:`streamlet.executors` (:class:`NodeExecutor`)
 - :mod:`streamlet.runners` (:class:`FlowRunner`)
 
 Built-in middleware plugins shipped in ``streamlet.plugins``:
@@ -22,9 +22,6 @@ Built-in middleware plugins shipped in ``streamlet.plugins``:
 
 from __future__ import annotations
 
-from streamlet._context import (
-    NO_PIPE as NO_PIPE,
-)
 from streamlet._context import (
     FlowContext as FlowContext,
 )
@@ -52,8 +49,6 @@ from streamlet._context import (
 from streamlet._context import (
     use_flow_context as use_flow_context,
 )
-from streamlet._helpers import EMPTY_MAPPING as EMPTY_MAPPING
-from streamlet.exceptions import ErrorRecord as ErrorRecord
 from streamlet.plugins.checkpoint import (
     CheckpointMiddleware as CheckpointMiddleware,
 )
@@ -61,18 +56,7 @@ from streamlet.plugins.fallback import (
     FallbackMiddleware as FallbackMiddleware,
 )
 from streamlet.plugins.logging import LoggingMiddleware as LoggingMiddleware
-from streamlet.plugins.protocols import (
-    Middleware as Middleware,
-)
-from streamlet.plugins.protocols import (
-    NodeExecutor as NodeExecutor,
-)
-from streamlet.plugins.protocols import (
-    dumps as dumps,
-)
-from streamlet.plugins.protocols import (
-    loads as loads,
-)
+from streamlet.plugins.protocol import Middleware as Middleware
 from streamlet.plugins.retry import RetryMiddleware as RetryMiddleware
 from streamlet.plugins.timeout import TimeoutMiddleware as TimeoutMiddleware
 from streamlet.plugins.tracker import (
@@ -89,9 +73,8 @@ from streamlet.plugins.validation import (
 )
 
 __all__ = [
-    # Middleware protocol & callback types (3)
+    # Middleware protocol & callback types (2)
     "Middleware",
-    "NodeExecutor",
     "NextCall",
     # Execution context & state (5)
     "FlowContext",
@@ -99,14 +82,8 @@ __all__ = [
     "RunState",
     "current_context",
     "use_flow_context",
-    # Envelopes, outcomes & sentinels (4)
+    # Envelope & invocation helpers (3)
     "NodeCall",
-    "ErrorRecord",
-    "NO_PIPE",
-    "EMPTY_MAPPING",
-    # Serialization & invocation helpers (4)
-    "dumps",
-    "loads",
     "run_node_callable",
     "run_node_callable_sync",
     # 5 core middleware plugins (5)

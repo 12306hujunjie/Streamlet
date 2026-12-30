@@ -37,11 +37,18 @@ class _CachedPlan:
         )
 
 
-def _collect_node_specs(root: AnyNode) -> Mapping[str, NodeSpec]:
-    specs: dict[str, NodeSpec] = {}
-    for item in nodes.walk_nodes(root):
+def _collect_node_specs(root: AnyNode) -> Mapping[NodePath, NodeSpec]:
+    specs: dict[NodePath, NodeSpec] = {}
+    stack: list[tuple[AnyNode, NodePath]] = [(root, ())]
+    while stack:
+        item, prefix = stack.pop()
         if isinstance(item, nodes.Node):
-            specs[item.spec.id] = item.spec
+            leaf_static = (*prefix, _node_path.node_segment(item.spec.name))
+            specs[leaf_static] = item.spec
+            continue
+        children = list(nodes.iter_children_with_segments(item))
+        for segments, child in reversed(children):
+            stack.append((child, (*prefix, *segments)))
     return _helpers.freeze_mapping(specs)
 
 
@@ -112,7 +119,6 @@ class _CompileContext:
 
 @dataclass(slots=True)
 class _CompileState:
-    node_specs: dict[str, NodeSpec] = field(default_factory=dict)
     pipe_modes: dict[NodePath, PipeMode] = field(default_factory=dict)
     loop_repeat_modes: dict[tuple[NodePath, NodePath], PipeMode] = field(
         default_factory=dict
@@ -168,7 +174,6 @@ def _compile_leaf(
     else:
         arity = _compute_param_arity(signature, spec)
         mode = _select_pipe_mode(spec, ctx.pipe, arity)
-    _register_spec(spec, state)
     state.pipe_modes[leaf_static] = mode
     return _PIPE_EMPTY if spec.discard_output else _PIPE_SINGLE
 
@@ -363,23 +368,6 @@ def _require_non_empty_pipe(pipe: _PipeShape, label: str, needed: str) -> None:
         raise FlowDefinitionError(
             f"{label} requires {needed}, but an upstream branch may produce no output"
         )
-
-
-def _specs_compatible(first: NodeSpec, second: NodeSpec) -> bool:
-    return first == second or replace(first, name="x", fallback=None) == replace(
-        second, name="x", fallback=None
-    )
-
-
-def _register_spec(spec: NodeSpec, state: _CompileState) -> None:
-    existing = state.node_specs.get(spec.id)
-    if existing is not None and not _specs_compatible(existing, spec):
-        raise FlowDefinitionError(
-            f"Duplicate node id {spec.id!r} used by distinct NodeSpecs; "
-            "pass explicit id= to @node(...)",
-            node_name=spec.name,
-        )
-    state.node_specs[spec.id] = spec
 
 
 # --- Loop Next-Iteration Entry Validation ---

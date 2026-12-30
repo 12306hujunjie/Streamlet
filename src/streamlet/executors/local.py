@@ -5,10 +5,8 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any
 
-import anyio
-
 from streamlet import _helpers
-from streamlet._context import NodeCall, run_node_callable, run_node_callable_sync
+from streamlet._context import NodeCall, run_node_callable
 
 
 class LocalExecutor:
@@ -24,13 +22,7 @@ class LocalExecutor:
 
     async def execute(self, call: NodeCall) -> Any:
         """Execute ``call`` locally with :func:`current_context` mounted."""
-        if call.spec.is_async:
-            return await run_node_callable(call)
-        return await anyio.to_thread.run_sync(
-            run_node_callable_sync,
-            call,
-            abandon_on_cancel=True,
-        )
+        return await run_node_callable(call)
 
 
 __all__ = ["LocalExecutor"]

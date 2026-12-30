@@ -24,15 +24,15 @@ class TimeoutMiddleware:
     """Built-in :class:`~streamlet.plugins.Middleware` enforcing per-attempt timeout."""
 
     async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
-        """Enforce ``call.timeout_seconds`` via ``anyio.CancelScope``."""
-        if call.timeout_seconds is None and call._deadline_mono is None:
+        """Enforce ``call.timeout`` via ``anyio.CancelScope``."""
+        if call.timeout is None and call._deadline_mono is None:
             return await call_next(call)
         budget = _resolve_timeout_budget(call, time.monotonic())
         if budget is None:
             return await call_next(call)
         effective_timeout, effective_deadline = budget
         if effective_timeout <= 0.0:
-            reported = call.timeout_seconds if call.timeout_seconds is not None else 0.0
+            reported = call.timeout if call.timeout is not None else 0.0
             await _raise_timeout_error(call, reported)
         return await self._run_with_scope(
             call, call_next, effective_timeout, effective_deadline
@@ -59,7 +59,7 @@ class TimeoutMiddleware:
             )
             attempt_call = replace(
                 call,
-                timeout_seconds=effective_timeout,
+                timeout=effective_timeout,
                 cancel_event=attempt_event,
                 _deadline_mono=effective_deadline,
             )
@@ -83,8 +83,8 @@ class TimeoutMiddleware:
 
 def _resolve_timeout_budget(call: NodeCall, now: float) -> tuple[float, float] | None:
     requested_timeout = (
-        _helpers.validate_positive_finite("timeout_seconds", call.timeout_seconds)
-        if call.timeout_seconds is not None
+        _helpers.validate_positive_finite("timeout", call.timeout)
+        if call.timeout is not None
         else None
     )
     best_timeout: float | None = requested_timeout
@@ -106,11 +106,11 @@ def _mark_cancelled(cancel_event: threading.Event | None) -> None:
         cancel_event.set()
 
 
-async def _raise_timeout_error(call: NodeCall, timeout_seconds: float) -> NoReturn:
+async def _raise_timeout_error(call: NodeCall, budget: float) -> NoReturn:
     node_name = call.spec.name
     err = NodeTimeoutError(
-        f"Node {node_name!r} timed out ({timeout_seconds}s, attempt {call.attempt})",
-        timeout_seconds=timeout_seconds,
+        f"Node {node_name!r} timed out ({budget}s, attempt {call.attempt})",
+        timeout=budget,
         node_name=node_name,
         node_path=call.node_path,
     )

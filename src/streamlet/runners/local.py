@@ -3,14 +3,16 @@
 Execution flows through three explicit layers:
 
 1. :class:`~streamlet.runtime.Runtime` — composition root holding the active
-   :class:`~streamlet.runners.FlowRunner`, assembling default middlewares and
-   the default :class:`~streamlet.storage.MemoryStore`, and caching compiled
+   :class:`~streamlet.runners.FlowRunner`, assembling default middlewares,
+   :class:`~streamlet.storage.MemoryStore`, and
+   :class:`~streamlet.serializers.CloudPickleSerializer`, and caching compiled
    flows via ``_WeakFlowCache``.
 2. :class:`LocalRunner` — pure-DIP runner depending only on protocols
    (:class:`~streamlet.executors.NodeExecutor`,
-   :class:`~streamlet.plugins.Middleware`, and
-   :class:`~streamlet.storage.StateStore`) with zero imports of concrete
-   middlewares or storage backends.
+   :class:`~streamlet.plugins.Middleware`,
+   :class:`~streamlet.storage.StateStore`, and
+   :class:`~streamlet.serializers.Serializer`) with zero imports of concrete
+   middlewares, storage backends, or serializers.
 3. ``_LocalRunSession`` — implements :class:`~streamlet._session.RunSession`
    (1 method + 1 property), executing leaf nodes through the middleware chain
    and compiling dynamic subflows while composite nodes evaluate themselves
@@ -24,7 +26,7 @@ import hashlib
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Final
+from typing import Any, Final, cast
 
 import anyio
 
@@ -36,7 +38,8 @@ from streamlet.compiler import CompiledFlow, PipeMode, compile_flow
 from streamlet.exceptions import FlowDefinitionError, RetryExhaustedError
 from streamlet.executors import LocalExecutor, NodeExecutor
 from streamlet.nodes import Flow
-from streamlet.plugins.protocols import Middleware
+from streamlet.plugins.protocol import Middleware
+from streamlet.serializers.protocol import Serializer
 from streamlet.spec import NodePath, NodeSpec
 from streamlet.storage.protocol import StateStore
 
@@ -50,11 +53,13 @@ _MAX_SUBFLOW_DEPTH: Final[int] = 64
 class LocalRunner:
     """Default :class:`~streamlet.runners.FlowRunner` executing flows via ``anyio``.
 
-    Follows strict Dependency Inversion: imports no concrete middleware classes
-    or concrete storage implementations. Default middlewares and
-    :class:`~streamlet.storage.MemoryStore` are assembled and injected by
-    :class:`~streamlet.runtime.Runtime`; direct ``LocalRunner()`` instantiation
-    runs with ``middlewares=()`` and ``store=None`` unless provided explicitly.
+    Follows strict Dependency Inversion: imports no concrete middleware classes,
+    storage implementations, or serializers. Default middlewares,
+    :class:`~streamlet.storage.MemoryStore`, and
+    :class:`~streamlet.serializers.CloudPickleSerializer` are assembled and
+    injected by :class:`~streamlet.runtime.Runtime`; direct ``LocalRunner()``
+    instantiation runs with ``middlewares=()``, ``store=None``, and
+    ``serializer=None`` unless provided explicitly.
     """
 
     default_executor: NodeExecutor = field(default_factory=LocalExecutor)
@@ -64,6 +69,7 @@ class LocalRunner:
     concurrency: int | None = None
     strict_tags: bool = False
     store: StateStore | None = None
+    serializer: Serializer | None = None
 
     def __post_init__(self) -> None:
         _ensure_protocol(self.default_executor, NodeExecutor, "default_executor")
@@ -79,6 +85,8 @@ class LocalRunner:
         )
         if self.store is not None:
             _ensure_protocol(self.store, StateStore, "store")
+        if self.serializer is not None:
+            _ensure_protocol(self.serializer, Serializer, "serializer")
         object.__setattr__(self, "executors", normalized_executors)
         object.__setattr__(self, "middlewares", normalized_middlewares)
         object.__setattr__(self, "resources", normalized_resources)
@@ -135,14 +143,12 @@ class LocalRunner:
         if not spec.tags:
             return self.default_executor
         best_executor: NodeExecutor | None = None
-        min_extra_tags = -1
+        best_rank: tuple[int, int] | None = None
         for executor in self.executors:
-            exec_tags = executor.tags
-            if spec.tags <= exec_tags:
-                extra_tag_count = len(exec_tags) - len(spec.tags)
-                if best_executor is None or extra_tag_count < min_extra_tags:
-                    best_executor = executor
-                    min_extra_tags = extra_tag_count
+            rank = _match_executor_rank(spec.tags, executor.tags)
+            if rank is not None and (best_rank is None or rank < best_rank):
+                best_executor = executor
+                best_rank = rank
         if best_executor is not None:
             return best_executor
         if self.strict_tags:
@@ -213,7 +219,7 @@ class _LocalRunSession:
             spec=spec,
             args=args,
             kwargs=kwargs,
-            timeout_seconds=spec.timeout_seconds,
+            timeout=spec.timeout,
             retry=spec.retry,
             metadata=self.metadata,
             resources=self.resources,
@@ -251,7 +257,7 @@ class _LocalRunSession:
             raise RecursionError(
                 f"Dynamic subflow exceeded depth ({_MAX_SUBFLOW_DEPTH})"
             )
-        compiled_subflow = compile_flow(subflow)
+        compiled_subflow = _compile_subflow(subflow)
         subflow_path = (*node_path, _node_path.PATH_SUBFLOW)
         subflow_session = replace(
             self,
@@ -354,6 +360,27 @@ def _build_call_args(
     if mode is PipeMode.UNPACK_PARALLEL:
         return tuple(ctx.pipe), EMPTY_MAPPING
     return (), EMPTY_MAPPING
+
+
+def _match_executor_rank(
+    node_tags: frozenset[str], exec_tags: frozenset[str] | set[str]
+) -> tuple[int, int] | None:
+    if "*" not in exec_tags:
+        if node_tags <= exec_tags:
+            return (0, len(exec_tags) - len(node_tags))
+        return None
+    required = exec_tags - {"*"}
+    if required <= node_tags:
+        return (1, -len(required))
+    return None
+
+
+def _compile_subflow(subflow: Flow[Any]) -> CompiledFlow:
+    try:
+        compile_hook = _session.get_compile_hook()
+    except RuntimeError:
+        return compile_flow(subflow)
+    return cast(CompiledFlow, compile_hook(subflow))
 
 
 def _derive_subflow_hash(parent_hash: str, subflow_hash: str) -> str:

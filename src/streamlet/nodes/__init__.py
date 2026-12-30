@@ -54,9 +54,6 @@ from streamlet.nodes.tree import (
     walk_nodes as walk_nodes,
 )
 from streamlet.spec import (
-    EMPTY_MAPPING as EMPTY_MAPPING,
-)
-from streamlet.spec import (
     NodeSpec as NodeSpec,
 )
 from streamlet.spec import (
@@ -72,7 +69,6 @@ _register_node_builders(
 )
 
 __all__ = [
-    "EMPTY_MAPPING",
     "NODE_TYPES",
     "AnyNode",
     "CompiledFlow",

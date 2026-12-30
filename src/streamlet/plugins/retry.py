@@ -15,9 +15,12 @@ from streamlet._concurrency import (
     _check_not_cancelled,
     _ScopedCancelEvent,
 )
-from streamlet._context import NextCall, NodeCall
-from streamlet._results import ErrorRecord, _error_record_from_exception
-from streamlet.exceptions import RetryExhaustedError
+from streamlet._context import NextCall, NodeCall, _record_attempt
+from streamlet.exceptions import (
+    ErrorRecord,
+    RetryExhaustedError,
+    _error_record_from_exception,
+)
 from streamlet.spec import RetryPolicy
 
 
@@ -36,6 +39,7 @@ class RetryMiddleware:
         summaries: list[str] = []
         while True:
             await _check_not_cancelled(call)
+            _record_attempt(attempt)
             try:
                 attempt_call = replace(
                     call,
@@ -68,6 +72,8 @@ class RetryMiddleware:
                     retryable=None,
                     seen=frozenset(),
                     default_origin=(call.spec.name, call.node_path),
+                    attempts=attempt,
+                    include_exception=True,
                 )
                 if delay_seconds > 0.0:
                     await anyio.sleep(delay_seconds)

@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import functools
-import inspect
 from collections.abc import Callable, Coroutine, Iterable, Mapping
 from typing import (
     Any,
+    Generic,
     Literal,
     ParamSpec,
     Protocol,
@@ -16,9 +16,8 @@ from typing import (
 
 from streamlet import _helpers
 from streamlet._helpers import EMPTY_MAPPING
-from streamlet._results import Result
-from streamlet.exceptions import FlowDefinitionError
-from streamlet.nodes import Alias, Each, Flow, Loop, Node, Parallel, Safe
+from streamlet.exceptions import ErrorRecord, FlowDefinitionError
+from streamlet.nodes import Each, Flow, Loop, Node, Parallel
 from streamlet.nodes.base import _coerce_flow, _coerce_route
 from streamlet.spec import NodeSpec, RetryPolicy
 
@@ -26,6 +25,8 @@ P = ParamSpec("P")
 R = TypeVar("R")
 OutT = TypeVar("OutT")
 _AltT = TypeVar("_AltT")
+_FbT = TypeVar("_FbT")
+_FbT_co = TypeVar("_FbT_co", covariant=True)
 _T1 = TypeVar("_T1")
 _T2 = TypeVar("_T2")
 _T3 = TypeVar("_T3")
@@ -34,7 +35,7 @@ _T5 = TypeVar("_T5")
 _T6 = TypeVar("_T6")
 
 
-# --- Flow Builders (7 Symmetric Pairs with Node Classes) ---
+# --- Flow Builders (4 Symmetric Combinators + @node + >>) ---
 
 
 @overload
@@ -166,32 +167,6 @@ def loop(
     return Loop(body=_coerce_flow(body), max_steps=max_steps, until=until)
 
 
-@overload
-def safe(target: Flow[OutT]) -> Flow[Result[OutT]]: ...
-
-
-@overload
-def safe(target: list[Any]) -> Flow[Result[Any]]: ...
-
-
-def safe(target: Flow[Any] | list[Any]) -> Flow[Result[Any]]:
-    """Wrap ``target`` so normal returns or exceptions resolve to :class:`Result`."""
-    return Safe(target=_coerce_flow(target))
-
-
-@overload
-def alias(name: str, target: Flow[OutT]) -> Flow[OutT]: ...
-
-
-@overload
-def alias(name: str, target: list[Any]) -> Flow[Any]: ...
-
-
-def alias(name: str, target: Flow[Any] | list[Any]) -> Flow[Any]:
-    """Attach a ``name`` to ``target`` for unambiguous ``.output`` references."""
-    return Alias(alias=name, target=_coerce_flow(target))
-
-
 # --- @node Decorator & Typed Overloads ---
 
 
@@ -211,12 +186,33 @@ class _NodeDecorator(Protocol):
     def __call__(self, fn: Callable[P, R], /) -> Node[P, R]: ...
 
 
+class _FallbackNodeDecorator(Protocol, Generic[_FbT_co]):
+    @overload
+    def __call__(
+        self, fn: Callable[P, Coroutine[Any, Any, Flow[R]]], /
+    ) -> Node[P, R | _FbT_co]: ...
+
+    @overload
+    def __call__(
+        self, fn: Callable[P, Coroutine[Any, Any, R]], /
+    ) -> Node[P, R | _FbT_co]: ...
+
+    @overload
+    def __call__(self, fn: Callable[P, Flow[R]], /) -> Node[P, R | _FbT_co]: ...
+
+    @overload
+    def __call__(self, fn: Callable[P, R], /) -> Node[P, R | _FbT_co]: ...
+
+
 class _DiscardOutputNodeDecorator(Protocol):
     def __call__(self, fn: Callable[P, Any], /) -> Node[P, None]: ...
 
 
 class _AnyNodeDecorator(Protocol):
     def __call__(self, fn: Callable[P, Any], /) -> Node[P, Any]: ...
+
+
+# Direct-call node(fn, ...) overloads
 
 
 @overload
@@ -231,6 +227,7 @@ def node(
     timeout: float | None = None,
     discard_output: Literal[True],
     metadata: Mapping[str, Any] | None = None,
+    fallback: Callable[..., Any] | None = None,
 ) -> Node[P, None]: ...
 
 
@@ -246,6 +243,7 @@ def node(
     timeout: float | None = None,
     discard_output: Literal[False] = False,
     metadata: Mapping[str, Any] | None = None,
+    fallback: None = None,
 ) -> Node[P, R]: ...
 
 
@@ -261,6 +259,7 @@ def node(
     timeout: float | None = None,
     discard_output: Literal[False] = False,
     metadata: Mapping[str, Any] | None = None,
+    fallback: None = None,
 ) -> Node[P, R]: ...
 
 
@@ -276,6 +275,7 @@ def node(
     timeout: float | None = None,
     discard_output: Literal[False] = False,
     metadata: Mapping[str, Any] | None = None,
+    fallback: None = None,
 ) -> Node[P, R]: ...
 
 
@@ -291,7 +291,74 @@ def node(
     timeout: float | None = None,
     discard_output: Literal[False] = False,
     metadata: Mapping[str, Any] | None = None,
+    fallback: None = None,
 ) -> Node[P, R]: ...
+
+
+@overload
+def node(
+    fn: Callable[P, Coroutine[Any, Any, R]],
+    /,
+    *,
+    id: str | None = None,
+    name: str | None = None,
+    tags: Iterable[str] | str | None = None,
+    retry: int | RetryPolicy | None = None,
+    timeout: float | None = None,
+    discard_output: Literal[False] = False,
+    metadata: Mapping[str, Any] | None = None,
+    fallback: Callable[[], Coroutine[Any, Any, _FbT]]
+    | Callable[[ErrorRecord], Coroutine[Any, Any, _FbT]],
+) -> Node[P, R | _FbT]: ...
+
+
+@overload
+def node(
+    fn: Callable[P, Coroutine[Any, Any, R]],
+    /,
+    *,
+    id: str | None = None,
+    name: str | None = None,
+    tags: Iterable[str] | str | None = None,
+    retry: int | RetryPolicy | None = None,
+    timeout: float | None = None,
+    discard_output: Literal[False] = False,
+    metadata: Mapping[str, Any] | None = None,
+    fallback: Callable[[], _FbT] | Callable[[ErrorRecord], _FbT],
+) -> Node[P, R | _FbT]: ...
+
+
+@overload
+def node(
+    fn: Callable[P, R],
+    /,
+    *,
+    id: str | None = None,
+    name: str | None = None,
+    tags: Iterable[str] | str | None = None,
+    retry: int | RetryPolicy | None = None,
+    timeout: float | None = None,
+    discard_output: Literal[False] = False,
+    metadata: Mapping[str, Any] | None = None,
+    fallback: Callable[[], Coroutine[Any, Any, _FbT]]
+    | Callable[[ErrorRecord], Coroutine[Any, Any, _FbT]],
+) -> Node[P, R | _FbT]: ...
+
+
+@overload
+def node(
+    fn: Callable[P, R],
+    /,
+    *,
+    id: str | None = None,
+    name: str | None = None,
+    tags: Iterable[str] | str | None = None,
+    retry: int | RetryPolicy | None = None,
+    timeout: float | None = None,
+    discard_output: Literal[False] = False,
+    metadata: Mapping[str, Any] | None = None,
+    fallback: Callable[[], _FbT] | Callable[[ErrorRecord], _FbT],
+) -> Node[P, R | _FbT]: ...
 
 
 @overload
@@ -306,7 +373,11 @@ def node(
     timeout: float | None = None,
     discard_output: bool,
     metadata: Mapping[str, Any] | None = None,
+    fallback: Callable[..., Any] | None = None,
 ) -> Node[P, Any]: ...
+
+
+# Decorator-factory @node(...) overloads
 
 
 @overload
@@ -319,6 +390,7 @@ def node(
     timeout: float | None = None,
     discard_output: Literal[True],
     metadata: Mapping[str, Any] | None = None,
+    fallback: Callable[..., Any] | None = None,
 ) -> _DiscardOutputNodeDecorator: ...
 
 
@@ -332,7 +404,64 @@ def node(
     timeout: float | None = None,
     discard_output: Literal[False] = False,
     metadata: Mapping[str, Any] | None = None,
+    fallback: None = None,
 ) -> _NodeDecorator: ...
+
+
+@overload
+def node(
+    *,
+    id: str | None = None,
+    name: str | None = None,
+    tags: Iterable[str] | str | None = None,
+    retry: int | RetryPolicy | None = None,
+    timeout: float | None = None,
+    discard_output: Literal[False] = False,
+    metadata: Mapping[str, Any] | None = None,
+    fallback: Callable[[], Coroutine[Any, Any, _FbT]],
+) -> _FallbackNodeDecorator[_FbT]: ...
+
+
+@overload
+def node(
+    *,
+    id: str | None = None,
+    name: str | None = None,
+    tags: Iterable[str] | str | None = None,
+    retry: int | RetryPolicy | None = None,
+    timeout: float | None = None,
+    discard_output: Literal[False] = False,
+    metadata: Mapping[str, Any] | None = None,
+    fallback: Callable[[ErrorRecord], Coroutine[Any, Any, _FbT]],
+) -> _FallbackNodeDecorator[_FbT]: ...
+
+
+@overload
+def node(
+    *,
+    id: str | None = None,
+    name: str | None = None,
+    tags: Iterable[str] | str | None = None,
+    retry: int | RetryPolicy | None = None,
+    timeout: float | None = None,
+    discard_output: Literal[False] = False,
+    metadata: Mapping[str, Any] | None = None,
+    fallback: Callable[[], _FbT],
+) -> _FallbackNodeDecorator[_FbT]: ...
+
+
+@overload
+def node(
+    *,
+    id: str | None = None,
+    name: str | None = None,
+    tags: Iterable[str] | str | None = None,
+    retry: int | RetryPolicy | None = None,
+    timeout: float | None = None,
+    discard_output: Literal[False] = False,
+    metadata: Mapping[str, Any] | None = None,
+    fallback: Callable[[ErrorRecord], _FbT],
+) -> _FallbackNodeDecorator[_FbT]: ...
 
 
 @overload
@@ -345,6 +474,7 @@ def node(
     timeout: float | None = None,
     discard_output: bool,
     metadata: Mapping[str, Any] | None = None,
+    fallback: Callable[..., Any] | None = None,
 ) -> _AnyNodeDecorator: ...
 
 
@@ -359,6 +489,7 @@ def node(
     timeout: float | None = None,
     discard_output: bool = False,
     metadata: Mapping[str, Any] | None = None,
+    fallback: Callable[..., Any] | None = None,
 ) -> Any:
     """Decorate a sync or async Python function as a composable :class:`Node`."""
 
@@ -371,9 +502,12 @@ def node(
         target_name = getattr(target, "__name__", None) or type(target).__name__
         resolved_name = target_name if name is None else name
         _helpers.inspect_signature(target, node_name=resolved_name)
-        is_async = inspect.iscoroutinefunction(target) or inspect.iscoroutinefunction(
-            type(target).__call__
-        )
+        if isinstance(fallback, Flow):
+            raise FlowDefinitionError(
+                "Node fallback must be a plain callable, not a Flow/Node",
+                node_name=resolved_name,
+            )
+        is_async = _helpers.is_async_callable(target)
         if retry is None or isinstance(retry, RetryPolicy):
             retry_policy = retry
         else:
@@ -390,6 +524,7 @@ def node(
             timeout_seconds=timeout,
             discard_output=discard_output,
             metadata=EMPTY_MAPPING if metadata is None else metadata,
+            fallback=fallback,
         )
         return Node(spec)
 
@@ -399,17 +534,6 @@ def node(
 # --- Internal Callable Validation Helpers ---
 
 
-def _is_generator_callable(fn: Any) -> bool:
-    if inspect.isgeneratorfunction(fn) or inspect.isasyncgenfunction(fn):
-        return True
-    if not inspect.isroutine(fn) and not isinstance(fn, type):
-        call_method = type(fn).__call__
-        return inspect.isgeneratorfunction(call_method) or inspect.isasyncgenfunction(
-            call_method
-        )
-    return False
-
-
 def _validate_callable(fn: Any) -> None:
     if isinstance(fn, Flow):
         raise FlowDefinitionError(
@@ -417,24 +541,23 @@ def _validate_callable(fn: Any) -> None:
         )
     if isinstance(fn, functools.partial):
         raise FlowDefinitionError(
-            "functools.partial is not supported; use node(k=v) binding"
+            "functools.partial is not supported; wrap it in a plain function or "
+            "pass shared values via ctx.state"
         )
     if not callable(fn):
         raise FlowDefinitionError(
             f"@node expects a callable, got {type(fn).__name__!r}"
         )
-    if _is_generator_callable(fn):
+    if _helpers.is_generator_callable(fn):
         raise FlowDefinitionError(f"@node does not support generator function {fn!r}")
 
 
 __all__ = [
     "Flow",
     "Node",
-    "alias",
     "each",
     "loop",
     "node",
     "parallel",
     "route",
-    "safe",
 ]

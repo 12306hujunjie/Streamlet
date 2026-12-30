@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
 from streamlet import _helpers, _node_path, _session
 from streamlet._context import NO_PIPE
 from streamlet._node_path import NodePath
-from streamlet._session import EvalContext, RunSession, SavedOutputs
+from streamlet._session import EvalContext, RunSession
 from streamlet.exceptions import FlowDefinitionError
 from streamlet.nodes.base import Flow
 
@@ -34,16 +34,12 @@ class Loop(Flow[OutT_co]):
         if self.until is not None and not callable(self.until):
             raise FlowDefinitionError("Loop until predicate must be callable")
 
-    def _output_label(self) -> str:
-        return "loop()"
-
     def children_with_segments(self) -> Iterator[tuple[NodePath, Flow[Any]]]:
         """Yield the loop body under the ``i*`` wildcard segment."""
         yield ((_node_path.PATH_LOOP_WILDCARD,), self.body)
 
-    def hash_tokens(self, output_paths: Mapping[int, list[str]]) -> list[Any]:
+    def hash_tokens(self) -> list[Any]:
         """Return structure-hash tokens for this loop."""
-        del output_paths
         return [
             "Loop",
             self.max_steps,
@@ -57,22 +53,14 @@ class Loop(Flow[OutT_co]):
             f"loop({self.body.format_expr()}{until_part}, max_steps={self.max_steps})"
         )
 
-    async def _eval(
-        self, session: RunSession, ctx: EvalContext, saved: SavedOutputs
-    ) -> Any:
+    async def _eval(self, session: RunSession, ctx: EvalContext) -> Any:
         loop_static = ctx.local_static_path(ctx.node_path)
         current_ctx = ctx
         last_value: Any = NO_PIPE
         for iteration in range(self.max_steps):
             iter_path = (*ctx.node_path, _node_path.loop_segment(iteration))
-            iter_ctx = replace(
-                current_ctx,
-                node_path=iter_path,
-                scope_path_stack=(*ctx.scope_path_stack, iter_path),
-            )
-            value = await self.body._eval(
-                session, iter_ctx, _session.clone_outputs(saved)
-            )
+            iter_ctx = replace(current_ctx, node_path=iter_path)
+            value = await self.body._eval(session, iter_ctx)
             last_value = value
             if self.until is not None:
                 predicate_result = self.until(_session.no_pipe_to_none(value))

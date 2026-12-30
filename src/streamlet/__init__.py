@@ -1,7 +1,7 @@
 """Lightweight Python workflow library for concurrent, resilient pipelines.
 
 Compose plain sync and async functions into concurrent, resilient pipelines.
-Top-level package facade: exports the 20 everyday symbols for defining,
+Top-level package facade: exports the 17 everyday symbols for defining,
 composing, and running workflows. Advanced building blocks live in
 ``streamlet.nodes``, ``streamlet.spec``, ``streamlet.compiler``,
 ``streamlet.serializers``, ``streamlet.storage``, ``streamlet.executors``,
@@ -12,6 +12,7 @@ composing, and running workflows. Advanced building blocks live in
 from __future__ import annotations
 
 from streamlet.exceptions import (
+    ErrorRecord,
     FlowDefinitionError,
     InputValidationError,
     OutputValidationError,
@@ -21,39 +22,34 @@ from streamlet.exceptions import (
 from streamlet.flow import (
     Flow,
     Node,
-    alias,
     each,
     loop,
     node,
     parallel,
     route,
-    safe,
 )
-from streamlet.plugins import ErrorRecord, Result, current_context
+from streamlet.plugins import RunState, current_context
 from streamlet.runtime import Runtime
-from streamlet.spec import CAUGHT_ERROR, RetryPolicy
+from streamlet.spec import RetryPolicy
 
 __version__ = "3.0.0a1"
 
 __all__ = [
-    # Core authoring & execution (7)
+    # Core authoring & execution (6)
     "node",
     "Node",
     "Flow",
     "Runtime",
     "RetryPolicy",
-    "Result",
     "ErrorRecord",
-    # Flow builders (7)
+    # Flow builders (4)
     "parallel",
     "each",
     "route",
     "loop",
-    "safe",
-    "alias",
-    "CAUGHT_ERROR",
-    # Execution context (1)
+    # Execution context & state (2)
     "current_context",
+    "RunState",
     # Core exceptions (5)
     "StreamletError",
     "FlowDefinitionError",

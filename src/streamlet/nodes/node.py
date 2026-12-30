@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass
-from typing import Any, Generic, ParamSpec, TypeVar, cast
+from collections.abc import Callable, Coroutine, Iterator, Mapping
+from dataclasses import dataclass, replace
+from typing import Any, Generic, ParamSpec, TypeVar, cast, overload
 
-from streamlet import _node_path, _session
+from streamlet import _helpers, _node_path, _session
 from streamlet._context import NO_PIPE
 from streamlet._node_path import NodePath
-from streamlet._session import EvalContext, RunSession, SavedOutputs
+from streamlet._session import EvalContext, RunSession
+from streamlet.exceptions import ErrorRecord, FlowDefinitionError
 from streamlet.nodes.base import Flow
 from streamlet.spec import NodeSpec
 
 P = ParamSpec("P")
 R_co = TypeVar("R_co", covariant=True)
+_FbT = TypeVar("_FbT")
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -48,6 +50,46 @@ class Node(Flow[R_co], Generic[P, R_co]):
         """Return the frozen node metadata mapping."""
         return self.spec.metadata
 
+    @property
+    def fallback(self) -> Callable[..., Any] | None:
+        """Return the configured node-level fallback callable, or ``None``."""
+        return self.spec.fallback
+
+    def with_name(self, name: str) -> Node[P, R_co]:
+        """Return a new immutable :class:`Node` with updated display ``name``."""
+        _node_path.require_non_empty_str("Node name", name)
+        return Node(replace(self.spec, name=name))
+
+    @overload
+    def with_fallback(self, fallback: None) -> Node[P, R_co]: ...
+
+    @overload
+    def with_fallback(
+        self, fallback: Callable[[], Coroutine[Any, Any, _FbT]]
+    ) -> Node[P, R_co | _FbT]: ...
+
+    @overload
+    def with_fallback(
+        self, fallback: Callable[[ErrorRecord], Coroutine[Any, Any, _FbT]]
+    ) -> Node[P, R_co | _FbT]: ...
+
+    @overload
+    def with_fallback(self, fallback: Callable[[], _FbT]) -> Node[P, R_co | _FbT]: ...
+
+    @overload
+    def with_fallback(
+        self, fallback: Callable[[ErrorRecord], _FbT]
+    ) -> Node[P, R_co | _FbT]: ...
+
+    def with_fallback(self, fallback: Callable[..., Any] | None) -> Node[P, Any]:
+        """Return a new immutable :class:`Node` with updated ``fallback``."""
+        if isinstance(fallback, Flow):
+            raise FlowDefinitionError(
+                "Node fallback must be a plain callable, not a Flow/Node",
+                node_name=self.spec.name,
+            )
+        return Node(replace(self.spec, fallback=fallback))
+
     def run(self, /, *args: P.args, **kwargs: P.kwargs) -> R_co:
         """Execute synchronously via the active :class:`~streamlet.Runtime`."""
         return cast(R_co, _session.get_runtime().run(self, *args, **kwargs))
@@ -60,42 +102,44 @@ class Node(Flow[R_co], Generic[P, R_co]):
         """Return this leaf node's logical name."""
         return self.spec.name
 
-    def _output_path(self, base: NodePath) -> NodePath | None:
-        return (*base, _node_path.node_segment(self.spec.name))
-
-    def _supports_output_ref(self) -> bool:
-        return True
-
-    def _discard_output_name(self) -> str | None:
-        return self.spec.name if self.spec.discard_output else None
-
     def children_with_segments(self) -> Iterator[tuple[NodePath, Flow[Any]]]:
         """Yield no children for a leaf node."""
         return iter(())
 
-    def hash_tokens(self, output_paths: Mapping[int, list[str]]) -> list[Any]:
+    def hash_tokens(self) -> list[Any]:
         """Return structure-hash tokens for this leaf node."""
-        del output_paths
-        return ["Node", self.spec.id, self.spec.name, self.spec.discard_output]
+        return [
+            "Node",
+            self.spec.id,
+            self.spec.name,
+            self.spec.discard_output,
+            _helpers.qualified_name(self.spec.fallback)
+            if self.spec.fallback is not None
+            else None,
+        ]
 
     def format_expr(self) -> str:
-        """Return the leaf node's display name."""
+        """Return the leaf node's display expression."""
+        if self.spec.fallback is not None:
+            return f"{self.spec.name}(fallback=...)"
         return self.spec.name
 
-    async def _eval(
-        self, session: RunSession, ctx: EvalContext, saved: SavedOutputs
-    ) -> Any:
+    async def _eval(self, session: RunSession, ctx: EvalContext) -> Any:
         node_path = (*ctx.node_path, _node_path.node_segment(self.spec.name))
         leaf_static = ctx.local_static_path(node_path)
         result = await session.run_leaf(self.spec, node_path, leaf_static, ctx)
-        session.save_output(leaf_static, node_path, result, saved)
         return NO_PIPE if self.spec.discard_output else result
 
     def __reduce__(self) -> tuple[Any, ...]:
         return (Node, (self.spec,))
 
     def __repr__(self) -> str:
-        return f"Node({self.spec.id!r})"
+        parts = [repr(self.spec.id)]
+        if self.spec.name != self.spec.id.rsplit(".", 1)[-1]:
+            parts.append(f"name={self.spec.name!r}")
+        if self.spec.fallback is not None:
+            parts.append("fallback=...")
+        return f"Node({', '.join(parts)})"
 
 
 __all__ = ["Node"]

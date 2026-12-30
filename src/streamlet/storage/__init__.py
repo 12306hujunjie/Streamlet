@@ -1,4 +1,4 @@
-"""Layer 5b: Pluggable StateStore protocol and default MemoryStore backend."""
+"""Layer 2b: Pluggable StateStore protocol and default MemoryStore backend."""
 
 from __future__ import annotations
 

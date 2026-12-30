@@ -1,4 +1,4 @@
-"""Layer 1c: Lightweight pure value specs (RetryPolicy, NodeSpec, CAUGHT_ERROR)."""
+"""Layer 1c: Lightweight pure value specs (RetryPolicy and NodeSpec)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import secrets
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields
-from typing import Any, Final, cast
+from typing import Any, cast
 
 from streamlet import _helpers, _node_path
 from streamlet._helpers import EMPTY_MAPPING
@@ -120,6 +120,7 @@ class NodeSpec:
     timeout_seconds: float | None = None
     discard_output: bool = False
     metadata: Mapping[str, Any] = field(default=EMPTY_MAPPING, hash=False)
+    fallback: Callable[..., Any] | None = field(default=None, hash=False)
 
     def __post_init__(self) -> None:
         _node_path.require_non_empty_str("NodeSpec id", self.id)
@@ -141,6 +142,8 @@ class NodeSpec:
                 "timeout_seconds", self.timeout_seconds
             )
             object.__setattr__(self, "timeout_seconds", validated_timeout)
+        if self.fallback is not None:
+            _helpers.validate_fallback_arity(self.fallback, node_name=self.name)
         object.__setattr__(self, "tags", _helpers.normalize_tags(self.tags))
         object.__setattr__(
             self, "metadata", _node_path.freeze_node_mapping(self.metadata)
@@ -171,6 +174,7 @@ class NodeSpec:
                 self.timeout_seconds,
                 self.discard_output,
                 self.metadata,
+                self.fallback,
             ),
         )
 
@@ -185,24 +189,10 @@ class NodeSpec:
             timeout_seconds=self.timeout_seconds,
             discard_output=self.discard_output,
             metadata=copy.deepcopy(self.metadata, memo),
+            fallback=copy.deepcopy(self.fallback, memo),
         )
         memo[id(self)] = copied
         return copied
-
-
-class ErrorSentinel:
-    """Singleton placeholder replaced with the active ``ErrorRecord`` in catch."""
-
-    __slots__ = ()
-
-    def __repr__(self) -> str:
-        return "CAUGHT_ERROR"
-
-    def __reduce__(self) -> str:
-        return "CAUGHT_ERROR"
-
-
-CAUGHT_ERROR: Final[ErrorSentinel] = ErrorSentinel()
 
 
 # --- Private Helpers: Importable Node Reconstruction ---
@@ -267,9 +257,7 @@ def _importable_node_ref(fn: Callable[..., Any]) -> tuple[str, str] | None:
 
 
 __all__ = [
-    "CAUGHT_ERROR",
     "EMPTY_MAPPING",
-    "ErrorSentinel",
     "NodePath",
     "NodeSpec",
     "RetryPolicy",

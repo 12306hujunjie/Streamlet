@@ -1,4 +1,4 @@
-"""Layer 5a: Pluggable async key-value StateStore protocol for stateful plugins."""
+"""Layer 2a: Pluggable async key-value StateStore protocol for state and plugins."""
 
 from __future__ import annotations
 

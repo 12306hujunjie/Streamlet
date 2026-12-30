@@ -12,33 +12,29 @@ from immutables import Map as FrozenMap
 
 from streamlet.exceptions import (
     FlowDefinitionError,
-    InputValidationError,
-    RetryExhaustedError,
-    StreamletError,
-    UnexpectedAwaitableError,
+    _exception_group_children,
+    _flatten_exception_group,
+    _is_exception_retryable,
+    _safe_str,
 )
 
 EMPTY_MAPPING: Final[FrozenMap[Any, Any]] = FrozenMap()
 
 UNCATCHABLE_ERRORS: Final[tuple[type[Exception], ...]] = (FlowDefinitionError,)
 
-_NEVER_RETRYABLE_ERRORS: Final[tuple[type[BaseException], ...]] = (
-    FlowDefinitionError,
-    InputValidationError,
-    RetryExhaustedError,
-    UnexpectedAwaitableError,
+_POSITIONAL_KINDS: Final[tuple[object, ...]] = (
+    inspect.Parameter.POSITIONAL_ONLY,
+    inspect.Parameter.POSITIONAL_OR_KEYWORD,
 )
 
 
-# --- Formatting Helpers ---
+# --- Formatting & Exception Helpers (shared with exceptions.py) ---
 
 
-def safe_str(obj: Any) -> str:
-    """Convert ``obj`` to ``str``, isolating broken ``__str__`` implementations."""
-    try:
-        return str(obj)
-    except Exception as exc:
-        return f"<{type(obj).__name__}: __str__ raised {type(exc).__name__}>"
+safe_str = _safe_str
+exception_group_children = _exception_group_children
+flatten_exception_group = _flatten_exception_group
+is_exception_retryable = _is_exception_retryable
 
 
 def qualified_name(obj: Any) -> str:
@@ -46,6 +42,13 @@ def qualified_name(obj: Any) -> str:
     module = getattr(obj, "__module__", None) or type(obj).__module__
     qualname = getattr(obj, "__qualname__", None) or type(obj).__qualname__
     return f"{module}.{qualname}"
+
+
+def contains_uncatchable_error(exc: BaseException) -> bool:
+    """Return ``True`` if ``exc`` or any leaf in its group is uncatchable."""
+    return any(
+        isinstance(leaf, UNCATCHABLE_ERRORS) for leaf in flatten_exception_group(exc)
+    )
 
 
 # --- Immutability & Snapshot Freezing ---
@@ -119,7 +122,28 @@ def normalize_tags(tags: Iterable[str] | str | None) -> frozenset[str]:
     return frozenset(_parse_tag(tag) for tag in raw)
 
 
-# --- Signature Inspection & Binding ---
+# --- Signature Inspection, Callable Validation & Binding ---
+
+
+def is_generator_callable(fn: Any) -> bool:
+    """Return ``True`` if ``fn`` (or its ``__call__``) is a generator function."""
+    if inspect.isgeneratorfunction(fn) or inspect.isasyncgenfunction(fn):
+        return True
+    if not inspect.isroutine(fn) and not isinstance(fn, type):
+        call_method = type(fn).__call__
+        return inspect.isgeneratorfunction(call_method) or inspect.isasyncgenfunction(
+            call_method
+        )
+    return False
+
+
+def is_async_callable(fn: Any) -> bool:
+    """Return ``True`` if ``fn`` (or its ``__call__``) is a coroutine callable."""
+    return inspect.iscoroutinefunction(fn) or (
+        not inspect.isroutine(fn)
+        and not isinstance(fn, type)
+        and inspect.iscoroutinefunction(type(fn).__call__)
+    )
 
 
 def inspect_signature(
@@ -140,6 +164,51 @@ def inspect_signature(
             f"Cannot inspect signature for {label!r}: {exc}",
             node_name=node_name,
         ) from exc
+
+
+def validate_fallback_arity(fallback: Any, *, node_name: str | None = None) -> int:
+    """Validate a node ``fallback`` callable and return its call arity (0 or 1)."""
+    if not callable(fallback):
+        raise FlowDefinitionError(
+            f"Node fallback must be callable, got {type(fallback).__name__!r}",
+            node_name=node_name,
+        )
+    if is_generator_callable(fallback):
+        raise FlowDefinitionError(
+            f"Node fallback does not support generator function {fallback!r}",
+            node_name=node_name,
+        )
+    sig = inspect_signature(fallback, node_name=node_name)
+    params = tuple(sig.parameters.values())
+    required_kwonly = [
+        param.name
+        for param in params
+        if param.kind is inspect.Parameter.KEYWORD_ONLY
+        and param.default is inspect.Parameter.empty
+    ]
+    if required_kwonly:
+        raise FlowDefinitionError(
+            f"Node fallback has unsupported required keyword-only parameter "
+            f"{required_kwonly[0]!r}; fallback must accept 0 arguments or "
+            "1 positional ErrorRecord argument",
+            node_name=node_name,
+        )
+    positional = [param for param in params if param.kind in _POSITIONAL_KINDS]
+    required_pos = sum(
+        1 for param in positional if param.default is inspect.Parameter.empty
+    )
+    if required_pos >= 2:
+        raise FlowDefinitionError(
+            f"Node fallback requires {required_pos} positional arguments; "
+            "fallback must accept 0 arguments or 1 positional ErrorRecord argument",
+            node_name=node_name,
+        )
+    has_var_pos = any(
+        param.kind is inspect.Parameter.VAR_POSITIONAL for param in params
+    )
+    if required_pos == 1 or positional or has_var_pos:
+        return 1
+    return 0
 
 
 def bind_signature(
@@ -181,53 +250,6 @@ def bind_signature(
         if key in pos_only_kwargs or key in existing
     }
     return bound
-
-
-# --- Exception Group & Retryability Analysis ---
-
-
-def exception_group_children(
-    exc: BaseException,
-) -> tuple[BaseException, ...] | None:
-    """Return non-empty child exceptions of an exception group, or ``None``."""
-    sub = getattr(exc, "exceptions", None)
-    if (
-        isinstance(sub, tuple)
-        and sub
-        and all(isinstance(item, BaseException) for item in sub)
-    ):
-        return sub
-    return None
-
-
-def flatten_exception_group(exc: BaseException) -> list[BaseException]:
-    """Flatten nested ``BaseExceptionGroup`` / ``ExceptionGroup`` into leaves."""
-    flattened: list[BaseException] = []
-    seen: set[int] = set()
-
-    def _walk(current: BaseException) -> None:
-        current_id = id(current)
-        if current_id in seen:
-            return
-        seen.add(current_id)
-        sub_exceptions = exception_group_children(current)
-        if sub_exceptions is not None:
-            for sub in sub_exceptions:
-                _walk(sub)
-            return
-        flattened.append(current)
-
-    _walk(exc)
-    return flattened
-
-
-def is_exception_retryable(
-    exc: BaseException,
-    *,
-    retry_on: tuple[type[Exception], ...] = (Exception,),
-) -> bool:
-    """Return ``True`` when ``exc`` is retryable under ``retry_on`` rules."""
-    return not _contains_non_retryable_exception(exc, retry_on)
 
 
 def attach_streamlet_note(
@@ -303,45 +325,3 @@ def _parse_tag(item: Any) -> str:
     if not item.strip():
         raise ValueError("tag cannot be empty or whitespace-only")
     return item
-
-
-def _is_explicitly_opted_in(
-    exc: StreamletError, retry_on: tuple[type[Exception], ...]
-) -> bool:
-    return any(
-        exc_type is not StreamletError
-        and issubclass(exc_type, StreamletError)
-        and isinstance(exc, exc_type)
-        for exc_type in retry_on
-    )
-
-
-def _is_exception_non_retryable(
-    exc: BaseException, retry_on: tuple[type[Exception], ...]
-) -> bool:
-    if not isinstance(exc, Exception) or isinstance(exc, _NEVER_RETRYABLE_ERRORS):
-        return True
-    if isinstance(exc, StreamletError) and not exc.retryable:
-        return not _is_explicitly_opted_in(exc, retry_on)
-    return getattr(exc, "retryable", None) is False
-
-
-def _contains_non_retryable_exception(
-    exc: BaseException,
-    retry_on: tuple[type[Exception], ...],
-    seen: set[int] | None = None,
-) -> bool:
-    visited = set() if seen is None else seen
-    exc_id = id(exc)
-    if exc_id in visited:
-        return False
-    visited.add(exc_id)
-    if _is_exception_non_retryable(exc, retry_on):
-        return True
-    sub_exceptions = exception_group_children(exc)
-    if sub_exceptions is None:
-        return False
-    return any(
-        _contains_non_retryable_exception(sub, retry_on, visited)
-        for sub in sub_exceptions
-    )

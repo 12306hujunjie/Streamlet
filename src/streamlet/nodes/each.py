@@ -9,7 +9,7 @@ from typing import Any, TypeVar
 
 from streamlet import _concurrency, _helpers, _node_path, _session
 from streamlet._node_path import NodePath
-from streamlet._session import EvalContext, RunSession, SavedOutputs
+from streamlet._session import EvalContext, RunSession
 from streamlet.exceptions import FlowDefinitionError, InputValidationError
 from streamlet.nodes.base import Flow
 
@@ -33,16 +33,12 @@ class Each(Flow[OutT_co]):
                 raise FlowDefinitionError(str(exc)) from exc
             object.__setattr__(self, "concurrency", validated)
 
-    def _output_label(self) -> str:
-        return "each()"
-
     def children_with_segments(self) -> Iterator[tuple[NodePath, Flow[Any]]]:
         """Yield the body node under the ``e*`` wildcard segment."""
         yield ((_node_path.PATH_EACH_WILDCARD,), self.body)
 
-    def hash_tokens(self, output_paths: Mapping[int, list[str]]) -> list[Any]:
+    def hash_tokens(self) -> list[Any]:
         """Return structure-hash tokens for this ``each()`` node."""
-        del output_paths
         return ["Each"]
 
     def format_expr(self) -> str:
@@ -53,9 +49,7 @@ class Each(Flow[OutT_co]):
         )
         return f"each({rendered_body}{suffix})"
 
-    async def _eval(
-        self, session: RunSession, ctx: EvalContext, saved: SavedOutputs
-    ) -> Any:
+    async def _eval(self, session: RunSession, ctx: EvalContext) -> Any:
         items = _validate_each_items(
             _session.extract_single_input(ctx, "each()"),
             node_path=_node_path.format_node_path(ctx.node_path),
@@ -68,13 +62,10 @@ class Each(Flow[OutT_co]):
             item_path = (*ctx.node_path, _node_path.each_segment(index))
             item_ctx = EvalContext(
                 node_path=item_path,
-                scope_path_stack=(*ctx.scope_path_stack, item_path),
-                active_error=ctx.active_error,
+                root_prefix_len=ctx.root_prefix_len,
                 pipe=items[index],
             )
-            return await self.body._eval(
-                session, item_ctx, _session.clone_outputs(saved)
-            )
+            return await self.body._eval(session, item_ctx)
 
         if limit is not None:
             results = await _concurrency._run_indexed_pool(

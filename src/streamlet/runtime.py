@@ -2,7 +2,8 @@
 
 :class:`Runtime` is the single Composition Root of Streamlet: it is the only
 module that wires concrete default implementations (:class:`LocalRunner`,
-:class:`LocalExecutor`, and core middlewares via :func:`default_middlewares`:
+:class:`LocalExecutor`, :class:`MemoryStore`, and core middlewares via
+:func:`default_middlewares`: :class:`FallbackMiddleware`,
 :class:`RetryMiddleware`, :class:`PydanticValidationMiddleware`, and
 :class:`TimeoutMiddleware`, with :class:`LoggingMiddleware` available on
 demand). Opt-in stateful plugins (:class:`RunTrackerMiddleware` and
@@ -33,12 +34,14 @@ from streamlet.executors import LocalExecutor, NodeExecutor
 from streamlet.nodes import AnyNode, CompiledFlow, Flow
 from streamlet.nodes.tree import _as_node
 from streamlet.plugins import (
+    FallbackMiddleware,
     Middleware,
     PydanticValidationMiddleware,
     RetryMiddleware,
     TimeoutMiddleware,
 )
 from streamlet.runners import FlowRunner, LocalRunner
+from streamlet.storage import MemoryStore, StateStore
 
 OutT_co = TypeVar("OutT_co", covariant=True)
 
@@ -55,7 +58,7 @@ def default_middlewares(
     """Build the default explicit layered middleware stack in outer-to-inner order.
 
     Default order:
-    ``(*before_retry, RetryMiddleware(), *per_attempt,
+    ``(*before_retry, FallbackMiddleware(), RetryMiddleware(), *per_attempt,
     [PydanticValidationMiddleware()], TimeoutMiddleware())``.
 
     Opt-in middlewares (:class:`~streamlet.plugins.LoggingMiddleware`,
@@ -63,7 +66,12 @@ def default_middlewares(
     :class:`~streamlet.plugins.CheckpointMiddleware`) are never enabled by
     default; pass them via ``before_retry`` or ``per_attempt``.
     """
-    stack: list[Middleware] = [*before_retry, RetryMiddleware(), *per_attempt]
+    stack: list[Middleware] = [
+        *before_retry,
+        FallbackMiddleware(),
+        RetryMiddleware(),
+        *per_attempt,
+    ]
     if _helpers.validate_bool("validate", validate):
         stack.append(PydanticValidationMiddleware())
     stack.append(TimeoutMiddleware())
@@ -93,6 +101,7 @@ class Runtime:
         executors: Sequence[NodeExecutor] = (),
         default_executor: NodeExecutor | None = None,
         strict_tags: bool = False,
+        store: StateStore | None = None,
     ) -> None: ...
 
     def __init__(
@@ -106,6 +115,7 @@ class Runtime:
         executors: Sequence[NodeExecutor] = (),
         default_executor: NodeExecutor | None = None,
         strict_tags: bool = False,
+        store: StateStore | None = None,
     ) -> None:
         validated_strict = _helpers.validate_bool("strict_tags", strict_tags)
         if runner is not None:
@@ -118,6 +128,7 @@ class Runtime:
                         resources,
                         concurrency,
                         validate,
+                        store,
                     )
                 )
                 or bool(executors)
@@ -143,6 +154,7 @@ class Runtime:
             if middlewares is None
             else tuple(middlewares)
         )
+        effective_store = _validate_store(store)
         local_runner = LocalRunner(
             default_executor=(
                 default_executor if default_executor is not None else LocalExecutor()
@@ -152,6 +164,7 @@ class Runtime:
             resources=EMPTY_MAPPING if resources is None else resources,
             concurrency=concurrency,
             strict_tags=validated_strict,
+            store=effective_store,
         )
         object.__setattr__(self, "_runner", local_runner)
 
@@ -291,6 +304,7 @@ class Runtime:
         executors: Sequence[NodeExecutor] | EllipsisType = ...,
         default_executor: NodeExecutor | None | EllipsisType = ...,
         strict_tags: bool | EllipsisType = ...,
+        store: StateStore | None | EllipsisType = ...,
     ) -> Runtime: ...
 
     def override(
@@ -304,6 +318,7 @@ class Runtime:
         executors: Sequence[NodeExecutor] | EllipsisType = ...,
         default_executor: NodeExecutor | None | EllipsisType = ...,
         strict_tags: bool | EllipsisType = ...,
+        store: StateStore | None | EllipsisType = ...,
     ) -> Runtime:
         """Derive a new immutable :class:`Runtime` overriding selected options."""
         current_middlewares = (
@@ -319,6 +334,7 @@ class Runtime:
                 "strict_tags": strict_tags,
                 "executors": executors,
                 "resources": resources,
+                "store": store,
             },
         )
         if not isinstance(runner, EllipsisType):
@@ -382,6 +398,13 @@ class Runtime:
             return self._runner.strict_tags
         return False
 
+    @property
+    def store(self) -> StateStore | None:
+        """Configured :class:`~streamlet.storage.StateStore` backing ``ctx.state``."""
+        if isinstance(self._runner, LocalRunner):
+            return self._runner.store
+        return None
+
     def __setattr__(self, name: str, value: Any) -> None:
         raise AttributeError(f"Runtime is immutable; cannot set {name!r}")
 
@@ -434,13 +457,9 @@ _COMPILE_CACHE_MAXSIZE: Final[int] = 4096
 class _WeakFlowCache:
     """Thread-safe bounded identity-keyed weak cache holding detached plans.
 
-    Keying by ``id(root)`` with a ``weakref.ref`` identity check avoids two
-    ``WeakKeyDictionary[Flow, CompiledFlow]`` traps:
-    1. Storing ``CompiledFlow`` (which holds ``root``) or ``NodeSpec``/``fn``
-       creates strong reference cycles preventing GC reclamation; caching a
-       pure-value ``_CachedPlan`` breaks all cycles.
-    2. Value-equal ``Bound`` trees (e.g. ``b1 = f(1); b2 = f(1)``) would collide
-       under ``__eq__`` and bypass lexical ``OutputRef`` scoping checks.
+    Keying by ``id(root)`` with a ``weakref.ref`` identity check prevents strong
+    reference cycles (``CompiledFlow`` -> ``root`` -> closure -> ``root``) so
+    temporary flows are reclaimed immediately by GC once out of scope.
     """
 
     __slots__ = ("_entries", "_lock", "_maxsize")
@@ -524,6 +543,14 @@ def _validate_runner(runner: Any) -> FlowRunner:
     return runner
 
 
+def _validate_store(store: Any) -> StateStore:
+    if store is None:
+        return MemoryStore()
+    if not isinstance(store, StateStore):
+        raise TypeError(f"store must implement StateStore, got {type(store).__name__}")
+    return store
+
+
 def _toggle_validation_middleware(
     current: tuple[Middleware, ...], validate: bool
 ) -> tuple[Middleware, ...]:
@@ -580,6 +607,7 @@ def _build_local_updates(
         "strict_tags": lambda val: _helpers.validate_bool("strict_tags", val),
         "executors": tuple,
         "resources": lambda val: EMPTY_MAPPING if val is None else val,
+        "store": _validate_store,
     }
     for key, value in raw_fields.items():
         if not isinstance(value, EllipsisType):

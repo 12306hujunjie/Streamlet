@@ -15,9 +15,6 @@ NodePath: TypeAlias = tuple[str, ...]
 
 PATH_ROUTE_DECISION: Final[str] = "$route"
 PATH_ROUTE_DEFAULT: Final[str] = "r*"
-PATH_CATCH_TRY: Final[str] = "try"
-PATH_CATCH_DEFAULT: Final[str] = "fb*"
-PATH_SAFE: Final[str] = "safe"
 PATH_SUBFLOW: Final[str] = "$sub"
 PATH_EACH_WILDCARD: Final[str] = "e*"
 PATH_LOOP_WILDCARD: Final[str] = "i*"
@@ -87,29 +84,9 @@ def route_branch_segment(index: int) -> str:
     return f"r{index}"
 
 
-def catch_handler_segment(index: int) -> str:
-    """Return canonical ``Catch`` handler segment ``fb{index}``."""
-    return f"fb{index}"
-
-
-def alias_segment(alias: str) -> str:
-    """Return bijectively escaped ``Alias`` segment ``n[{alias}]``."""
-    return f"n[{_escape_segment(alias)}]"
-
-
 def node_segment(name: str) -> str:
     """Return bijectively escaped leaf node segment ``@{name}``."""
     return f"@{_escape_segment(name)}"
-
-
-def bound_arg_path(base: NodePath, bind_depth: int, index: int) -> NodePath:
-    """Return canonical ``resolved_refs`` key for positional ``Bound`` arg."""
-    return (*base, *("$bind",) * bind_depth, f"$arg[{index}]")
-
-
-def bound_kwarg_path(base: NodePath, bind_depth: int, key: str) -> NodePath:
-    """Return canonical ``resolved_refs`` key for keyword ``Bound`` arg."""
-    return (*base, *("$bind",) * bind_depth, f"$kw[{key}]")
 
 
 # --- Node Field Freezing & Validation Helpers ---

@@ -5,17 +5,13 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from collections.abc import Sequence as PySequence
 from dataclasses import dataclass, replace
-from typing import Any, Protocol, TypeAlias
+from typing import Any, Protocol
 
 from streamlet import _node_path
 from streamlet._context import NO_PIPE
 from streamlet._node_path import NodePath
-from streamlet._results import ErrorRecord
 from streamlet.exceptions import FlowDefinitionError
 from streamlet.spec import EMPTY_MAPPING, NodeSpec
-
-SavedOutputs: TypeAlias = dict[NodePath, Any]
-
 
 # --- Evaluation Context & Thin RunSession Protocol ---
 
@@ -25,38 +21,33 @@ class EvalContext:
     """Immutable per-node evaluation state threaded down the node tree."""
 
     node_path: NodePath
-    scope_path_stack: tuple[NodePath, ...]
-    active_error: ErrorRecord | None = None
+    root_prefix_len: int = 0
     pipe: Any = NO_PIPE
     entry_args: tuple[Any, ...] = ()
     entry_kwargs: Mapping[str, Any] = EMPTY_MAPPING
     is_entry: bool = False
-    bound_args: tuple[Any, ...] = ()
-    bound_kwargs: Mapping[str, Any] = EMPTY_MAPPING
     repeat_loop_path: NodePath | None = None
-    bind_depth: int = 0
 
     def enter(self, *segments: str, **updates: Any) -> EvalContext:
         """Return a child context with ``segments`` appended to ``node_path``."""
         return replace(self, node_path=(*self.node_path, *segments), **updates)
 
     def with_pipe(self, pipe: Any = NO_PIPE, **updates: Any) -> EvalContext:
-        """Return a non-entry context carrying ``pipe`` in the current scope."""
+        """Return a non-entry context carrying ``pipe`` in the current flow."""
         return EvalContext(
             node_path=self.node_path,
-            scope_path_stack=self.scope_path_stack,
-            active_error=self.active_error,
+            root_prefix_len=self.root_prefix_len,
             pipe=pipe,
             **updates,
         )
 
     def local_static_path(self, full_path: NodePath) -> NodePath:
         """Strip this compiled flow's root prefix and normalize dynamic segments."""
-        return _node_path.to_static_path(full_path[len(self.scope_path_stack[0]) :])
+        return _node_path.to_static_path(full_path[self.root_prefix_len :])
 
 
 class RunSession(Protocol):
-    """Thin engine protocol (5 methods + 1 property) consumed by node ``_eval``."""
+    """Thin engine protocol (1 method + 1 property) consumed by node ``_eval``."""
 
     @property
     def concurrency(self) -> int | None:
@@ -70,30 +61,6 @@ class RunSession(Protocol):
         ctx: EvalContext,
     ) -> Any:
         """Execute a leaf node through middlewares and optional dynamic subflow."""
-
-    def capture_error(self, exc: BaseException) -> ErrorRecord:
-        """Snapshot ``exc`` into an :class:`ErrorRecord` with tracked origins."""
-
-    def release_error(self, exc: BaseException) -> None:
-        """Release tracked error origins for ``exc`` and its exception chain."""
-
-    def resolve_ref(
-        self,
-        value: Any,
-        site: NodePath,
-        ctx: EvalContext,
-        saved: SavedOutputs,
-    ) -> Any:
-        """Resolve ``CAUGHT_ERROR``, ``OutputRef``, or a literal bound value."""
-
-    def save_output(
-        self,
-        static_path: NodePath,
-        runtime_path: NodePath,
-        value: Any,
-        saved: SavedOutputs,
-    ) -> None:
-        """Store ``value`` in ``saved`` when ``static_path`` is referenced later."""
 
 
 class _RuntimeFacade(Protocol):
@@ -176,11 +143,6 @@ def extract_single_input(ctx: EvalContext, construct_name: str) -> Any:
             f"{construct_name} at entry expects exactly 1 positional argument"
         )
     return ctx.entry_args[0]
-
-
-def clone_outputs(saved_outputs: SavedOutputs) -> SavedOutputs:
-    """Return a shallow copy of ``saved_outputs`` for an isolated branch scope."""
-    return dict(saved_outputs) if saved_outputs else {}
 
 
 def no_pipe_to_none(value: Any) -> Any:

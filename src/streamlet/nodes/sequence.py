@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
 from streamlet import _node_path
 from streamlet._context import NO_PIPE
 from streamlet._node_path import NodePath
-from streamlet._session import EvalContext, RunSession, SavedOutputs
+from streamlet._session import EvalContext, RunSession
 from streamlet.exceptions import FlowDefinitionError
 from streamlet.nodes.base import Flow, _format_grouped
 
@@ -25,9 +25,6 @@ class Sequence(Flow[OutT_co]):
     def __post_init__(self) -> None:
         object.__setattr__(self, "nodes", _flatten_nodes(self.nodes))
 
-    def _output_label(self) -> str:
-        return "pipeline (>>)"
-
     def _needs_grouping(self) -> bool:
         return True
 
@@ -36,25 +33,21 @@ class Sequence(Flow[OutT_co]):
         for index, item in enumerate(self.nodes):
             yield ((_node_path.sequence_segment(index),), item)
 
-    def hash_tokens(self, output_paths: Mapping[int, list[str]]) -> list[Any]:
+    def hash_tokens(self) -> list[Any]:
         """Return structure-hash tokens for this sequence."""
-        del output_paths
         return ["Sequence", len(self.nodes)]
 
     def format_expr(self) -> str:
         """Format this sequence with ``>>`` separators."""
         return " >> ".join(_format_grouped(child) for child in self.nodes)
 
-    async def _eval(
-        self, session: RunSession, ctx: EvalContext, saved: SavedOutputs
-    ) -> Any:
+    async def _eval(self, session: RunSession, ctx: EvalContext) -> Any:
         current_ctx = ctx
         result: Any = NO_PIPE
         for index, child in enumerate(self.nodes):
             result = await child._eval(
                 session,
                 current_ctx.enter(_node_path.sequence_segment(index)),
-                saved,
             )
             current_ctx = ctx.with_pipe(result)
         return result

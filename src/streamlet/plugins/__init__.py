@@ -12,9 +12,9 @@ Companion 1-to-1 protocol packages:
 - :mod:`streamlet.runners` (:class:`FlowRunner`)
 
 Built-in middleware plugins shipped in ``streamlet.plugins``:
-- Core middlewares (4): :class:`PydanticValidationMiddleware`,
-  :class:`TimeoutMiddleware`, :class:`RetryMiddleware`,
-  :class:`LoggingMiddleware`
+- Core middlewares (5): :class:`FallbackMiddleware`,
+  :class:`RetryMiddleware`, :class:`PydanticValidationMiddleware`,
+  :class:`TimeoutMiddleware`, :class:`LoggingMiddleware`
 - Opt-in stateful plugins (2, backed by :class:`~streamlet.storage.StateStore`,
   never enabled by default): :class:`RunTrackerMiddleware`,
   :class:`CheckpointMiddleware`
@@ -38,6 +38,9 @@ from streamlet._context import (
     NodeContext as NodeContext,
 )
 from streamlet._context import (
+    RunState as RunState,
+)
+from streamlet._context import (
     current_context as current_context,
 )
 from streamlet._context import (
@@ -50,10 +53,12 @@ from streamlet._context import (
     use_flow_context as use_flow_context,
 )
 from streamlet._helpers import EMPTY_MAPPING as EMPTY_MAPPING
-from streamlet._results import ErrorRecord as ErrorRecord
-from streamlet._results import Result as Result
+from streamlet.exceptions import ErrorRecord as ErrorRecord
 from streamlet.plugins.checkpoint import (
     CheckpointMiddleware as CheckpointMiddleware,
+)
+from streamlet.plugins.fallback import (
+    FallbackMiddleware as FallbackMiddleware,
 )
 from streamlet.plugins.logging import LoggingMiddleware as LoggingMiddleware
 from streamlet.plugins.protocols import (
@@ -88,14 +93,14 @@ __all__ = [
     "Middleware",
     "NodeExecutor",
     "NextCall",
-    # Execution context (4)
+    # Execution context & state (5)
     "FlowContext",
     "NodeContext",
+    "RunState",
     "current_context",
     "use_flow_context",
-    # Envelopes, outcomes & sentinels (5)
+    # Envelopes, outcomes & sentinels (4)
     "NodeCall",
-    "Result",
     "ErrorRecord",
     "NO_PIPE",
     "EMPTY_MAPPING",
@@ -104,10 +109,11 @@ __all__ = [
     "loads",
     "run_node_callable",
     "run_node_callable_sync",
-    # 4 core middleware plugins (4)
+    # 5 core middleware plugins (5)
+    "FallbackMiddleware",
+    "RetryMiddleware",
     "PydanticValidationMiddleware",
     "TimeoutMiddleware",
-    "RetryMiddleware",
     "LoggingMiddleware",
     # 2 opt-in stateful middleware plugins & records (4)
     "RunTrackerMiddleware",

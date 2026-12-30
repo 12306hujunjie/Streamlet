@@ -1,4 +1,4 @@
-"""Layer 5a: Thread-safe bounded LRU in-memory StateStore implementation."""
+"""Layer 2a: Thread-safe bounded LRU in-memory StateStore implementation."""
 
 from __future__ import annotations
 

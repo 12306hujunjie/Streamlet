@@ -3,15 +3,17 @@
 Execution flows through three explicit layers:
 
 1. :class:`~streamlet.runtime.Runtime` — composition root holding the active
-   :class:`~streamlet.runners.FlowRunner`, assembling default middlewares, and
-   caching compiled flows via ``_WeakFlowCache``.
+   :class:`~streamlet.runners.FlowRunner`, assembling default middlewares and
+   the default :class:`~streamlet.storage.MemoryStore`, and caching compiled
+   flows via ``_WeakFlowCache``.
 2. :class:`LocalRunner` — pure-DIP runner depending only on protocols
-   (:class:`~streamlet.executors.NodeExecutor` and
-   :class:`~streamlet.plugins.Middleware`) with zero imports of concrete
-   middlewares.
+   (:class:`~streamlet.executors.NodeExecutor`,
+   :class:`~streamlet.plugins.Middleware`, and
+   :class:`~streamlet.storage.StateStore`) with zero imports of concrete
+   middlewares or storage backends.
 3. ``_LocalRunSession`` — implements :class:`~streamlet._session.RunSession`
-   (5 methods + 1 property), owning weak-ref ``error_origins`` attribution and
-   dynamic subflow compilation while composite nodes evaluate themselves
+   (1 method + 1 property), executing leaf nodes through the middleware chain
+   and compiling dynamic subflows while composite nodes evaluate themselves
    directly.
 """
 
@@ -20,28 +22,25 @@ from __future__ import annotations
 import functools
 import hashlib
 import uuid
-import weakref
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Final, TypeAlias
+from typing import Any, Final
 
 import anyio
 
 from streamlet import _concurrency, _helpers, _node_path, _session, nodes
-from streamlet._context import NO_PIPE, NextCall, NodeCall
+from streamlet._context import NO_PIPE, NextCall, NodeCall, RunState
 from streamlet._helpers import EMPTY_MAPPING
-from streamlet._results import ErrorRecord, _error_record_from_exception
-from streamlet._session import EvalContext, SavedOutputs
+from streamlet._session import EvalContext
 from streamlet.compiler import CompiledFlow, PipeMode, compile_flow
 from streamlet.exceptions import FlowDefinitionError, RetryExhaustedError
 from streamlet.executors import LocalExecutor, NodeExecutor
-from streamlet.nodes import Flow, OutputRef
+from streamlet.nodes import Flow
 from streamlet.plugins.protocols import Middleware
-from streamlet.spec import CAUGHT_ERROR, NodePath, NodeSpec
+from streamlet.spec import NodePath, NodeSpec
+from streamlet.storage.protocol import StateStore
 
 _MAX_SUBFLOW_DEPTH: Final[int] = 64
-_ErrorOriginRef: TypeAlias = "weakref.ref[BaseException] | BaseException"
-_ErrorOriginEntry: TypeAlias = "tuple[_ErrorOriginRef, tuple[str | None, str]]"
 
 
 # --- Public Local Runner ---
@@ -51,10 +50,11 @@ _ErrorOriginEntry: TypeAlias = "tuple[_ErrorOriginRef, tuple[str | None, str]]"
 class LocalRunner:
     """Default :class:`~streamlet.runners.FlowRunner` executing flows via ``anyio``.
 
-    Follows strict Dependency Inversion: imports no concrete middleware classes.
-    Default middlewares are assembled and injected by
+    Follows strict Dependency Inversion: imports no concrete middleware classes
+    or concrete storage implementations. Default middlewares and
+    :class:`~streamlet.storage.MemoryStore` are assembled and injected by
     :class:`~streamlet.runtime.Runtime`; direct ``LocalRunner()`` instantiation
-    runs with ``middlewares=()`` unless provided explicitly.
+    runs with ``middlewares=()`` and ``store=None`` unless provided explicitly.
     """
 
     default_executor: NodeExecutor = field(default_factory=LocalExecutor)
@@ -63,6 +63,7 @@ class LocalRunner:
     resources: Mapping[str, Any] = EMPTY_MAPPING
     concurrency: int | None = None
     strict_tags: bool = False
+    store: StateStore | None = None
 
     def __post_init__(self) -> None:
         _ensure_protocol(self.default_executor, NodeExecutor, "default_executor")
@@ -76,6 +77,8 @@ class LocalRunner:
             if self.concurrency is not None
             else None
         )
+        if self.store is not None:
+            _ensure_protocol(self.store, StateStore, "store")
         object.__setattr__(self, "executors", normalized_executors)
         object.__setattr__(self, "middlewares", normalized_middlewares)
         object.__setattr__(self, "resources", normalized_resources)
@@ -100,8 +103,12 @@ class LocalRunner:
             if self.concurrency is not None
             else None
         )
+        effective_run_id = run_id or uuid.uuid4().hex
+        run_state = (
+            RunState(self.store, effective_run_id) if self.store is not None else None
+        )
         session = _LocalRunSession(
-            run_id=run_id or uuid.uuid4().hex,
+            run_id=effective_run_id,
             flow_name=flow_name or nodes.default_flow_name(compiled.root),
             compiled=compiled,
             structure_hash=compiled.structure_hash,
@@ -109,10 +116,11 @@ class LocalRunner:
             resources=self.resources,
             concurrency=self.concurrency,
             middleware_chain=self._build_chain(limiter),
+            run_state=run_state,
         )
         root_ctx = EvalContext(
             node_path=(),
-            scope_path_stack=((),),
+            root_prefix_len=0,
             entry_args=tuple(args),
             entry_kwargs=_helpers.freeze_mapping(kwargs, recursive=False),
             is_entry=True,
@@ -179,15 +187,12 @@ class _LocalRunSession:
     resources: Mapping[str, Any]
     concurrency: int | None
     middleware_chain: NextCall
+    run_state: RunState | None = None
     subflow_depth: int = 0
-    error_origins: dict[int, _ErrorOriginEntry] = field(default_factory=dict)
 
     async def eval_root(self, root: Flow[Any], root_ctx: EvalContext) -> Any:
-        """Evaluate ``root`` and release tracked error origins on exit."""
-        try:
-            return _session.no_pipe_to_none(await root._eval(self, root_ctx, {}))
-        finally:
-            self.error_origins.clear()
+        """Evaluate ``root`` and normalize ``NO_PIPE`` to ``None``."""
+        return _session.no_pipe_to_none(await root._eval(self, root_ctx))
 
     async def run_leaf(
         self,
@@ -214,6 +219,7 @@ class _LocalRunSession:
             resources=self.resources,
             structure_hash=self.structure_hash,
             cancel_event=node_cancel_event,
+            state=self.run_state,
         )
         try:
             raw = await self.middleware_chain(call)
@@ -221,7 +227,6 @@ class _LocalRunSession:
             node_cancel_event.set()
             raise
         except Exception as exc:
-            self._record_error_origin(exc, spec.name, rendered_path)
             attempt = (
                 exc.attempts
                 if isinstance(exc, RetryExhaustedError) and exc.attempts is not None
@@ -258,101 +263,14 @@ class _LocalRunSession:
         )
         subflow_ctx = EvalContext(
             node_path=subflow_path,
-            scope_path_stack=(subflow_path,),
+            root_prefix_len=len(subflow_path),
             is_entry=True,
         )
-        raw = await compiled_subflow.root._eval(subflow_session, subflow_ctx, {})
+        raw = await compiled_subflow.root._eval(subflow_session, subflow_ctx)
         return _session.no_pipe_to_none(raw)
 
-    def capture_error(self, exc: BaseException) -> ErrorRecord:
-        return _error_record_from_exception(
-            ErrorRecord,
-            exc,
-            retryable=None,
-            seen=frozenset(),
-            origin_lookup=self._lookup_error_origin,
-        )
 
-    def release_error(self, exc: BaseException) -> None:
-        self._clear_error_origin(exc)
-
-    def resolve_ref(
-        self,
-        value: Any,
-        site: NodePath,
-        ctx: EvalContext,
-        saved: SavedOutputs,
-    ) -> Any:
-        if value is CAUGHT_ERROR:
-            return ctx.active_error
-        if isinstance(value, OutputRef):
-            ref = self.compiled.resolved_refs[site]
-            output_key = (*ctx.scope_path_stack[ref.scope_depth], *ref.relative_path)
-            return saved[output_key]
-        return value
-
-    def save_output(
-        self,
-        static_path: NodePath,
-        runtime_path: NodePath,
-        value: Any,
-        saved: SavedOutputs,
-    ) -> None:
-        if static_path in self.compiled.saved_output_paths:
-            saved[runtime_path] = value
-
-    def _store_error_origin(
-        self,
-        exc: BaseException,
-        origin: tuple[str | None, str],
-    ) -> None:
-        key = id(exc)
-        existing = self.error_origins.get(key)
-        if existing is not None and _error_origin_matches(existing, exc):
-            self.error_origins.pop(key, None)
-        origins = self.error_origins
-
-        def _cleanup(ref: weakref.ref[BaseException]) -> None:
-            current = origins.get(key)
-            if current is not None and current[0] is ref:
-                origins.pop(key, None)
-
-        holder: _ErrorOriginRef
-        try:
-            holder = weakref.ref(exc, _cleanup)
-        except TypeError:
-            holder = exc
-        origins[key] = (holder, origin)
-
-    def _record_error_origin(
-        self,
-        exc: BaseException,
-        node_name: str | None,
-        node_path: str,
-    ) -> None:
-        origin = (node_name, node_path)
-        self._store_error_origin(exc, origin)
-        if isinstance(exc, RetryExhaustedError) and exc.last_exception is not None:
-            self._record_error_origin(exc.last_exception, node_name, node_path)
-        if _helpers.exception_group_children(exc) is not None:
-            for leaf in _helpers.flatten_exception_group(exc):
-                self._store_error_origin(leaf, origin)
-
-    def _lookup_error_origin(self, exc: BaseException) -> tuple[str | None, str] | None:
-        entry = self.error_origins.get(id(exc))
-        if entry is not None and _error_origin_matches(entry, exc):
-            return entry[1]
-        return None
-
-    def _clear_error_origin(self, exc: BaseException) -> None:
-        for item in _iter_exception_chain(exc):
-            key = id(item)
-            entry = self.error_origins.get(key)
-            if entry is not None and _error_origin_matches(entry, item):
-                self.error_origins.pop(key, None)
-
-
-# --- Internal Validation, Execution, and Attribution Helpers ---
+# --- Internal Validation, Execution, and Call Helpers ---
 
 
 def _ensure_protocol(obj: Any, proto: type[Any], label: str) -> Any:
@@ -418,65 +336,29 @@ async def _invoke_middleware(
     return await middleware(call, call_next)
 
 
-def _iter_exception_chain(root: BaseException) -> Iterator[BaseException]:
-    visited: set[int] = set()
-    stack: list[BaseException] = [root]
-    while stack:
-        current = stack.pop()
-        current_id = id(current)
-        if current_id in visited:
-            continue
-        visited.add(current_id)
-        yield current
-        if (
-            isinstance(current, RetryExhaustedError)
-            and current.last_exception is not None
-        ):
-            stack.append(current.last_exception)
-        sub_exceptions = _helpers.exception_group_children(current)
-        if sub_exceptions is not None:
-            stack.extend(sub_exceptions)
-        if current.__cause__ is not None:
-            stack.append(current.__cause__)
-        if current.__context__ is not None and not current.__suppress_context__:
-            stack.append(current.__context__)
-
-
 def _build_call_args(
     leaf_static: NodePath, ctx: EvalContext, compiled: CompiledFlow
 ) -> tuple[tuple[Any, ...], Mapping[str, Any]]:
     if ctx.is_entry:
         if compiled.pipe_modes.get(leaf_static) is PipeMode.DISCARD:
-            return ctx.bound_args, ctx.bound_kwargs
-        overlap = sorted(set(ctx.bound_kwargs) & set(ctx.entry_kwargs))
-        if overlap:
-            raise FlowDefinitionError(
-                f"Duplicate entry keyword(s): {', '.join(overlap)}"
-            )
-        merged_args = (*ctx.bound_args, *ctx.entry_args)
-        merged_kwargs = {**ctx.bound_kwargs, **ctx.entry_kwargs}
-        return merged_args, merged_kwargs
+            return (), EMPTY_MAPPING
+        return ctx.entry_args, ctx.entry_kwargs
     if ctx.pipe is NO_PIPE:
-        return ctx.bound_args, ctx.bound_kwargs
+        return (), EMPTY_MAPPING
     if ctx.repeat_loop_path is not None:
         mode = compiled.loop_repeat_modes[(ctx.repeat_loop_path, leaf_static)]
     else:
         mode = compiled.pipe_modes[leaf_static]
     if mode is PipeMode.SINGLE:
-        return (*ctx.bound_args, ctx.pipe), ctx.bound_kwargs
+        return (ctx.pipe,), EMPTY_MAPPING
     if mode is PipeMode.UNPACK_PARALLEL:
-        return (*ctx.bound_args, *ctx.pipe), ctx.bound_kwargs
-    return ctx.bound_args, ctx.bound_kwargs
+        return tuple(ctx.pipe), EMPTY_MAPPING
+    return (), EMPTY_MAPPING
 
 
 def _derive_subflow_hash(parent_hash: str, subflow_hash: str) -> str:
     payload = f"{parent_hash}\x1f{subflow_hash}".encode()
     return hashlib.sha256(payload).hexdigest()
-
-
-def _error_origin_matches(entry: _ErrorOriginEntry, exc: BaseException) -> bool:
-    holder = entry[0]
-    return holder() is exc if isinstance(holder, weakref.ref) else holder is exc
 
 
 __all__ = ["LocalRunner"]

@@ -12,8 +12,12 @@ import anyio
 
 from streamlet import _helpers
 from streamlet._context import NextCall, NodeCall
-from streamlet._results import ErrorRecord, _error_record_from_exception
-from streamlet.exceptions import FlowControlSignal
+from streamlet.exceptions import (
+    ErrorRecord,
+    FlowControlSignal,
+    RetryExhaustedError,
+    _error_record_from_exception,
+)
 from streamlet.storage import MemoryStore, StateStore
 
 NodeStatus: TypeAlias = Literal[
@@ -101,12 +105,19 @@ class RunTrackerMiddleware:
             await self._record_cancelled(namespace, key, call, start_ns)
             raise
         except Exception as exc:
+            attempts = (
+                exc.attempts
+                if isinstance(exc, RetryExhaustedError) and exc.attempts is not None
+                else call.attempt
+            )
             error_record = _error_record_from_exception(
                 ErrorRecord,
                 exc,
                 retryable=None,
                 seen=frozenset(),
                 default_origin=(call.spec.name, call.node_path),
+                attempts=attempts,
+                include_exception=False,
             )
             await self._store.set(
                 namespace,

@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, TypeAlias, TypeVar
 
 from streamlet import _helpers, _node_path, _session
 from streamlet._node_path import NodePath
-from streamlet._session import EvalContext, RunSession, SavedOutputs
+from streamlet._session import EvalContext, RunSession
 from streamlet.exceptions import FlowDefinitionError, RoutingError
 from streamlet.nodes.base import Flow
 
@@ -42,9 +42,6 @@ class Route(Flow[OutT_co]):
             seen.add(key)
         object.__setattr__(self, "branches", branches)
 
-    def _output_label(self) -> str:
-        return "route()"
-
     def children_with_segments(self) -> Iterator[tuple[NodePath, Flow[Any]]]:
         """Yield branch nodes under ``r{index}`` and optional default ``r*``."""
         for index, (_, branch) in enumerate(self.branches):
@@ -52,9 +49,8 @@ class Route(Flow[OutT_co]):
         if self.default is not None:
             yield ((_node_path.PATH_ROUTE_DEFAULT,), self.default)
 
-    def hash_tokens(self, output_paths: Mapping[int, list[str]]) -> list[Any]:
+    def hash_tokens(self) -> list[Any]:
         """Return deterministic hash tokens including route keys."""
-        del output_paths
         keys = [
             [
                 _helpers.qualified_name(type(key)),
@@ -76,18 +72,14 @@ class Route(Flow[OutT_co]):
             parts.append(f"...: {self.default.format_expr()}")
         return f"route({{{', '.join(parts)}}})"
 
-    async def _eval(
-        self, session: RunSession, ctx: EvalContext, saved: SavedOutputs
-    ) -> Any:
+    async def _eval(self, session: RunSession, ctx: EvalContext) -> Any:
         decision_path = _node_path.format_node_path(
             (*ctx.node_path, _node_path.PATH_ROUTE_DECISION)
         )
         route_key = _session.extract_single_input(ctx, "route()")
         selected_segment, selected_node = self._match_branch(route_key, decision_path)
         next_ctx = ctx.with_pipe().enter(selected_segment)
-        return await selected_node._eval(
-            session, next_ctx, _session.clone_outputs(saved)
-        )
+        return await selected_node._eval(session, next_ctx)
 
     def _match_branch(self, key: Any, decision_path: str) -> tuple[str, Flow[Any]]:
         lookup = {

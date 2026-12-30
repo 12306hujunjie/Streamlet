@@ -1,4 +1,4 @@
-"""Layer 4c: Closed 6-node AnyNode union, traversal, and structure hashing."""
+"""Layer 4c: Closed 6-node AnyNode union, traversal, and cached structure hashing."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import json
 from collections.abc import Iterator
 from typing import Any, Final, TypeAlias, cast
 
-from streamlet._node_path import NodePath
+from streamlet._helpers import NodePath
 from streamlet.exceptions import FlowDefinitionError
 from streamlet.nodes.base import Flow
 from streamlet.nodes.each import Each
@@ -60,9 +60,15 @@ def default_flow_name(flow: Flow[Any]) -> str:
 
 def structure_hash(flow: Flow[Any]) -> str:
     """Compute a deterministic SHA-256 hex hash of ``flow``'s workflow structure."""
+    root = _as_node(flow)
+    cached: str | None = getattr(root, "_cached_hash", None)
+    if cached is not None:
+        return cached
     tokens: list[str] = []
-    _append_hash_tokens(flow, tokens)
-    return hashlib.sha256("\x1f".join(tokens).encode("utf-8")).hexdigest()
+    _append_hash_tokens(root, tokens)
+    digest = hashlib.sha256("\x1f".join(tokens).encode("utf-8")).hexdigest()
+    object.__setattr__(root, "_cached_hash", digest)
+    return digest
 
 
 # --- Private Tree Coercion & Hash Helpers ---

@@ -6,9 +6,8 @@ from collections.abc import Callable, Coroutine, Iterator, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Generic, ParamSpec, TypeVar, cast, overload
 
-from streamlet import _helpers, _node_path, _session
-from streamlet._context import NO_PIPE
-from streamlet._node_path import NodePath
+from streamlet import _helpers, _session
+from streamlet._helpers import NodePath
 from streamlet._session import EvalContext, RunSession
 from streamlet.exceptions import ErrorRecord, FlowDefinitionError
 from streamlet.nodes.base import Flow
@@ -51,11 +50,6 @@ class Node(Flow[R_co], Generic[P, R_co]):
         return self.spec.timeout
 
     @property
-    def discard_output(self) -> bool:
-        """Return whether this node discards its return value from the pipe."""
-        return self.spec.discard_output
-
-    @property
     def metadata(self) -> Mapping[str, Any]:
         """Return the frozen node metadata mapping."""
         return self.spec.metadata
@@ -67,7 +61,7 @@ class Node(Flow[R_co], Generic[P, R_co]):
 
     def with_name(self, name: str) -> Node[P, R_co]:
         """Return a new immutable :class:`Node` with updated display ``name``."""
-        _node_path.require_non_empty_str("Node name", name)
+        _helpers.require_non_empty_str("Node name", name)
         return Node(replace(self.spec, name=name))
 
     @overload
@@ -125,7 +119,6 @@ class Node(Flow[R_co], Generic[P, R_co]):
             sorted(self.spec.tags),
             self.spec.timeout,
             _retry_hash_tokens(self.spec.retry),
-            self.spec.discard_output,
             _helpers.qualified_name(self.spec.fallback)
             if self.spec.fallback is not None
             else None,
@@ -138,10 +131,8 @@ class Node(Flow[R_co], Generic[P, R_co]):
         return self.spec.name
 
     async def _eval(self, session: RunSession, ctx: EvalContext) -> Any:
-        node_path = (*ctx.node_path, _node_path.node_segment(self.spec.name))
-        leaf_static = ctx.local_static_path(node_path)
-        result = await session.run_leaf(self.spec, node_path, leaf_static, ctx)
-        return NO_PIPE if self.spec.discard_output else result
+        node_path = (*ctx.node_path, _helpers.node_segment(self.spec.name))
+        return await session.run_leaf(self.spec, node_path, ctx)
 
     def __reduce__(self) -> tuple[Any, ...]:
         return (Node, (self.spec,))

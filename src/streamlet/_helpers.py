@@ -1,4 +1,4 @@
-"""Layer 1a (internal): Shared freezing, validation, signature, and error helpers."""
+"""Layer 1a (internal): Shared freezing, validation, signature, and NodePath helpers."""
 
 from __future__ import annotations
 
@@ -7,21 +7,22 @@ import inspect
 import math
 import sys
 from collections.abc import Callable, Iterable, Mapping
-from typing import Any, Final, cast
+from typing import Any, Final, TypeAlias, cast
+from urllib.parse import quote
 
 from immutables import Map as FrozenMap
 
-from streamlet.exceptions import (
-    FlowDefinitionError,
-    _exception_group_children,
-    _flatten_exception_group,
-    _is_exception_retryable,
-    _safe_str,
-)
+from streamlet.exceptions import FlowDefinitionError
+
+NodePath: TypeAlias = tuple[str, ...]
 
 EMPTY_MAPPING: Final[FrozenMap[Any, Any]] = FrozenMap()
-
 UNCATCHABLE_ERRORS: Final[tuple[type[Exception], ...]] = (FlowDefinitionError,)
+
+PATH_ROUTE_DECISION: Final[str] = "$route"
+PATH_ROUTE_DEFAULT: Final[str] = "r*"
+PATH_EACH_WILDCARD: Final[str] = "e*"
+PATH_LOOP_WILDCARD: Final[str] = "i*"
 
 _POSITIONAL_KINDS: Final[tuple[object, ...]] = (
     inspect.Parameter.POSITIONAL_ONLY,
@@ -29,13 +30,7 @@ _POSITIONAL_KINDS: Final[tuple[object, ...]] = (
 )
 
 
-# --- Formatting & Exception Helpers (shared with exceptions.py) ---
-
-
-safe_str = _safe_str
-exception_group_children = _exception_group_children
-flatten_exception_group = _flatten_exception_group
-is_exception_retryable = _is_exception_retryable
+# --- Formatting & Node-Path Helpers ---
 
 
 def qualified_name(obj: Any) -> str:
@@ -45,23 +40,51 @@ def qualified_name(obj: Any) -> str:
     return f"{module}.{qualname}"
 
 
-def contains_uncatchable_error(exc: BaseException) -> bool:
-    """Return ``True`` if ``exc`` or any leaf in its group is uncatchable."""
-    return any(
-        isinstance(leaf, UNCATCHABLE_ERRORS) for leaf in flatten_exception_group(exc)
-    )
+def format_node_path(segments: NodePath) -> str:
+    """Render a canonical ``NodePath`` tuple as a ``/``-prefixed string."""
+    if not isinstance(segments, tuple):
+        raise FlowDefinitionError(
+            f"node_path segments must be a tuple, got {type(segments).__name__}"
+        )
+    if not segments:
+        return "/"
+    for segment in segments:
+        if not isinstance(segment, str) or not segment or "/" in segment:
+            raise FlowDefinitionError(f"Invalid node_path segment: {segment!r}")
+    return "/" + "/".join(segments)
+
+
+def sequence_segment(index: int) -> str:
+    """Return canonical ``Sequence`` segment ``s{index}``."""
+    return f"s{index}"
+
+
+def parallel_segment(index: int) -> str:
+    """Return canonical ``Parallel`` segment ``p{index}``."""
+    return f"p{index}"
+
+
+def each_segment(index: int) -> str:
+    """Return canonical ``Each`` item segment ``e{index}``."""
+    return f"e{index}"
+
+
+def loop_segment(index: int) -> str:
+    """Return canonical ``Loop`` iteration segment ``i{index}``."""
+    return f"i{index}"
+
+
+def route_branch_segment(index: int) -> str:
+    """Return canonical ``Route`` branch segment ``r{index}``."""
+    return f"r{index}"
+
+
+def node_segment(name: str) -> str:
+    """Return bijectively escaped leaf node segment ``@{name}``."""
+    return f"@{quote(name, safe='-._~')}"
 
 
 # --- Immutability & Snapshot Freezing ---
-
-
-def require_mapping(mapping: Any) -> Mapping[Any, Any] | None:
-    """Validate that ``mapping`` is either ``None`` or a ``Mapping``."""
-    if mapping is None or type(mapping) is dict or type(mapping) is FrozenMap:
-        return cast(Mapping[Any, Any] | None, mapping)
-    if not isinstance(mapping, Mapping):
-        raise TypeError(f"Expected a Mapping, got {type(mapping).__name__}")
-    return mapping
 
 
 def freeze_mapping(
@@ -70,9 +93,9 @@ def freeze_mapping(
     """Return an immutable ``immutables.Map`` snapshot of ``mapping``."""
     if mapping is None or mapping is EMPTY_MAPPING:
         return EMPTY_MAPPING
-    if not recursive and type(mapping) is FrozenMap:
+    if type(mapping) is FrozenMap and not recursive:
         return mapping
-    checked = require_mapping(mapping)
+    checked = _require_mapping(mapping)
     if not checked:
         return EMPTY_MAPPING
     if not recursive:
@@ -80,7 +103,21 @@ def freeze_mapping(
     return cast(FrozenMap[Any, Any], _freeze_nested_mappings(checked))
 
 
-# --- Scalar & Tag Validation ---
+def freeze_node_mapping(mapping: Mapping[Any, Any] | None) -> FrozenMap[Any, Any]:
+    """Deeply freeze mappings and nested lists/sets/bytearrays for node metadata."""
+    checked = _require_mapping(mapping)
+    if not checked:
+        return EMPTY_MAPPING
+    return FrozenMap({key: _freeze_node_value(value) for key, value in checked.items()})
+
+
+# --- Scalar, String, Exception & Tag Validation ---
+
+
+def require_non_empty_str(label: str, value: Any) -> None:
+    """Ensure ``value`` is a non-empty, non-whitespace string."""
+    if not isinstance(value, str) or not value.strip():
+        raise FlowDefinitionError(f"{label} must be a non-empty string")
 
 
 def validate_bool(name: str, value: Any) -> bool:
@@ -109,6 +146,24 @@ def validate_positive_finite(name: str, value: Any) -> float:
     return _validate_finite_float(name, value, positive=True)
 
 
+def validate_exception_types(
+    exc_types: Any, *, field_name: str, error_cls: type[Exception]
+) -> None:
+    """Validate that ``exc_types`` is a non-empty tuple of ``Exception`` subclasses."""
+    if isinstance(exc_types, type) and issubclass(exc_types, Exception):
+        raise error_cls(
+            f"{field_name} must be a non-empty tuple of Exception classes "
+            f"(hint: wrap a single class as ({exc_types.__name__},))"
+        )
+    if not isinstance(exc_types, tuple) or not exc_types:
+        raise error_cls(f"{field_name} must be a non-empty tuple of Exception classes")
+    for exc_type in exc_types:
+        if not (isinstance(exc_type, type) and issubclass(exc_type, Exception)):
+            raise error_cls(
+                f"{field_name} must contain Exception classes: {exc_type!r}"
+            )
+
+
 def normalize_tags(tags: Iterable[str] | str | None) -> frozenset[str]:
     """Normalize a tag string or iterable of strings into a ``frozenset[str]``."""
     raw: Any = tags
@@ -123,7 +178,7 @@ def normalize_tags(tags: Iterable[str] | str | None) -> frozenset[str]:
     return frozenset(_parse_tag(tag) for tag in raw)
 
 
-# --- Signature Inspection, Callable Validation & Binding ---
+# --- Signature Inspection, Callable Validation & Attribution ---
 
 
 def unwrap_callable(fn: Any) -> Any:
@@ -223,47 +278,7 @@ def validate_fallback_arity(fallback: Any, *, node_name: str | None = None) -> i
     has_var_pos = any(
         param.kind is inspect.Parameter.VAR_POSITIONAL for param in params
     )
-    if required_pos == 1 or positional or has_var_pos:
-        return 1
-    return 0
-
-
-def bind_signature(
-    signature: inspect.Signature,
-    args: tuple[Any, ...],
-    kwargs: Mapping[str, Any],
-) -> inspect.BoundArguments:
-    """Bind ``args``/``kwargs`` to ``signature`` with ``POSITIONAL_ONLY + **kw``.
-
-    Python routes keyword arguments whose name matches an omitted optional
-    ``POSITIONAL_ONLY`` parameter into ``**kwargs``, whereas stdlib
-    ``Signature.bind`` raises ``TypeError``. Separating those keys before
-    binding keeps validation binding faithful to runtime calls.
-    """
-    params = tuple(signature.parameters.values())
-    var_kw_name = next(
-        (param.name for param in params if param.kind is inspect.Parameter.VAR_KEYWORD),
-        None,
-    )
-    if var_kw_name is None or not kwargs:
-        return signature.bind(*args, **kwargs)
-    pos_only = {
-        param.name
-        for param in params
-        if param.kind is inspect.Parameter.POSITIONAL_ONLY
-    }
-    pos_only_kwargs = {key: value for key, value in kwargs.items() if key in pos_only}
-    if not pos_only_kwargs:
-        return signature.bind(*args, **kwargs)
-    rest_kwargs = {key: value for key, value in kwargs.items() if key not in pos_only}
-    bound = signature.bind(*args, **rest_kwargs)
-    existing = dict(bound.arguments.get(var_kw_name, ()))
-    bound.arguments[var_kw_name] = {
-        key: (pos_only_kwargs[key] if key in pos_only_kwargs else existing[key])
-        for key in kwargs
-        if key in pos_only_kwargs or key in existing
-    }
-    return bound
+    return 1 if (required_pos == 1 or positional or has_var_pos) else 0
 
 
 def attach_streamlet_note(
@@ -297,6 +312,14 @@ def attach_streamlet_note(
 # --- Private Helpers ---
 
 
+def _require_mapping(mapping: Any) -> Mapping[Any, Any] | None:
+    if mapping is None or type(mapping) is dict or type(mapping) is FrozenMap:
+        return cast(Mapping[Any, Any] | None, mapping)
+    if not isinstance(mapping, Mapping):
+        raise TypeError(f"Expected a Mapping, got {type(mapping).__name__}")
+    return mapping
+
+
 def _freeze_nested_mappings(value: Any) -> Any:
     if isinstance(value, FrozenMap):
         changed = False
@@ -314,6 +337,20 @@ def _freeze_nested_mappings(value: Any) -> Any:
                 for key, item_value in value.items()
             }
         )
+    return value
+
+
+def _freeze_node_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return FrozenMap(
+            {key: _freeze_node_value(item_value) for key, item_value in value.items()}
+        )
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_node_value(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_freeze_node_value(item) for item in value)
+    if isinstance(value, bytearray):
+        return bytes(value)
     return value
 
 

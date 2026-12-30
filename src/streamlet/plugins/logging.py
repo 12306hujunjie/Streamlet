@@ -8,9 +8,8 @@ from typing import Any
 
 import anyio
 
-from streamlet import _helpers
 from streamlet._context import NextCall, NodeCall
-from streamlet.exceptions import FlowControlSignal
+from streamlet.exceptions import _safe_str
 
 
 class LoggingMiddleware:
@@ -23,7 +22,7 @@ class LoggingMiddleware:
         self._level = level
 
     async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
-        """Log node start, completion duration, suspension, cancellation, or failure."""
+        """Log node start, completion duration, cancellation, or failure."""
         if not self._logger.isEnabledFor(self._level):
             return await call_next(call)
         start_ns = time.perf_counter_ns()
@@ -37,9 +36,6 @@ class LoggingMiddleware:
         )
         try:
             result = await call_next(call)
-        except FlowControlSignal:
-            self._log_outcome("suspended", call, start_ns)
-            raise
         except anyio.get_cancelled_exc_class():
             self._log_outcome("cancelled", call, start_ns)
             raise
@@ -78,7 +74,7 @@ class LoggingMiddleware:
             call.spec.name,
             call.attempt,
             duration_ms,
-            f"{type(error).__name__}: {_helpers.safe_str(error)}",
+            f"{type(error).__name__}: {_safe_str(error)}",
         )
 
 

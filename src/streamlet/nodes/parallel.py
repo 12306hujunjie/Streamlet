@@ -7,9 +7,9 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
-from streamlet import _concurrency, _node_path, _session
-from streamlet._node_path import NodePath
-from streamlet._session import EvalContext, RunSession
+from streamlet import _concurrency, _helpers, _session
+from streamlet._helpers import NodePath
+from streamlet._session import EvalContext, RunSession, _ParallelOutput
 from streamlet.exceptions import FlowDefinitionError
 from streamlet.nodes.base import Flow
 
@@ -31,7 +31,7 @@ class Parallel(Flow[OutT_co]):
     def children_with_segments(self) -> Iterator[tuple[NodePath, Flow[Any]]]:
         """Yield parallel branches under ``p{index}`` segments."""
         for index, branch in enumerate(self.branches):
-            yield ((_node_path.parallel_segment(index),), branch)
+            yield ((_helpers.parallel_segment(index),), branch)
 
     def hash_tokens(self) -> list[Any]:
         """Return structure-hash tokens for this parallel fan-out."""
@@ -47,14 +47,19 @@ class Parallel(Flow[OutT_co]):
             functools.partial(
                 branch._eval,
                 session,
-                ctx.enter(_node_path.parallel_segment(index)),
+                ctx.enter(
+                    _helpers.parallel_segment(index),
+                    allow_ignoring_entry_args=True,
+                ),
             )
             for index, branch in enumerate(self.branches)
         ]
         results = await _concurrency._run_parallel(
             branch_tasks, concurrency=session.concurrency
         )
-        return tuple(_session.no_pipe_to_none(result) for result in results)
+        return _ParallelOutput(
+            tuple(_session.unwrap_pipe(result) for result in results)
+        )
 
 
 __all__ = ["Parallel"]

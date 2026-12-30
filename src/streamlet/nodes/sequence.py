@@ -6,9 +6,9 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
-from streamlet import _node_path
+from streamlet import _helpers
 from streamlet._context import NO_PIPE
-from streamlet._node_path import NodePath
+from streamlet._helpers import NodePath
 from streamlet._session import EvalContext, RunSession
 from streamlet.exceptions import FlowDefinitionError
 from streamlet.nodes.base import Flow, _format_grouped
@@ -31,7 +31,7 @@ class Sequence(Flow[OutT_co]):
     def children_with_segments(self) -> Iterator[tuple[NodePath, Flow[Any]]]:
         """Yield sequential children under ``s{index}`` segments."""
         for index, item in enumerate(self.nodes):
-            yield ((_node_path.sequence_segment(index),), item)
+            yield ((_helpers.sequence_segment(index),), item)
 
     def hash_tokens(self) -> list[Any]:
         """Return structure-hash tokens for this sequence."""
@@ -47,7 +47,7 @@ class Sequence(Flow[OutT_co]):
         for index, child in enumerate(self.nodes):
             result = await child._eval(
                 session,
-                current_ctx.enter(_node_path.sequence_segment(index)),
+                current_ctx.enter(_helpers.sequence_segment(index)),
             )
             current_ctx = ctx.with_pipe(result)
         return result
@@ -59,9 +59,6 @@ def flatten_sequence(*nodes: Flow[Any]) -> Flow[Any]:
     if len(flat) == 1:
         return flat[0]
     return Sequence(nodes=flat)
-
-
-# --- Private Sequence Helpers ---
 
 
 def _flatten_nodes(nodes: Iterable[Flow[Any]]) -> tuple[Flow[Any], ...]:

@@ -7,7 +7,6 @@ from collections.abc import Callable, Coroutine, Iterable, Mapping
 from typing import (
     Any,
     Generic,
-    Literal,
     ParamSpec,
     Protocol,
     TypeVar,
@@ -17,8 +16,8 @@ from typing import (
 from streamlet import _helpers
 from streamlet._helpers import EMPTY_MAPPING
 from streamlet.exceptions import ErrorRecord, FlowDefinitionError
-from streamlet.nodes import Each, Flow, Loop, Node, Parallel
-from streamlet.nodes.base import _coerce_flow, _coerce_route
+from streamlet.nodes import Each, Flow, Loop, Node, Parallel, Route
+from streamlet.nodes.base import _require_flow
 from streamlet.spec import NodeSpec, RetryPolicy
 
 P = ParamSpec("P")
@@ -82,31 +81,19 @@ def parallel(
 
 
 @overload
-def parallel(
-    branch1: Flow[Any] | list[Any], /, *branches: Flow[Any] | list[Any]
-) -> Flow[tuple[Any, ...]]: ...
+def parallel(branch1: Flow[Any], /, *branches: Flow[Any]) -> Flow[tuple[Any, ...]]: ...
 
 
-def parallel(*branches: Flow[Any] | list[Any]) -> Flow[tuple[Any, ...]]:
+def parallel(*branches: Flow[Any]) -> Flow[tuple[Any, ...]]:
     """Run multiple branches concurrently and collect their outputs as a tuple."""
     if not branches:
         raise FlowDefinitionError("parallel() requires at least one branch")
-    return Parallel(branches=tuple(_coerce_flow(branch) for branch in branches))
+    return Parallel(branches=tuple(_require_flow(branch) for branch in branches))
 
 
-@overload
-def each(body: Flow[OutT], *, concurrency: int | None = None) -> Flow[list[OutT]]: ...
-
-
-@overload
-def each(body: list[Any], *, concurrency: int | None = None) -> Flow[list[Any]]: ...
-
-
-def each(
-    body: Flow[Any] | list[Any], *, concurrency: int | None = None
-) -> Flow[list[Any]]:
+def each(body: Flow[OutT], *, concurrency: int | None = None) -> Flow[list[OutT]]:
     """Apply ``body`` concurrently to each element of an upstream iterable."""
-    return Each(body=_coerce_flow(body), concurrency=concurrency)
+    return Each(body=_require_flow(body), concurrency=concurrency)
 
 
 @overload
@@ -125,46 +112,43 @@ def route(
 ) -> Flow[OutT | _AltT]: ...
 
 
-@overload
 def route(
-    branches: Mapping[Any, Flow[Any] | list[Any]],
+    branches: Mapping[Any, Flow[Any]],
     *,
-    default: Flow[Any] | list[Any] | None = None,
-) -> Flow[Any]: ...
-
-
-def route(
-    branches: Mapping[Any, Flow[Any] | list[Any]],
-    *,
-    default: Flow[Any] | list[Any] | None = None,
+    default: Flow[Any] | None = None,
 ) -> Flow[Any]:
     """Construct a conditional routing :class:`Flow` keyed by upstream output."""
-    return _coerce_route(branches, default=default)
+    if not isinstance(branches, Mapping):
+        raise FlowDefinitionError(
+            f"route() expects a Mapping of branches, got {type(branches).__name__!r}"
+        )
+    branch_items: list[tuple[Any, Flow[Any]]] = []
+    ellipsis_default: Flow[Any] | None = None
+    for key, branch in branches.items():
+        if key is Ellipsis:
+            if default is not None:
+                raise FlowDefinitionError(
+                    "Cannot specify both '...' branch and default= in route()"
+                )
+            ellipsis_default = _require_flow(branch)
+        else:
+            branch_items.append((key, _require_flow(branch)))
+    default_node = (
+        ellipsis_default
+        if ellipsis_default is not None
+        else (_require_flow(default) if default is not None else None)
+    )
+    return Route(branches=tuple(branch_items), default=default_node)
 
 
-@overload
 def loop(
     body: Flow[OutT],
     *,
     until: Callable[[OutT], Any] | None = None,
     max_steps: int = 100,
-) -> Flow[OutT]: ...
-
-
-@overload
-def loop(
-    body: list[Any], *, until: Callable[[Any], Any] | None = None, max_steps: int = 100
-) -> Flow[Any]: ...
-
-
-def loop(
-    body: Flow[Any] | list[Any],
-    *,
-    until: Callable[[Any], Any] | None = None,
-    max_steps: int = 100,
-) -> Flow[Any]:
+) -> Flow[OutT]:
     """Repeat ``body`` up to ``max_steps`` times, stopping when ``until`` holds."""
-    return Loop(body=_coerce_flow(body), max_steps=max_steps, until=until)
+    return Loop(body=_require_flow(body), max_steps=max_steps, until=until)
 
 
 # --- @node Decorator & Typed Overloads ---
@@ -172,15 +156,7 @@ def loop(
 
 class _NodeDecorator(Protocol):
     @overload
-    def __call__(
-        self, fn: Callable[P, Coroutine[Any, Any, Flow[R]]], /
-    ) -> Node[P, R]: ...
-
-    @overload
     def __call__(self, fn: Callable[P, Coroutine[Any, Any, R]], /) -> Node[P, R]: ...
-
-    @overload
-    def __call__(self, fn: Callable[P, Flow[R]], /) -> Node[P, R]: ...
 
     @overload
     def __call__(self, fn: Callable[P, R], /) -> Node[P, R]: ...
@@ -189,27 +165,11 @@ class _NodeDecorator(Protocol):
 class _FallbackNodeDecorator(Protocol, Generic[_FbT_co]):
     @overload
     def __call__(
-        self, fn: Callable[P, Coroutine[Any, Any, Flow[R]]], /
-    ) -> Node[P, R | _FbT_co]: ...
-
-    @overload
-    def __call__(
         self, fn: Callable[P, Coroutine[Any, Any, R]], /
     ) -> Node[P, R | _FbT_co]: ...
 
     @overload
-    def __call__(self, fn: Callable[P, Flow[R]], /) -> Node[P, R | _FbT_co]: ...
-
-    @overload
     def __call__(self, fn: Callable[P, R], /) -> Node[P, R | _FbT_co]: ...
-
-
-class _DiscardOutputNodeDecorator(Protocol):
-    def __call__(self, fn: Callable[P, Any], /) -> Node[P, None]: ...
-
-
-class _AnyNodeDecorator(Protocol):
-    def __call__(self, fn: Callable[P, Any], /) -> Node[P, Any]: ...
 
 
 # Direct-call node(fn, ...) overloads
@@ -217,36 +177,6 @@ class _AnyNodeDecorator(Protocol):
 
 @overload
 def node(
-    fn: Callable[P, Any],
-    /,
-    *,
-    name: str | None = None,
-    tags: Iterable[str] | str | None = None,
-    retry: int | RetryPolicy | None = None,
-    timeout: float | None = None,
-    discard_output: Literal[True],
-    metadata: Mapping[str, Any] | None = None,
-    fallback: Callable[..., Any] | None = None,
-) -> Node[P, None]: ...
-
-
-@overload
-def node(
-    fn: Callable[P, Coroutine[Any, Any, Flow[R]]],
-    /,
-    *,
-    name: str | None = None,
-    tags: Iterable[str] | str | None = None,
-    retry: int | RetryPolicy | None = None,
-    timeout: float | None = None,
-    discard_output: Literal[False] = False,
-    metadata: Mapping[str, Any] | None = None,
-    fallback: None = None,
-) -> Node[P, R]: ...
-
-
-@overload
-def node(
     fn: Callable[P, Coroutine[Any, Any, R]],
     /,
     *,
@@ -254,22 +184,6 @@ def node(
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
     timeout: float | None = None,
-    discard_output: Literal[False] = False,
-    metadata: Mapping[str, Any] | None = None,
-    fallback: None = None,
-) -> Node[P, R]: ...
-
-
-@overload
-def node(
-    fn: Callable[P, Flow[R]],
-    /,
-    *,
-    name: str | None = None,
-    tags: Iterable[str] | str | None = None,
-    retry: int | RetryPolicy | None = None,
-    timeout: float | None = None,
-    discard_output: Literal[False] = False,
     metadata: Mapping[str, Any] | None = None,
     fallback: None = None,
 ) -> Node[P, R]: ...
@@ -284,41 +198,9 @@ def node(
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
     timeout: float | None = None,
-    discard_output: Literal[False] = False,
     metadata: Mapping[str, Any] | None = None,
     fallback: None = None,
 ) -> Node[P, R]: ...
-
-
-@overload
-def node(
-    fn: Callable[P, Coroutine[Any, Any, Flow[R]]],
-    /,
-    *,
-    name: str | None = None,
-    tags: Iterable[str] | str | None = None,
-    retry: int | RetryPolicy | None = None,
-    timeout: float | None = None,
-    discard_output: Literal[False] = False,
-    metadata: Mapping[str, Any] | None = None,
-    fallback: Callable[[], Coroutine[Any, Any, _FbT]]
-    | Callable[[ErrorRecord], Coroutine[Any, Any, _FbT]],
-) -> Node[P, R | _FbT]: ...
-
-
-@overload
-def node(
-    fn: Callable[P, Coroutine[Any, Any, Flow[R]]],
-    /,
-    *,
-    name: str | None = None,
-    tags: Iterable[str] | str | None = None,
-    retry: int | RetryPolicy | None = None,
-    timeout: float | None = None,
-    discard_output: Literal[False] = False,
-    metadata: Mapping[str, Any] | None = None,
-    fallback: Callable[[], _FbT] | Callable[[ErrorRecord], _FbT],
-) -> Node[P, R | _FbT]: ...
 
 
 @overload
@@ -330,7 +212,6 @@ def node(
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
     timeout: float | None = None,
-    discard_output: Literal[False] = False,
     metadata: Mapping[str, Any] | None = None,
     fallback: Callable[[], Coroutine[Any, Any, _FbT]]
     | Callable[[ErrorRecord], Coroutine[Any, Any, _FbT]],
@@ -346,38 +227,6 @@ def node(
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
     timeout: float | None = None,
-    discard_output: Literal[False] = False,
-    metadata: Mapping[str, Any] | None = None,
-    fallback: Callable[[], _FbT] | Callable[[ErrorRecord], _FbT],
-) -> Node[P, R | _FbT]: ...
-
-
-@overload
-def node(
-    fn: Callable[P, Flow[R]],
-    /,
-    *,
-    name: str | None = None,
-    tags: Iterable[str] | str | None = None,
-    retry: int | RetryPolicy | None = None,
-    timeout: float | None = None,
-    discard_output: Literal[False] = False,
-    metadata: Mapping[str, Any] | None = None,
-    fallback: Callable[[], Coroutine[Any, Any, _FbT]]
-    | Callable[[ErrorRecord], Coroutine[Any, Any, _FbT]],
-) -> Node[P, R | _FbT]: ...
-
-
-@overload
-def node(
-    fn: Callable[P, Flow[R]],
-    /,
-    *,
-    name: str | None = None,
-    tags: Iterable[str] | str | None = None,
-    retry: int | RetryPolicy | None = None,
-    timeout: float | None = None,
-    discard_output: Literal[False] = False,
     metadata: Mapping[str, Any] | None = None,
     fallback: Callable[[], _FbT] | Callable[[ErrorRecord], _FbT],
 ) -> Node[P, R | _FbT]: ...
@@ -392,7 +241,6 @@ def node(
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
     timeout: float | None = None,
-    discard_output: Literal[False] = False,
     metadata: Mapping[str, Any] | None = None,
     fallback: Callable[[], Coroutine[Any, Any, _FbT]]
     | Callable[[ErrorRecord], Coroutine[Any, Any, _FbT]],
@@ -408,25 +256,9 @@ def node(
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
     timeout: float | None = None,
-    discard_output: Literal[False] = False,
     metadata: Mapping[str, Any] | None = None,
     fallback: Callable[[], _FbT] | Callable[[ErrorRecord], _FbT],
 ) -> Node[P, R | _FbT]: ...
-
-
-@overload
-def node(
-    fn: Callable[P, Any],
-    /,
-    *,
-    name: str | None = None,
-    tags: Iterable[str] | str | None = None,
-    retry: int | RetryPolicy | None = None,
-    timeout: float | None = None,
-    discard_output: bool,
-    metadata: Mapping[str, Any] | None = None,
-    fallback: Callable[..., Any] | None = None,
-) -> Node[P, Any]: ...
 
 
 # Decorator-factory @node(...) overloads
@@ -439,20 +271,6 @@ def node(
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
     timeout: float | None = None,
-    discard_output: Literal[True],
-    metadata: Mapping[str, Any] | None = None,
-    fallback: Callable[..., Any] | None = None,
-) -> _DiscardOutputNodeDecorator: ...
-
-
-@overload
-def node(
-    *,
-    name: str | None = None,
-    tags: Iterable[str] | str | None = None,
-    retry: int | RetryPolicy | None = None,
-    timeout: float | None = None,
-    discard_output: Literal[False] = False,
     metadata: Mapping[str, Any] | None = None,
     fallback: None = None,
 ) -> _NodeDecorator: ...
@@ -465,7 +283,6 @@ def node(
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
     timeout: float | None = None,
-    discard_output: Literal[False] = False,
     metadata: Mapping[str, Any] | None = None,
     fallback: Callable[[], Coroutine[Any, Any, _FbT]],
 ) -> _FallbackNodeDecorator[_FbT]: ...
@@ -478,7 +295,6 @@ def node(
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
     timeout: float | None = None,
-    discard_output: Literal[False] = False,
     metadata: Mapping[str, Any] | None = None,
     fallback: Callable[[ErrorRecord], Coroutine[Any, Any, _FbT]],
 ) -> _FallbackNodeDecorator[_FbT]: ...
@@ -491,7 +307,6 @@ def node(
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
     timeout: float | None = None,
-    discard_output: Literal[False] = False,
     metadata: Mapping[str, Any] | None = None,
     fallback: Callable[[], _FbT],
 ) -> _FallbackNodeDecorator[_FbT]: ...
@@ -504,23 +319,9 @@ def node(
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
     timeout: float | None = None,
-    discard_output: Literal[False] = False,
     metadata: Mapping[str, Any] | None = None,
     fallback: Callable[[ErrorRecord], _FbT],
 ) -> _FallbackNodeDecorator[_FbT]: ...
-
-
-@overload
-def node(
-    *,
-    name: str | None = None,
-    tags: Iterable[str] | str | None = None,
-    retry: int | RetryPolicy | None = None,
-    timeout: float | None = None,
-    discard_output: bool,
-    metadata: Mapping[str, Any] | None = None,
-    fallback: Callable[..., Any] | None = None,
-) -> _AnyNodeDecorator: ...
 
 
 def node(
@@ -531,7 +332,6 @@ def node(
     tags: Iterable[str] | str | None = None,
     retry: int | RetryPolicy | None = None,
     timeout: float | None = None,
-    discard_output: bool = False,
     metadata: Mapping[str, Any] | None = None,
     fallback: Callable[..., Any] | None = None,
 ) -> Any:
@@ -543,7 +343,6 @@ def node(
         _validate_callable(target)
         target_name = getattr(target, "__name__", None) or type(target).__name__
         resolved_name = target_name if name is None else name
-        _helpers.inspect_signature(target, node_name=resolved_name)
         if isinstance(fallback, Flow):
             raise FlowDefinitionError(
                 "Node fallback must be a plain callable, not a Flow/Node",
@@ -563,16 +362,12 @@ def node(
             tags=_helpers.normalize_tags(tags),
             retry=retry_policy,
             timeout=timeout,
-            discard_output=discard_output,
             metadata=EMPTY_MAPPING if metadata is None else metadata,
             fallback=fallback,
         )
         return Node(spec)
 
     return _wrap(fn) if fn is not None else _wrap
-
-
-# --- Internal Callable Validation Helpers ---
 
 
 def _validate_callable(fn: Any) -> None:

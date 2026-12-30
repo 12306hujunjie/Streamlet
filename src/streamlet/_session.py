@@ -1,4 +1,4 @@
-"""Layer 2c (private): Evaluation context, RunSession protocol, and runtime hooks."""
+"""Layer 2c (private): Evaluation context, RunSession protocol, and runtime hook."""
 
 from __future__ import annotations
 
@@ -7,13 +7,26 @@ from collections.abc import Sequence as PySequence
 from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
-from streamlet import _node_path
 from streamlet._context import NO_PIPE
-from streamlet._node_path import NodePath
+from streamlet._helpers import EMPTY_MAPPING, NodePath
 from streamlet.exceptions import FlowDefinitionError
-from streamlet.spec import EMPTY_MAPPING, NodeSpec
+from streamlet.spec import NodeSpec
 
-# --- Evaluation Context & Thin RunSession Protocol ---
+
+@dataclass(frozen=True, slots=True)
+class _ParallelOutput:
+    """Internal wrapper distinguishing parallel() tuples from user tuple returns."""
+
+    values: tuple[Any, ...]
+
+
+def unwrap_pipe(value: Any) -> Any:
+    """Convert internal ``NO_PIPE`` and ``_ParallelOutput`` sentinels to user values."""
+    if value is NO_PIPE:
+        return None
+    if isinstance(value, _ParallelOutput):
+        return value.values
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,29 +34,19 @@ class EvalContext:
     """Immutable per-node evaluation state threaded down the node tree."""
 
     node_path: NodePath
-    root_prefix_len: int = 0
     pipe: Any = NO_PIPE
     entry_args: tuple[Any, ...] = ()
     entry_kwargs: Mapping[str, Any] = EMPTY_MAPPING
     is_entry: bool = False
-    repeat_loop_path: NodePath | None = None
+    allow_ignoring_entry_args: bool = False
 
     def enter(self, *segments: str, **updates: Any) -> EvalContext:
         """Return a child context with ``segments`` appended to ``node_path``."""
         return replace(self, node_path=(*self.node_path, *segments), **updates)
 
-    def with_pipe(self, pipe: Any = NO_PIPE, **updates: Any) -> EvalContext:
+    def with_pipe(self, pipe: Any = NO_PIPE) -> EvalContext:
         """Return a non-entry context carrying ``pipe`` in the current flow."""
-        return EvalContext(
-            node_path=self.node_path,
-            root_prefix_len=self.root_prefix_len,
-            pipe=pipe,
-            **updates,
-        )
-
-    def local_static_path(self, full_path: NodePath) -> NodePath:
-        """Strip this compiled flow's root prefix and normalize dynamic segments."""
-        return _node_path.to_static_path(full_path[self.root_prefix_len :])
+        return EvalContext(node_path=self.node_path, pipe=pipe)
 
 
 class RunSession(Protocol):
@@ -57,10 +60,9 @@ class RunSession(Protocol):
         self,
         spec: NodeSpec,
         node_path: NodePath,
-        leaf_static: NodePath,
         ctx: EvalContext,
     ) -> Any:
-        """Execute a leaf node through middlewares and optional dynamic subflow."""
+        """Execute a leaf node through middlewares and executors."""
 
 
 class _RuntimeFacade(Protocol):
@@ -91,22 +93,16 @@ class _RuntimeFacade(Protocol):
     ) -> Any: ...
 
 
-# --- Runtime & Compile Hook Registration ---
+# --- Runtime Hook Registration ---
 
 
 _RUNTIME_HOOK: Callable[[], _RuntimeFacade] | None = None
-_COMPILE_HOOK: Callable[[Any], Any] | None = None
 
 
-def register_hooks(
-    *,
-    get_runtime: Callable[[], _RuntimeFacade],
-    compile_flow: Callable[[Any], Any],
-) -> None:
-    """Register runtime and compile hooks (invoked on ``streamlet.runtime`` load)."""
-    global _RUNTIME_HOOK, _COMPILE_HOOK
+def register_runtime_hook(get_runtime: Callable[[], _RuntimeFacade]) -> None:
+    """Register the active runtime lookup hook on ``streamlet.runtime`` load."""
+    global _RUNTIME_HOOK
     _RUNTIME_HOOK = get_runtime
-    _COMPILE_HOOK = compile_flow
 
 
 def get_runtime() -> _RuntimeFacade:
@@ -116,15 +112,6 @@ def get_runtime() -> _RuntimeFacade:
             "Streamlet runtime hooks are not registered; import 'streamlet' first"
         )
     return _RUNTIME_HOOK()
-
-
-def get_compile_hook() -> Callable[[Any], Any]:
-    """Return the compile hook registered by ``streamlet.runtime``."""
-    if _COMPILE_HOOK is None:
-        raise RuntimeError(
-            "Streamlet compile hook is not registered; import 'streamlet' first"
-        )
-    return _COMPILE_HOOK
 
 
 # --- Shared Evaluation Helpers ---
@@ -137,14 +124,9 @@ def extract_single_input(ctx: EvalContext, construct_name: str) -> Any:
             raise FlowDefinitionError(
                 f"{construct_name} requires an upstream input value"
             )
-        return ctx.pipe
+        return unwrap_pipe(ctx.pipe)
     if ctx.entry_kwargs or len(ctx.entry_args) != 1:
         raise FlowDefinitionError(
             f"{construct_name} at entry expects exactly 1 positional argument"
         )
     return ctx.entry_args[0]
-
-
-def no_pipe_to_none(value: Any) -> Any:
-    """Convert the internal ``NO_PIPE`` sentinel to ``None``."""
-    return None if value is NO_PIPE else value

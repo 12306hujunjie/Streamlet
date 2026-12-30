@@ -7,8 +7,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, TypeAlias, TypeVar
 
-from streamlet import _helpers, _node_path, _session
-from streamlet._node_path import NodePath
+from streamlet import _helpers, _session
+from streamlet._helpers import NodePath
 from streamlet._session import EvalContext, RunSession
 from streamlet.exceptions import FlowDefinitionError, RoutingError
 from streamlet.nodes.base import Flow
@@ -45,9 +45,9 @@ class Route(Flow[OutT_co]):
     def children_with_segments(self) -> Iterator[tuple[NodePath, Flow[Any]]]:
         """Yield branch nodes under ``r{index}`` and optional default ``r*``."""
         for index, (_, branch) in enumerate(self.branches):
-            yield ((_node_path.route_branch_segment(index),), branch)
+            yield ((_helpers.route_branch_segment(index),), branch)
         if self.default is not None:
-            yield ((_node_path.PATH_ROUTE_DEFAULT,), self.default)
+            yield ((_helpers.PATH_ROUTE_DEFAULT,), self.default)
 
     def hash_tokens(self) -> list[Any]:
         """Return deterministic hash tokens including route keys."""
@@ -73,8 +73,8 @@ class Route(Flow[OutT_co]):
         return f"route({{{', '.join(parts)}}})"
 
     async def _eval(self, session: RunSession, ctx: EvalContext) -> Any:
-        decision_path = _node_path.format_node_path(
-            (*ctx.node_path, _node_path.PATH_ROUTE_DECISION)
+        decision_path = _helpers.format_node_path(
+            (*ctx.node_path, _helpers.PATH_ROUTE_DECISION)
         )
         route_key = _session.extract_single_input(ctx, "route()")
         selected_segment, selected_node = self._match_branch(route_key, decision_path)
@@ -83,7 +83,7 @@ class Route(Flow[OutT_co]):
 
     def _match_branch(self, key: Any, decision_path: str) -> tuple[str, Flow[Any]]:
         lookup = {
-            branch_key: (_node_path.route_branch_segment(index), branch_node)
+            branch_key: (_helpers.route_branch_segment(index), branch_node)
             for index, (branch_key, branch_node) in enumerate(self.branches)
         }
         try:
@@ -93,7 +93,7 @@ class Route(Flow[OutT_co]):
         if matched is not None:
             return matched
         if self.default is not None:
-            return _node_path.PATH_ROUTE_DEFAULT, self.default
+            return _helpers.PATH_ROUTE_DEFAULT, self.default
         formatted = [_format_route_key(branch_key) for branch_key, _ in self.branches]
         preview = (
             ", ".join(formatted[:8]) + ", ..."
@@ -106,9 +106,6 @@ class Route(Flow[OutT_co]):
             f"(available keys: {preview}; add a branch or pass default=...)",
             node_path=decision_path,
         )
-
-
-# --- Private Route Key Formatting ---
 
 
 def _format_route_key(key: Any) -> str:

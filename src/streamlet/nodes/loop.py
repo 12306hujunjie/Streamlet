@@ -7,9 +7,9 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
-from streamlet import _helpers, _node_path, _session
+from streamlet import _helpers, _session
 from streamlet._context import NO_PIPE
-from streamlet._node_path import NodePath
+from streamlet._helpers import NodePath
 from streamlet._session import EvalContext, RunSession
 from streamlet.exceptions import FlowDefinitionError
 from streamlet.nodes.base import Flow
@@ -36,7 +36,7 @@ class Loop(Flow[OutT_co]):
 
     def children_with_segments(self) -> Iterator[tuple[NodePath, Flow[Any]]]:
         """Yield the loop body under the ``i*`` wildcard segment."""
-        yield ((_node_path.PATH_LOOP_WILDCARD,), self.body)
+        yield ((_helpers.PATH_LOOP_WILDCARD,), self.body)
 
     def hash_tokens(self) -> list[Any]:
         """Return structure-hash tokens for this loop."""
@@ -54,21 +54,20 @@ class Loop(Flow[OutT_co]):
         )
 
     async def _eval(self, session: RunSession, ctx: EvalContext) -> Any:
-        loop_static = ctx.local_static_path(ctx.node_path)
         current_ctx = ctx
         last_value: Any = NO_PIPE
         for iteration in range(self.max_steps):
-            iter_path = (*ctx.node_path, _node_path.loop_segment(iteration))
+            iter_path = (*ctx.node_path, _helpers.loop_segment(iteration))
             iter_ctx = replace(current_ctx, node_path=iter_path)
             value = await self.body._eval(session, iter_ctx)
             last_value = value
             if self.until is not None:
-                predicate_result = self.until(_session.no_pipe_to_none(value))
+                predicate_result = self.until(_session.unwrap_pipe(value))
                 if inspect.isawaitable(predicate_result):
                     predicate_result = await predicate_result
                 if predicate_result:
                     return last_value
-            current_ctx = ctx.with_pipe(last_value, repeat_loop_path=loop_static)
+            current_ctx = ctx.with_pipe(last_value)
         return last_value
 
 

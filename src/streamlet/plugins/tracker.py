@@ -15,18 +15,16 @@ from streamlet import _helpers
 from streamlet._context import NextCall, NodeCall, _track_attempts
 from streamlet.exceptions import (
     ErrorRecord,
-    FlowControlSignal,
     RetryExhaustedError,
     _error_record_from_exception,
+    _safe_str,
 )
 from streamlet.storage.protocol import StateStore
 
-NodeStatus: TypeAlias = Literal[
-    "running", "succeeded", "failed", "suspended", "cancelled"
-]
+NodeStatus: TypeAlias = Literal["running", "succeeded", "failed", "cancelled"]
 
 _VALID_NODE_STATUSES: Final[frozenset[str]] = frozenset(
-    {"running", "succeeded", "failed", "suspended", "cancelled"}
+    {"running", "succeeded", "failed", "cancelled"}
 )
 
 
@@ -64,7 +62,51 @@ class NodeState:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> NodeState:
         """Reconstruct a :class:`NodeState` from a :meth:`to_dict` mapping."""
-        return _node_state_from_dict(cls, data)
+        if not isinstance(data, Mapping):
+            raise TypeError(
+                f"NodeState.from_dict() expects a Mapping, got {type(data).__name__}"
+            )
+        run_id, node_path, node_name, raw_status = (
+            data["run_id"],
+            data["node_path"],
+            data["node_name"],
+            data["status"],
+        )
+        if not all(
+            isinstance(v, str) for v in (run_id, node_path, node_name, raw_status)
+        ):
+            raise TypeError(
+                "NodeState.run_id, node_path, node_name, and status must be str"
+            )
+        if raw_status not in _VALID_NODE_STATUSES:
+            raise ValueError(f"Invalid NodeState.status: {raw_status!r}")
+        attempt = _helpers.validate_positive_int("attempt", data["attempt"])
+        raw_duration = data.get("duration_ms")
+        duration_ms = (
+            None
+            if raw_duration is None
+            else _helpers.validate_non_negative_finite("duration_ms", raw_duration)
+        )
+        raw_error = data.get("error")
+        if raw_error is None or isinstance(raw_error, ErrorRecord):
+            error = raw_error
+        elif isinstance(raw_error, Mapping):
+            error = ErrorRecord.from_dict(raw_error)
+        else:
+            raise TypeError(
+                "NodeState.error must be a Mapping, ErrorRecord, or None, "
+                f"got {type(raw_error).__name__}"
+            )
+        return cls(
+            run_id=run_id,
+            node_path=node_path,
+            node_name=node_name,
+            status=cast(NodeStatus, raw_status),
+            attempt=attempt,
+            duration_ms=duration_ms,
+            output=data.get("output"),
+            error=error,
+        )
 
 
 class RunTrackerMiddleware:
@@ -123,20 +165,6 @@ class RunTrackerMiddleware:
         with _track_attempts(call.attempt) as attempt_box:
             try:
                 result = await call_next(call)
-            except FlowControlSignal:
-                await target_store.set(
-                    namespace,
-                    key,
-                    NodeState(
-                        run_id=call.run_id,
-                        node_path=call.node_path,
-                        node_name=call.spec.name,
-                        status="suspended",
-                        attempt=attempt_box[0],
-                        duration_ms=_elapsed_ms(start_ns),
-                    ).to_dict(),
-                )
-                raise
             except anyio.get_cancelled_exc_class():
                 await self._record_cancelled(
                     target_store, namespace, key, call, attempt_box[0], start_ns
@@ -151,7 +179,6 @@ class RunTrackerMiddleware:
                 error_record = _error_record_from_exception(
                     ErrorRecord,
                     exc,
-                    retryable=None,
                     seen=frozenset(),
                     default_origin=(call.spec.name, call.node_path),
                     attempts=attempts,
@@ -268,9 +295,6 @@ class RunTrackerMiddleware:
             return
 
 
-# --- Private JSON Conversion & Reconstruction Helpers ---
-
-
 def _elapsed_ms(start_ns: int) -> float:
     return (time.perf_counter_ns() - start_ns) / 1_000_000.0
 
@@ -295,57 +319,8 @@ def _to_json_value(value: Any, seen: frozenset[int]) -> Any:
         try:
             return _to_json_value(model_dump(mode="json"), next_seen)
         except Exception:
-            return _helpers.safe_str(value)
-    return _helpers.safe_str(value)
-
-
-def _require_str(data: Mapping[str, Any], key: str) -> str:
-    value = data[key]
-    if not isinstance(value, str):
-        raise TypeError(f"NodeState.{key} must be a str, got {type(value).__name__}")
-    return value
-
-
-def _node_state_from_dict(cls: type[NodeState], data: Mapping[str, Any]) -> NodeState:
-    if not isinstance(data, Mapping):
-        raise TypeError(
-            f"NodeState.from_dict() expects a Mapping, got {type(data).__name__}"
-        )
-    run_id = _require_str(data, "run_id")
-    node_path = _require_str(data, "node_path")
-    node_name = _require_str(data, "node_name")
-    raw_status = _require_str(data, "status")
-    if raw_status not in _VALID_NODE_STATUSES:
-        raise ValueError(f"Invalid NodeState.status: {raw_status!r}")
-    attempt = _helpers.validate_positive_int("attempt", data["attempt"])
-    raw_duration = data.get("duration_ms")
-    duration_ms = (
-        None
-        if raw_duration is None
-        else _helpers.validate_non_negative_finite("duration_ms", raw_duration)
-    )
-    raw_error = data.get("error")
-    if raw_error is None:
-        error: ErrorRecord | None = None
-    elif isinstance(raw_error, ErrorRecord):
-        error = raw_error
-    elif isinstance(raw_error, Mapping):
-        error = ErrorRecord.from_dict(raw_error)
-    else:
-        raise TypeError(
-            "NodeState.error must be a Mapping, ErrorRecord, or None, "
-            f"got {type(raw_error).__name__}"
-        )
-    return cls(
-        run_id=run_id,
-        node_path=node_path,
-        node_name=node_name,
-        status=cast(NodeStatus, raw_status),
-        attempt=attempt,
-        duration_ms=duration_ms,
-        output=data.get("output"),
-        error=error,
-    )
+            return _safe_str(value)
+    return _safe_str(value)
 
 
 __all__ = [

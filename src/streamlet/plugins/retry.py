@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Sequence
 from dataclasses import replace
@@ -10,16 +11,17 @@ from typing import Any, Final
 import anyio
 
 from streamlet import _helpers
-from streamlet._concurrency import (
-    _ACTIVE_CANCEL_SCOPES,
+from streamlet._context import (
+    NextCall,
+    NodeCall,
     _check_not_cancelled,
-    _ScopedCancelEvent,
+    _record_attempt,
 )
-from streamlet._context import NextCall, NodeCall, _record_attempt
 from streamlet.exceptions import (
     ErrorRecord,
     RetryExhaustedError,
     _error_record_from_exception,
+    _safe_str,
 )
 from streamlet.spec import RetryPolicy
 
@@ -52,7 +54,7 @@ class RetryMiddleware:
                     if not policy.should_retry(exc):
                         raise
                     summaries.append(
-                        f"#{attempt} {type(exc).__name__}: {_helpers.safe_str(exc)}"
+                        f"#{attempt} {type(exc).__name__}: {_safe_str(exc)}"
                     )
                     delay_seconds = _check_retry_budgets(
                         call, policy, attempt, started_at, exc, summaries
@@ -69,7 +71,6 @@ class RetryMiddleware:
                 last_error = _error_record_from_exception(
                     ErrorRecord,
                     exc,
-                    retryable=None,
                     seen=frozenset(),
                     default_origin=(call.spec.name, call.node_path),
                     attempts=attempt,
@@ -78,9 +79,6 @@ class RetryMiddleware:
                 if delay_seconds > 0.0:
                     await anyio.sleep(delay_seconds)
                 attempt += 1
-
-
-# --- Internal Retry Budget and Attempt Helpers ---
 
 
 _MAX_NOTE_HEAD: Final[int] = 5
@@ -125,7 +123,7 @@ def _check_retry_budgets(
             raise exc
         err = RetryExhaustedError(
             f"Node {node_name!r} exhausted {policy.max_attempts} attempts: "
-            f"{_helpers.safe_str(exc)}",
+            f"{_safe_str(exc)}",
             attempts=policy.max_attempts,
             last_exception=exc,
             attempt_errors=tuple(summaries),
@@ -142,7 +140,7 @@ def _check_retry_budgets(
         err = RetryExhaustedError(
             f"Node {node_name!r} exceeded max_total_seconds "
             f"({policy.max_total_seconds}s) after {attempt} attempt(s): "
-            f"{type(exc).__name__}: {_helpers.safe_str(exc)}",
+            f"{type(exc).__name__}: {_safe_str(exc)}",
             attempts=attempt,
             last_exception=exc,
             attempt_errors=tuple(summaries),
@@ -155,16 +153,12 @@ def _check_retry_budgets(
 
 
 async def _invoke_attempt(call: NodeCall, call_next: NextCall) -> Any:
-    attempt_event = _ScopedCancelEvent(
-        parent=call.cancel_event,
-        scopes=_ACTIVE_CANCEL_SCOPES.get(),
-        is_attempt_scoped=True,
-    )
-    attempt_call = replace(call, cancel_event=attempt_event)
+    attempt_event = threading.Event()
     try:
-        return await call_next(attempt_call)
-    finally:
-        attempt_event.mark_finished()
+        return await call_next(replace(call, cancel_event=attempt_event))
+    except anyio.get_cancelled_exc_class():
+        attempt_event.set()
+        raise
 
 
 __all__ = ["RetryMiddleware"]

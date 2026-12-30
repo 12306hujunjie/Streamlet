@@ -6,7 +6,6 @@ from collections.abc import Callable
 from typing import Any
 
 from streamlet._context import NextCall, NodeCall
-from streamlet.nodes import Flow
 from streamlet.storage.protocol import StateStore
 
 
@@ -17,7 +16,7 @@ class CheckpointMiddleware:
     ``default_middlewares(before_retry=[checkpoint])``. Completed node results
     are stored under ``(f"{namespace_prefix}:{call.run_id}", key)`` so re-running
     with the same ``run_id`` and unchanged flow topology skips already-succeeded
-    nodes. Failures, suspensions, and cancellations are never cached.
+    nodes. Failures and cancellations are never cached.
 
     When constructed with ``store=None`` (the default), the middleware shares
     the active :class:`~streamlet.Runtime`'s injected :class:`StateStore`
@@ -62,8 +61,7 @@ class CheckpointMiddleware:
         if found:
             return cached
         result = await call_next(call)
-        if not isinstance(result, Flow):
-            await target_store.set(namespace, key, result)
+        await target_store.set(namespace, key, result)
         return result
 
     async def clear_run(self, run_id: str, *, store: StateStore | None = None) -> None:

@@ -1,10 +1,10 @@
-"""Layer 0: Framework exception hierarchy, ErrorRecord snapshot, and control signal."""
+"""Layer 0: Framework exception hierarchy and serializable ErrorRecord snapshot."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Final
+from typing import Any
 
 
 class StreamletError(Exception):
@@ -19,18 +19,16 @@ class StreamletError(Exception):
         node_name: str | None = None,
         node_path: str | None = None,
         retryable: bool | None = None,
-        context: Mapping[str, Any] | None = None,
     ) -> None:
         self.node_name = node_name
         self.node_path = node_path
         if retryable is not None:
             self.retryable = retryable
-        self.context: dict[str, Any] = dict(context) if context else {}
         super().__init__(message)
 
 
 class FlowDefinitionError(StreamletError):
-    """Static compilation, configuration, or workflow definition error."""
+    """Workflow definition, wiring, or configuration error."""
 
 
 class InputValidationError(StreamletError):
@@ -58,7 +56,6 @@ class NodeTimeoutError(StreamletError, TimeoutError):
         node_name: str | None = None,
         node_path: str | None = None,
         retryable: bool | None = None,
-        context: Mapping[str, Any] | None = None,
     ) -> None:
         self.timeout = timeout
         super().__init__(
@@ -66,7 +63,6 @@ class NodeTimeoutError(StreamletError, TimeoutError):
             node_name=node_name,
             node_path=node_path,
             retryable=retryable,
-            context=context,
         )
 
 
@@ -83,7 +79,6 @@ class RetryExhaustedError(StreamletError):
         node_name: str | None = None,
         node_path: str | None = None,
         retryable: bool | None = None,
-        context: Mapping[str, Any] | None = None,
     ) -> None:
         self.attempts = attempts
         self.last_exception = last_exception
@@ -93,34 +88,9 @@ class RetryExhaustedError(StreamletError):
             node_name=node_name,
             node_path=node_path,
             retryable=retryable,
-            context=context,
         )
         if last_exception is not None and self.__cause__ is None:
             self.__cause__ = last_exception
-
-    def __setstate__(self, state: Any) -> None:
-        super().__setstate__(state)
-        if not hasattr(self, "attempt_errors"):
-            self.attempt_errors = ()
-        if not hasattr(self, "node_path"):
-            self.node_path = None
-        if self.last_exception is not None and self.__cause__ is None:
-            self.__cause__ = self.last_exception
-
-
-class UnexpectedAwaitableError(StreamletError, TypeError):
-    """Raised when a synchronous node returns an awaitable or coroutine."""
-
-
-class FlowControlSignal(BaseException):
-    """Non-error control signal (e.g. human approval suspend) bypassing fallback."""
-
-    def __init__(
-        self, message: str = "", *, node_path: str | None = None, payload: Any = None
-    ) -> None:
-        self.node_path = node_path
-        self.payload = payload
-        super().__init__(message)
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,7 +100,6 @@ class ErrorRecord:
     type_name: str
     type_mro: tuple[str, ...]
     message: str
-    retryable: bool = False
     cause: ErrorRecord | None = None
     node_name: str | None = None
     node_path: str | None = None
@@ -166,14 +135,12 @@ class ErrorRecord:
         cls,
         exc: BaseException,
         *,
-        retryable: bool | None = None,
         attempts: int | None = None,
     ) -> ErrorRecord:
         """Capture a live exception and its cause chain into an :class:`ErrorRecord`."""
         return _error_record_from_exception(
             cls,
             exc,
-            retryable=retryable,
             seen=frozenset(),
             attempts=attempts,
             include_exception=True,
@@ -195,7 +162,6 @@ class ErrorRecord:
                 self.type_name,
                 self.type_mro,
                 self.message,
-                self.retryable,
                 self.cause,
                 self.node_name,
                 self.node_path,
@@ -206,14 +172,6 @@ class ErrorRecord:
 
 
 # --- Private Exception Analysis & Snapshot Helpers ---
-
-
-_NEVER_RETRYABLE_ERRORS: Final[tuple[type[BaseException], ...]] = (
-    FlowDefinitionError,
-    InputValidationError,
-    RetryExhaustedError,
-    UnexpectedAwaitableError,
-)
 
 
 def _safe_str(obj: Any) -> str:
@@ -256,56 +214,6 @@ def _flatten_exception_group(exc: BaseException) -> list[BaseException]:
     return flattened
 
 
-def _is_explicitly_opted_in(
-    exc: StreamletError, retry_on: tuple[type[Exception], ...]
-) -> bool:
-    return any(
-        exc_type is not StreamletError
-        and issubclass(exc_type, StreamletError)
-        and isinstance(exc, exc_type)
-        for exc_type in retry_on
-    )
-
-
-def _is_exception_non_retryable(
-    exc: BaseException, retry_on: tuple[type[Exception], ...]
-) -> bool:
-    if not isinstance(exc, Exception) or isinstance(exc, _NEVER_RETRYABLE_ERRORS):
-        return True
-    if isinstance(exc, StreamletError) and not exc.retryable:
-        return not _is_explicitly_opted_in(exc, retry_on)
-    return getattr(exc, "retryable", None) is False
-
-
-def _contains_non_retryable_exception(
-    exc: BaseException,
-    retry_on: tuple[type[Exception], ...],
-    seen: set[int] | None = None,
-) -> bool:
-    visited = set() if seen is None else seen
-    exc_id = id(exc)
-    if exc_id in visited:
-        return False
-    visited.add(exc_id)
-    if _is_exception_non_retryable(exc, retry_on):
-        return True
-    sub_exceptions = _exception_group_children(exc)
-    if sub_exceptions is None:
-        return False
-    return any(
-        _contains_non_retryable_exception(sub, retry_on, visited)
-        for sub in sub_exceptions
-    )
-
-
-def _is_exception_retryable(
-    exc: BaseException,
-    *,
-    retry_on: tuple[type[Exception], ...] = (Exception,),
-) -> bool:
-    return not _contains_non_retryable_exception(exc, retry_on)
-
-
 def _full_exception_type_name(exc_type: type[BaseException]) -> str:
     return f"{exc_type.__module__}.{exc_type.__qualname__}"
 
@@ -334,13 +242,12 @@ def _format_exception_message(exc: BaseException) -> str:
     base_msg = _safe_str(exc)
     if _exception_group_children(exc) is None:
         return base_msg
-    leaves = _flatten_exception_group(exc)
-    parts: list[str] = []
-    for leaf in leaves:
-        leaf_msg = _safe_str(leaf)
-        parts.append(
-            f"{type(leaf).__name__}: {leaf_msg}" if leaf_msg else type(leaf).__name__
-        )
+    parts = [
+        f"{type(leaf).__name__}: {msg}"
+        if (msg := _safe_str(leaf))
+        else type(leaf).__name__
+        for leaf in _flatten_exception_group(exc)
+    ]
     summary = "; ".join(parts)
     return f"{base_msg} [{summary}]" if base_msg else f"[{summary}]"
 
@@ -357,7 +264,6 @@ def _error_record_from_exception(
     cls: type[ErrorRecord],
     exc: BaseException,
     *,
-    retryable: bool | None,
     seen: frozenset[int],
     default_origin: tuple[str | None, str] | None = None,
     attempts: int | None = None,
@@ -369,57 +275,50 @@ def _error_record_from_exception(
         for base in exc_type.__mro__
         if issubclass(base, BaseException)
     )
-    resolved_retryable = (
-        _is_exception_retryable(exc) if retryable is None else retryable
-    )
     next_seen = seen | {id(exc)}
     raw_cause = _extract_cause(exc)
     cause_record = (
         _error_record_from_exception(
             cls,
             raw_cause,
-            retryable=None,
             seen=next_seen,
             default_origin=default_origin,
-            attempts=None,
             include_exception=include_exception,
         )
         if raw_cause is not None and id(raw_cause) not in next_seen
         else None
     )
-    raw_node_name = getattr(exc, "node_name", None)
+    raw_name = getattr(exc, "node_name", None)
+    raw_path = getattr(exc, "node_path", None)
     node_name = (
-        raw_node_name
-        if isinstance(raw_node_name, str)
+        raw_name
+        if isinstance(raw_name, str)
         else (default_origin[0] if default_origin is not None else None)
     )
-    raw_node_path = getattr(exc, "node_path", None)
     node_path = (
-        raw_node_path
-        if isinstance(raw_node_path, str)
+        raw_path
+        if isinstance(raw_path, str)
         else (default_origin[1] if default_origin is not None else None)
     )
-    if _exception_group_children(exc) is not None:
-        sub_errors = tuple(
+    sub_errors = (
+        tuple(
             _error_record_from_exception(
                 cls,
                 leaf,
-                retryable=None,
                 seen=next_seen,
                 default_origin=default_origin,
-                attempts=None,
                 include_exception=include_exception,
             )
             for leaf in _flatten_exception_group(exc)
             if id(leaf) not in next_seen
         )
-    else:
-        sub_errors = ()
+        if _exception_group_children(exc) is not None
+        else ()
+    )
     return cls(
         type_name=_full_exception_type_name(exc_type),
         type_mro=mro,
         message=_format_exception_message(exc),
-        retryable=resolved_retryable,
         cause=cause_record,
         node_name=node_name,
         node_path=node_path,
@@ -431,51 +330,28 @@ def _error_record_from_exception(
 
 def _error_record_to_dict(record: ErrorRecord, seen: frozenset[int]) -> dict[str, Any]:
     next_seen = seen | {id(record)}
-    cause_dict = (
-        _error_record_to_dict(record.cause, next_seen)
-        if record.cause is not None and id(record.cause) not in next_seen
-        else None
-    )
-    sub_dicts = [
-        _error_record_to_dict(sub, next_seen)
-        for sub in record.sub_errors
-        if id(sub) not in next_seen
-    ]
     return {
         "type_name": record.type_name,
         "type_mro": list(record.type_mro),
         "message": record.message,
-        "retryable": record.retryable,
-        "cause": cause_dict,
+        "cause": (
+            _error_record_to_dict(record.cause, next_seen)
+            if record.cause is not None and id(record.cause) not in next_seen
+            else None
+        ),
         "node_name": record.node_name,
         "node_path": record.node_path,
-        "sub_errors": sub_dicts,
+        "sub_errors": [
+            _error_record_to_dict(sub, next_seen)
+            for sub in record.sub_errors
+            if id(sub) not in next_seen
+        ],
         "attempts": record.attempts,
     }
 
 
-def _require_field_str(data: Mapping[str, Any], key: str) -> str:
-    value = data[key]
-    if not isinstance(value, str):
-        raise TypeError(f"ErrorRecord.{key} must be a str, got {type(value).__name__}")
-    return value
-
-
-def _require_optional_str(data: Mapping[str, Any], key: str) -> str | None:
-    value = data.get(key)
-    if value is not None and not isinstance(value, str):
-        raise TypeError(
-            f"ErrorRecord.{key} must be str or None, got {type(value).__name__}"
-        )
-    return value
-
-
-def _parse_nested_error(
-    cls: type[ErrorRecord],
-    raw: Any,
-    *,
-    field_name: str,
-    seen: frozenset[int],
+def _parse_nested(
+    cls: type[ErrorRecord], raw: Any, *, field_name: str, seen: frozenset[int]
 ) -> ErrorRecord:
     if isinstance(raw, cls):
         return raw
@@ -500,40 +376,35 @@ def _error_record_from_dict(
     if data_id in seen:
         raise ValueError("Cyclic ErrorRecord mapping")
     next_seen = seen | {data_id}
-    type_name = _require_field_str(data, "type_name")
+    type_name = data["type_name"]
+    message = data["message"]
+    if not isinstance(type_name, str) or not isinstance(message, str):
+        raise TypeError("ErrorRecord.type_name and message must be str")
     raw_mro = data["type_mro"]
-    if isinstance(raw_mro, (str, bytes, bytearray)) or not isinstance(
-        raw_mro, (list, tuple)
+    if not isinstance(raw_mro, (list, tuple)) or any(
+        not isinstance(item, str) for item in raw_mro
     ):
-        raise TypeError(
-            f"ErrorRecord.type_mro must be a list or tuple of str, "
-            f"got {type(raw_mro).__name__}"
-        )
-    type_mro = tuple(raw_mro)
-    if any(not isinstance(item, str) for item in type_mro):
-        raise TypeError("ErrorRecord.type_mro elements must be str")
-    message = _require_field_str(data, "message")
-    retryable = data.get("retryable", False)
-    if not isinstance(retryable, bool):
-        raise TypeError(
-            f"ErrorRecord.retryable must be bool, got {type(retryable).__name__}"
-        )
+        raise TypeError("ErrorRecord.type_mro must be a list or tuple of str")
+    node_name = data.get("node_name")
+    node_path = data.get("node_path")
+    if (node_name is not None and not isinstance(node_name, str)) or (
+        node_path is not None and not isinstance(node_path, str)
+    ):
+        raise TypeError("ErrorRecord.node_name and node_path must be str or None")
     raw_cause = data.get("cause")
     cause = (
         None
         if raw_cause is None
-        else _parse_nested_error(cls, raw_cause, field_name="cause", seen=next_seen)
+        else _parse_nested(cls, raw_cause, field_name="cause", seen=next_seen)
     )
     raw_subs = data.get("sub_errors", ())
-    if isinstance(raw_subs, (str, bytes, bytearray)) or not isinstance(
-        raw_subs, (list, tuple)
-    ):
+    if not isinstance(raw_subs, (list, tuple)):
         raise TypeError(
             f"ErrorRecord.sub_errors must be a list or tuple, "
             f"got {type(raw_subs).__name__}"
         )
     sub_errors = tuple(
-        _parse_nested_error(cls, item, field_name="sub_errors", seen=next_seen)
+        _parse_nested(cls, item, field_name="sub_errors", seen=next_seen)
         for item in raw_subs
     )
     attempts = data.get("attempts", 1)
@@ -541,12 +412,11 @@ def _error_record_from_dict(
         raise ValueError(f"ErrorRecord.attempts must be an int >= 1, got {attempts!r}")
     return cls(
         type_name=type_name,
-        type_mro=type_mro,
+        type_mro=tuple(raw_mro),
         message=message,
-        retryable=retryable,
         cause=cause,
-        node_name=_require_optional_str(data, "node_name"),
-        node_path=_require_optional_str(data, "node_path"),
+        node_name=node_name,
+        node_path=node_path,
         sub_errors=sub_errors,
         attempts=attempts,
     )
@@ -561,6 +431,4 @@ __all__ = [
     "RoutingError",
     "NodeTimeoutError",
     "RetryExhaustedError",
-    "UnexpectedAwaitableError",
-    "FlowControlSignal",
 ]

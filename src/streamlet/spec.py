@@ -1,4 +1,4 @@
-"""Layer 1c: Lightweight pure value specs (RetryPolicy and NodeSpec)."""
+"""Layer 1b: Lightweight pure value specs (RetryPolicy and NodeSpec)."""
 
 from __future__ import annotations
 
@@ -9,12 +9,68 @@ import secrets
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, fields
-from typing import Any, cast
+from typing import Any, Final, cast
 
-from streamlet import _helpers, _node_path
-from streamlet._helpers import EMPTY_MAPPING
-from streamlet._node_path import NodePath
-from streamlet.exceptions import FlowDefinitionError
+from streamlet import _helpers
+from streamlet._helpers import EMPTY_MAPPING, NodePath
+from streamlet.exceptions import (
+    FlowDefinitionError,
+    InputValidationError,
+    RetryExhaustedError,
+    StreamletError,
+    _exception_group_children,
+    _flatten_exception_group,
+)
+
+_POS_KINDS: Final[tuple[object, ...]] = (
+    inspect.Parameter.POSITIONAL_ONLY,
+    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+)
+
+_NEVER_RETRYABLE_ERRORS: Final[tuple[type[BaseException], ...]] = (
+    FlowDefinitionError,
+    InputValidationError,
+    RetryExhaustedError,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _CallArity:
+    """Cached positional/keyword arity summary computed once at NodeSpec creation."""
+
+    min_pos: int
+    max_pos: int | None
+    only_star_args: bool
+    required_kwonly: str | None
+    has_any_params: bool
+
+    def accepts(self, count: int) -> bool:
+        return count >= self.min_pos and (self.max_pos is None or count <= self.max_pos)
+
+
+def _compute_call_arity(fn: Callable[..., Any], *, node_name: str) -> _CallArity:
+    sig = _helpers.inspect_signature(fn, node_name=node_name)
+    params = tuple(sig.parameters.values())
+    req_kw = next(
+        (
+            p.name
+            for p in params
+            if p.kind is inspect.Parameter.KEYWORD_ONLY
+            and p.default is inspect.Parameter.empty
+        ),
+        None,
+    )
+    pos = [p for p in params if p.kind in _POS_KINDS]
+    has_varargs = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params)
+    min_pos = sum(1 for p in pos if p.default is inspect.Parameter.empty)
+    max_pos = None if has_varargs else len(pos)
+    return _CallArity(
+        min_pos=min_pos,
+        max_pos=max_pos,
+        only_star_args=has_varargs and not pos,
+        required_kwonly=req_kw,
+        has_any_params=bool(params),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,7 +114,7 @@ class RetryPolicy:
         jitter = _helpers.validate_non_negative_finite("jitter", self.jitter)
         if jitter > 1.0:
             raise ValueError(f"jitter must be within [0.0, 1.0], got {jitter!r}")
-        _node_path.validate_exception_types(
+        _helpers.validate_exception_types(
             self.retry_on, field_name="retry_on", error_cls=ValueError
         )
         if self.retry_if is not None and not callable(self.retry_if):
@@ -72,10 +128,10 @@ class RetryPolicy:
 
     def should_retry(self, exc: BaseException) -> bool:
         """Return ``True`` when ``exc`` is eligible for another attempt."""
-        if not _helpers.is_exception_retryable(exc, retry_on=self.retry_on):
+        if not _is_exception_retryable(exc, retry_on=self.retry_on):
             return False
-        if _helpers.exception_group_children(exc) is not None:
-            leaves = _helpers.flatten_exception_group(exc)
+        if _exception_group_children(exc) is not None:
+            leaves = _flatten_exception_group(exc)
             matches_type = isinstance(exc, self.retry_on) or (
                 bool(leaves) and all(isinstance(leaf, self.retry_on) for leaf in leaves)
             )
@@ -117,19 +173,19 @@ class NodeSpec:
     tags: frozenset[str] = frozenset()
     retry: RetryPolicy | None = None
     timeout: float | None = None
-    discard_output: bool = False
     metadata: Mapping[str, Any] = field(default=EMPTY_MAPPING, hash=False)
     fallback: Callable[..., Any] | None = field(default=None, hash=False)
+    call_arity: _CallArity = field(init=False, repr=False, compare=False, hash=False)
+    fallback_arity: int = field(init=False, repr=False, compare=False, hash=False)
 
     def __post_init__(self) -> None:
-        _node_path.require_non_empty_str("NodeSpec name", self.name)
+        _helpers.require_non_empty_str("NodeSpec name", self.name)
         if not callable(self.fn):
             raise FlowDefinitionError(
                 f"NodeSpec fn must be callable, got {type(self.fn).__name__!r}",
                 node_name=self.name,
             )
         _helpers.validate_bool("is_async", self.is_async)
-        _helpers.validate_bool("discard_output", self.discard_output)
         if self.retry is not None and not isinstance(self.retry, RetryPolicy):
             raise TypeError(
                 "NodeSpec retry must be RetryPolicy or None, "
@@ -140,8 +196,11 @@ class NodeSpec:
                 "timeout", self.timeout
             )
             object.__setattr__(self, "timeout", validated_timeout)
-        if self.fallback is not None:
+        fb_arity = (
             _helpers.validate_fallback_arity(self.fallback, node_name=self.name)
+            if self.fallback is not None
+            else 0
+        )
         normalized_tags = _helpers.normalize_tags(self.tags)
         if "*" in normalized_tags:
             raise FlowDefinitionError(
@@ -151,8 +210,12 @@ class NodeSpec:
             )
         object.__setattr__(self, "tags", normalized_tags)
         object.__setattr__(
-            self, "metadata", _node_path.freeze_node_mapping(self.metadata)
+            self, "metadata", _helpers.freeze_node_mapping(self.metadata)
         )
+        object.__setattr__(
+            self, "call_arity", _compute_call_arity(self.fn, node_name=self.name)
+        )
+        object.__setattr__(self, "fallback_arity", fb_arity)
 
     @property
     def ref(self) -> tuple[str, str] | None:
@@ -160,16 +223,13 @@ class NodeSpec:
         return _importable_node_ref(self.fn)
 
     def __reduce__(self) -> tuple[Any, ...]:
-        # Serialize importable @node functions by (module, qualname) reference
-        # to keep function identity across workers; fall back to by-value for
-        # dynamic callables (closures, lambdas, __main__, redefined symbols).
         ref = _importable_node_ref(self.fn)
         if ref is not None:
             module, qualname = ref
             state = {
                 spec_field.name: getattr(self, spec_field.name)
                 for spec_field in fields(self)
-                if spec_field.name != "fn"
+                if spec_field.init and spec_field.name != "fn"
             }
             return (_reconstruct_node_spec_by_ref, (module, qualname, state))
         return (
@@ -181,7 +241,6 @@ class NodeSpec:
                 self.tags,
                 self.retry,
                 self.timeout,
-                self.discard_output,
                 self.metadata,
                 self.fallback,
             ),
@@ -195,12 +254,64 @@ class NodeSpec:
             tags=self.tags,
             retry=copy.deepcopy(self.retry, memo),
             timeout=self.timeout,
-            discard_output=self.discard_output,
             metadata=copy.deepcopy(self.metadata, memo),
             fallback=copy.deepcopy(self.fallback, memo),
         )
         memo[id(self)] = copied
         return copied
+
+
+# --- Private Retryability Helpers ---
+
+
+def _is_explicitly_opted_in(
+    exc: StreamletError, retry_on: tuple[type[Exception], ...]
+) -> bool:
+    return any(
+        exc_type is not StreamletError
+        and issubclass(exc_type, StreamletError)
+        and isinstance(exc, exc_type)
+        for exc_type in retry_on
+    )
+
+
+def _is_exception_non_retryable(
+    exc: BaseException, retry_on: tuple[type[Exception], ...]
+) -> bool:
+    if not isinstance(exc, Exception) or isinstance(exc, _NEVER_RETRYABLE_ERRORS):
+        return True
+    if isinstance(exc, StreamletError) and not exc.retryable:
+        return not _is_explicitly_opted_in(exc, retry_on)
+    return getattr(exc, "retryable", None) is False
+
+
+def _contains_non_retryable_exception(
+    exc: BaseException,
+    retry_on: tuple[type[Exception], ...],
+    seen: set[int] | None = None,
+) -> bool:
+    visited = set() if seen is None else seen
+    exc_id = id(exc)
+    if exc_id in visited:
+        return False
+    visited.add(exc_id)
+    if _is_exception_non_retryable(exc, retry_on):
+        return True
+    sub_exceptions = _exception_group_children(exc)
+    if sub_exceptions is None:
+        return False
+    return any(
+        _contains_non_retryable_exception(sub, retry_on, visited)
+        for sub in sub_exceptions
+    )
+
+
+def _is_exception_retryable(
+    exc: BaseException,
+    *,
+    retry_on: tuple[type[Exception], ...] = (Exception,),
+) -> bool:
+    return not _contains_non_retryable_exception(exc, retry_on)
 
 
 # --- Public & Private Helpers: Importable Node Reconstruction ---
@@ -220,8 +331,8 @@ def resolve_node_ref(module: str, qualname: str) -> Callable[..., Any]:
     callable ``.spec.fn``), its wrapped function is returned automatically;
     otherwise a plain callable attribute is returned directly.
     """
-    _node_path.require_non_empty_str("module", module)
-    _node_path.require_non_empty_str("qualname", qualname)
+    _helpers.require_non_empty_str("module", module)
+    _helpers.require_non_empty_str("qualname", qualname)
     mod = importlib.import_module(module)
     attr = _lookup_qualname(mod, qualname)
     spec = getattr(attr, "spec", None)
@@ -244,11 +355,6 @@ def _reconstruct_node_spec_by_ref(
 
 
 def _importable_node_ref(fn: Callable[..., Any]) -> tuple[str, str] | None:
-    # Top-level @node binds a Node instance on the module rather than the raw
-    # function, so plain pickle/cloudpickle cannot look up fn by name. Verify
-    # the live module attribute (or its .spec.fn) is still this exact function
-    # before serializing by reference; closures, lambdas, __main__, and shadowed
-    # or redefined functions safely fall back to by-value pickling.
     if not inspect.isfunction(fn):
         return None
     module = getattr(fn, "__module__", None)

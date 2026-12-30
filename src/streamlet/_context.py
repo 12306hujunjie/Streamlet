@@ -3,22 +3,23 @@
 from __future__ import annotations
 
 import inspect
+import math
 import threading
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from contextlib import AbstractContextManager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field, fields
-from types import TracebackType
 from typing import Any, Final, TypeAlias
 
 import anyio
 import anyio.from_thread
+import anyio.lowlevel
 import anyio.to_thread
 
 from streamlet import _helpers
 from streamlet._helpers import EMPTY_MAPPING
-from streamlet.exceptions import ErrorRecord, UnexpectedAwaitableError
+from streamlet.exceptions import ErrorRecord, FlowDefinitionError, StreamletError
 from streamlet.spec import NodeSpec, RetryPolicy
 from streamlet.storage.protocol import StateStore
 
@@ -185,18 +186,10 @@ class FlowContext:
     name: str
     node: NodeContext
     metadata: Mapping[str, Any] = EMPTY_MAPPING
-    _resources: Mapping[str, Any] = field(
-        default=EMPTY_MAPPING, repr=False, compare=False
-    )
     _state: RunState | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "metadata", _helpers.freeze_mapping(self.metadata))
-        object.__setattr__(
-            self,
-            "_resources",
-            _helpers.freeze_mapping(self._resources, recursive=False),
-        )
 
     @property
     def state(self) -> RunState:
@@ -207,10 +200,6 @@ class FlowContext:
                 "run via Runtime() or pass store= to LocalRunner()"
             )
         return self._state
-
-    def resource(self, key: str) -> Any:
-        """Look up a configured resource by ``key``, raising ``KeyError`` if absent."""
-        return self._resources[key]
 
 
 # --- Leaf Invocation Envelope ---
@@ -230,7 +219,6 @@ class NodeCall:
     timeout: float | None = None
     retry: RetryPolicy | None = None
     metadata: Mapping[str, Any] = EMPTY_MAPPING
-    resources: Mapping[str, Any] = EMPTY_MAPPING
     structure_hash: str = ""
     cancel_event: threading.Event | None = None
     last_error: ErrorRecord | None = None
@@ -243,11 +231,6 @@ class NodeCall:
             self, "kwargs", _helpers.freeze_mapping(self.kwargs, recursive=False)
         )
         object.__setattr__(self, "metadata", _helpers.freeze_mapping(self.metadata))
-        object.__setattr__(
-            self,
-            "resources",
-            _helpers.freeze_mapping(self.resources, recursive=False),
-        )
 
     def remaining_timeout(self) -> float | None:
         """Return remaining seconds for this attempt, or ``None`` if unbounded."""
@@ -266,7 +249,29 @@ class NodeCall:
         return (_reconstruct_node_call, (state,))
 
 
-# --- Node Invocation Helpers ---
+# --- Node Invocation & Cancellation Helpers ---
+
+
+def _is_current_task_cancelled() -> bool:
+    try:
+        return anyio.current_effective_deadline() == -math.inf
+    except RuntimeError:
+        return False
+
+
+async def _check_not_cancelled(
+    call: NodeCall,
+    cancel_event: threading.Event | None = None,
+) -> None:
+    await anyio.lowlevel.checkpoint()
+    effective_event = call.cancel_event if cancel_event is None else cancel_event
+    if effective_event is not None and effective_event.is_set():
+        raise StreamletError(
+            f"Task {call.node_path!r} cancelled",
+            node_name=call.spec.name,
+            node_path=call.node_path,
+            retryable=False,
+        )
 
 
 def run_node_callable_sync(call: NodeCall) -> Any:
@@ -276,10 +281,16 @@ def run_node_callable_sync(call: NodeCall) -> Any:
             f"Async node {call.spec.name!r} cannot run via run_node_callable_sync(); "
             "use run_node_callable() instead"
         )
-    with use_flow_context(_build_flow_context(call)):
-        return _check_sync_result(
-            call.spec, call.spec.fn(*call.args, **call.kwargs), node_path=call.node_path
-        )
+    finished = False
+    try:
+        with use_flow_context(_build_flow_context(call, is_finished=lambda: finished)):
+            return _check_sync_result(
+                call.spec,
+                call.spec.fn(*call.args, **call.kwargs),
+                node_path=call.node_path,
+            )
+    finally:
+        finished = True
 
 
 async def run_node_callable(call: NodeCall) -> Any:
@@ -289,14 +300,30 @@ async def run_node_callable(call: NodeCall) -> Any:
     are offloaded to an AnyIO worker thread so they do not block the loop and
     can safely call ``ctx.state.*_sync()``.
     """
+    cancel_event = call.cancel_event
     if call.spec.is_async:
-        with use_flow_context(_build_flow_context(call)):
-            return await call.spec.fn(*call.args, **call.kwargs)
-    return await anyio.to_thread.run_sync(
-        run_node_callable_sync,
-        call,
-        abandon_on_cancel=True,
-    )
+        finished = False
+        try:
+            with use_flow_context(
+                _build_flow_context(call, is_finished=lambda: finished)
+            ):
+                return await call.spec.fn(*call.args, **call.kwargs)
+        except anyio.get_cancelled_exc_class():
+            if cancel_event is not None:
+                cancel_event.set()
+            raise
+        finally:
+            finished = True
+    try:
+        return await anyio.to_thread.run_sync(
+            run_node_callable_sync,
+            call,
+            abandon_on_cancel=True,
+        )
+    except anyio.get_cancelled_exc_class():
+        if cancel_event is not None:
+            cancel_event.set()
+        raise
 
 
 # --- Attempt Tracking Across Fallback, Retry & Tracker Middlewares ---
@@ -304,74 +331,6 @@ async def run_node_callable(call: NodeCall) -> Any:
 
 _CURRENT_ATTEMPT_BOX: ContextVar[list[int] | None] = ContextVar(
     "streamlet_current_attempt_box", default=None
-)
-
-
-class _AttemptTrackerScope(AbstractContextManager[list[int]]):
-    __slots__ = ("_box", "_parent", "_token")
-
-    def __init__(self, initial: int) -> None:
-        self._box = [initial]
-        self._parent: list[int] | None = None
-        self._token: Token[list[int] | None] | None = None
-
-    def __enter__(self) -> list[int]:
-        self._parent = _CURRENT_ATTEMPT_BOX.get()
-        self._token = _CURRENT_ATTEMPT_BOX.set(self._box)
-        return self._box
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        if self._parent is not None and self._box[0] > self._parent[0]:
-            self._parent[0] = self._box[0]
-        if self._token is not None:
-            _CURRENT_ATTEMPT_BOX.reset(self._token)
-            self._token = None
-
-
-def _track_attempts(initial: int) -> AbstractContextManager[list[int]]:
-    return _AttemptTrackerScope(initial)
-
-
-def _record_attempt(attempt: int) -> None:
-    box = _CURRENT_ATTEMPT_BOX.get()
-    if box is not None:
-        box[0] = attempt
-
-
-class _ResetAttemptTrackerScope(AbstractContextManager[None]):
-    __slots__ = ("_token",)
-
-    def __init__(self) -> None:
-        self._token: Token[list[int] | None] | None = None
-
-    def __enter__(self) -> None:
-        self._token = _CURRENT_ATTEMPT_BOX.set(None)
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        if self._token is not None:
-            _CURRENT_ATTEMPT_BOX.reset(self._token)
-            self._token = None
-
-
-def _reset_attempt_tracker() -> AbstractContextManager[None]:
-    return _ResetAttemptTrackerScope()
-
-
-# --- Private State, Timeout, and Reconstruction Helpers ---
-
-
-_CURRENT_CONTEXT: ContextVar[FlowContext | None] = ContextVar(
-    "streamlet_current_context", default=None
 )
 
 
@@ -388,23 +347,60 @@ class _FlowContextScope(AbstractContextManager[FlowContext]):
         self._attempt_token = _CURRENT_ATTEMPT_BOX.set(None)
         return self._ctx
 
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
+    def __exit__(self, *_: object) -> None:
         if self._attempt_token is not None:
             _CURRENT_ATTEMPT_BOX.reset(self._attempt_token)
-            self._attempt_token = None
         if self._token is not None:
             _CURRENT_CONTEXT.reset(self._token)
-            self._token = None
 
+
+class _AttemptTrackerScope(AbstractContextManager[list[int]]):
+    __slots__ = ("_box", "_parent", "_token")
+
+    def __init__(self, initial: int | None) -> None:
+        self._box: list[int] | None = [initial] if initial is not None else None
+        self._parent: list[int] | None = None
+        self._token: Token[list[int] | None] | None = None
+
+    def __enter__(self) -> list[int]:
+        self._parent = _CURRENT_ATTEMPT_BOX.get()
+        self._token = _CURRENT_ATTEMPT_BOX.set(self._box)
+        return self._box if self._box is not None else []
+
+    def __exit__(self, *_: object) -> None:
+        if (
+            self._box is not None
+            and self._parent is not None
+            and self._box[0] > self._parent[0]
+        ):
+            self._parent[0] = self._box[0]
+        if self._token is not None:
+            _CURRENT_ATTEMPT_BOX.reset(self._token)
+
+
+def _track_attempts(initial: int) -> AbstractContextManager[list[int]]:
+    return _AttemptTrackerScope(initial)
+
+
+def _record_attempt(attempt: int) -> None:
+    box = _CURRENT_ATTEMPT_BOX.get()
+    if box is not None:
+        box[0] = attempt
+
+
+def _reset_attempt_tracker() -> AbstractContextManager[Any]:
+    return _AttemptTrackerScope(None)
+
+
+# --- Private State, Timeout, and Reconstruction Helpers ---
+
+
+_CURRENT_CONTEXT: ContextVar[FlowContext | None] = ContextVar(
+    "streamlet_current_context", default=None
+)
 
 _LOCAL_ONLY_CALL_FIELDS: Final[frozenset[str]] = frozenset(
     {
-        "resources",
         "cancel_event",
         "state",
         "_deadline_mono",
@@ -456,8 +452,13 @@ def _reconstruct_node_call(state: dict[str, Any]) -> NodeCall:
     return NodeCall(**state)
 
 
-def _build_flow_context(call: NodeCall) -> FlowContext:
+def _build_flow_context(
+    call: NodeCall,
+    *,
+    is_finished: Callable[[], bool] | None = None,
+) -> FlowContext:
     cancel_event = call.cancel_event
+    owner_thread = threading.get_ident()
     remaining_at_start = call.remaining_timeout()
     deadline_mono = (
         time.monotonic() + remaining_at_start
@@ -469,7 +470,17 @@ def _build_flow_context(call: NodeCall) -> FlowContext:
         return _compute_remaining_timeout(deadline_mono, None)
 
     def _is_cancelled() -> bool:
-        return cancel_event is not None and cancel_event.is_set()
+        if cancel_event is not None and cancel_event.is_set():
+            return True
+        if (
+            (is_finished is None or not is_finished())
+            and threading.get_ident() == owner_thread
+            and _is_current_task_cancelled()
+        ):
+            if cancel_event is not None:
+                cancel_event.set()
+            return True
+        return False
 
     node_context = NodeContext(
         path=call.node_path,
@@ -483,7 +494,6 @@ def _build_flow_context(call: NodeCall) -> FlowContext:
         name=call.flow_name,
         node=node_context,
         metadata=call.metadata,
-        _resources=call.resources,
         _state=call.state,
     )
 
@@ -494,7 +504,7 @@ def _check_sync_result(
     if inspect.isawaitable(raw):
         if inspect.iscoroutine(raw):
             raw.close()
-        raise UnexpectedAwaitableError(
+        raise FlowDefinitionError(
             f"Sync node {spec.name!r} returned awaitable ({type(raw).__name__!r}); "
             "declare the node with 'async def'",
             node_name=spec.name,

@@ -1,4 +1,4 @@
-"""Layer 6a: Built-in per-attempt timeout middleware."""
+"""Layer 6a: Built-in per-attempt timeout middleware using native threading.Event."""
 
 from __future__ import annotations
 
@@ -10,12 +10,6 @@ from typing import Any, NoReturn
 import anyio
 import anyio.lowlevel
 
-from streamlet import _helpers
-from streamlet._concurrency import (
-    _ACTIVE_CANCEL_SCOPES,
-    _ScopedCancelEvent,
-    _with_cancel_scope,
-)
 from streamlet._context import NextCall, NodeCall
 from streamlet.exceptions import NodeTimeoutError
 
@@ -45,51 +39,34 @@ class TimeoutMiddleware:
         effective_timeout: float,
         effective_deadline: float,
     ) -> Any:
+        attempt_event = threading.Event()
+        attempt_call = replace(
+            call,
+            timeout=effective_timeout,
+            cancel_event=attempt_event,
+            _deadline_mono=effective_deadline,
+        )
         result: Any = None
-        with (
-            anyio.CancelScope(
-                deadline=anyio.current_time() + effective_timeout
-            ) as scope,
-            _with_cancel_scope(scope),
-        ):
-            attempt_event = _ScopedCancelEvent(
-                parent=call.cancel_event,
-                scopes=_ACTIVE_CANCEL_SCOPES.get(),
-                is_attempt_scoped=True,
-            )
-            attempt_call = replace(
-                call,
-                timeout=effective_timeout,
-                cancel_event=attempt_event,
-                _deadline_mono=effective_deadline,
-            )
+        with anyio.CancelScope(
+            deadline=anyio.current_time() + effective_timeout
+        ) as scope:
             try:
                 result = await call_next(attempt_call)
             except anyio.get_cancelled_exc_class():
                 attempt_event.set()
-                _mark_cancelled(call.cancel_event)
                 raise
             finally:
                 if scope.cancel_called:
                     attempt_event.set()
-                attempt_event.mark_finished()
         if scope.cancelled_caught or scope.cancel_called:
             await _raise_timeout_error(attempt_call, effective_timeout)
         return result
 
 
-# --- Internal Budget and Cancellation Helpers ---
-
-
 def _resolve_timeout_budget(call: NodeCall, now: float) -> tuple[float, float] | None:
-    requested_timeout = (
-        _helpers.validate_positive_finite("timeout", call.timeout)
-        if call.timeout is not None
-        else None
-    )
-    best_timeout: float | None = requested_timeout
+    best_timeout: float | None = call.timeout
     best_deadline: float | None = (
-        now + requested_timeout if requested_timeout is not None else None
+        now + call.timeout if call.timeout is not None else None
     )
     if call._deadline_mono is not None:
         remaining_seconds = call._deadline_mono - now
@@ -99,11 +76,6 @@ def _resolve_timeout_budget(call: NodeCall, now: float) -> tuple[float, float] |
     if best_timeout is None or best_deadline is None:
         return None
     return best_timeout, best_deadline
-
-
-def _mark_cancelled(cancel_event: threading.Event | None) -> None:
-    if isinstance(cancel_event, _ScopedCancelEvent) and cancel_event.is_attempt_scoped:
-        cancel_event.set()
 
 
 async def _raise_timeout_error(call: NodeCall, budget: float) -> NoReturn:

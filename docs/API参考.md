@@ -2,8 +2,8 @@
 
 本手册面向日常使用 Streamlet 编写业务的开发者，按**功能维度**完整列出全部顶层接口、常用参数、异常行为与可直接运行的示例。
 
-> 需要编写追踪/缓存中间件、多进程/GPU 执行器、整图运行器或自定义步骤？请移步 **[插件开发指南](插件开发指南.md)**。
-> 想了解内部 21 文件（9 公开 + 6 私有模块/包）分层与实现机制？请查阅 **[核心架构设计文档](核心架构设计文档.md)**。
+> 需要编写追踪/缓存中间件、多进程/GPU 执行器、整图运行器或自定义扩展节点？请移步 **[插件开发指南](插件开发指南.md)**。
+> 想了解内部 20 文件（L0–L11 无环反转分层）与统一 `Flow + Node` 实现机制？请查阅 **[核心架构设计文档](核心架构设计文档.md)**。
 
 ---
 
@@ -12,8 +12,8 @@
 | 我想做什么 | 查看章节 |
 |---|---|
 | 把普通函数/异步函数/类变成节点，配置重试、超时、标签 | [1. 节点定义：`@node` 与 `Node`](#1-节点定义node-与-node) |
-| 顺序串联、预填参数、并行执行、列表批量并发 | [2.1 顺序与预填参数](#21-顺序串联--与预填参数-stepkv) · [2.2 并行](#22-并行分支-parallela-b-与-a-b) · [2.3 批量并发](#23-批量并发-each-与-step-) |
-| 按返回值走不同分支、跨步引用前面步骤的结果 | [2.4 条件路由](#24-条件路由-route-与-key-branch--default) · [2.8 起别名与 `.output` 引用](#28-起别名-aliasname-step-与-output-跨步引用) |
+| 顺序串联、预填参数、并行执行、列表批量并发 | [2.1 顺序与预填参数](#21-顺序串联--与预填参数-nodekv) · [2.2 并行](#22-并行分支-parallela-b-与-a-b) · [2.3 批量并发](#23-批量并发-each-与-fn-) |
+| 按返回值走不同分支、跨步引用前面节点的结果 | [2.4 条件路由](#24-条件路由-route-与-key-branch--default) · [2.8 起别名与 `.output` 引用](#28-起别名-aliasname-target-与-output-跨步引用) |
 | 异常兜底、批处理失败隔离、循环、动态返回子流程 | [2.5 异常兜底 `\|`](#25-异常兜底--与-caught_error) · [2.6 `safe()` 失败隔离](#26-失败隔离-safeflow-与-result--errorrecord) · [2.7 循环](#27-有界循环-loop-与固定次数-flow--n) · [2.9 动态子流](#29-动态子流节点返回-flow) |
 | 配置并发上限、共享资源、整条流程超时、读取上下文 | [3. 运行、配置与上下文](#3-运行配置与上下文) |
 | 细调重试退避、Pydantic 校验与内置日志中间件 | [4. 重试、超时、校验与内置日志](#4-重试超时校验与内置日志) |
@@ -75,7 +75,7 @@ def node(
 | 参数 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `id` | `str \| None` | `"{module}.{qualname}"` | 节点唯一标识。如果同一条流程里出现两个不同配置但 `id` 相同的节点，编译时会报 `FlowDefinitionError`（比如同一流程里放了多个 `lambda` 或同一个可调用类的多个实例，务必显式传不同的 `id=`）。 |
-| `name` | `str \| None` | 函数名 / 类名 | 节点显示名，用于日志和执行路径（`step_path`）。 |
+| `name` | `str \| None` | 函数名 / 类名 | 节点显示名，用于日志和执行路径（`node_path`）。 |
 | `tags` | `str \| Iterable[str] \| None` | `None` | 能力标签（如 `"gpu"`、`{"gpu", "cuda12"}`），用于把节点分派给匹配的自定义执行器。 |
 | `retry` | `int \| RetryPolicy \| None` | `None` | 重试策略。传整数 `n` 等价于 `RetryPolicy(max_attempts=n)`；传 `RetryPolicy` 可细调等待时间、抖动与允许重试的异常类型。 |
 | `timeout` | `float \| None` | `None` | 单次尝试的超时秒数（正有限浮点数）；超时抛出 `NodeTimeoutError`。 |
@@ -84,9 +84,9 @@ def node(
 
 ### `Node` 常用属性与注意事项
 
-- **执行与单测分工**：`step(x=1)` 是**预填参数**（返回新的 `Flow`），运行流程请调用 `step.run(...)` 或 `await step.arun(...)`；写单元测试想绕开框架直接调用原函数时，调用 `step.fn(...)`。
-- **只读属性**：`step.fn`（原始函数）、`step.id`、`step.name`、`step.discard_output`、`step.metadata`、`step.output`（结果引用）、`step.spec`（节点配置）、`step.step`（底层步骤对象）。
-- **不支持直接装饰的对象**：`functools.partial`（请直接用 `step(k=v)` 预填参数）、已有的 `Flow` / `Node`（直接拼装即可）、非可调用对象、无法获取参数签名的 C 内建函数（如 `int`/`range`/`getattr`）、生成器函数和异步生成器函数（装饰时立即抛 `FlowDefinitionError`）。
+- **执行与单测分工**：`fn_node(x=1)` 是**预填参数**（返回新的 `Flow`），运行流程请调用 `fn_node.run(...)` 或 `await fn_node.arun(...)`；写单元测试想绕开框架直接调用原函数时，调用 `fn_node.fn(...)`。
+- **只读属性**：`fn_node.fn`（原始函数）、`fn_node.id`、`fn_node.name`、`fn_node.discard_output`、`fn_node.metadata`、`fn_node.output`（结果引用）、`fn_node.spec`（节点配置）。`Node` 本身即 `Flow` 的叶子子类，无需再解包底层对象。
+- **不支持直接装饰的对象**：`functools.partial`（请直接用 `fn_node(k=v)` 预填参数）、已有的 `Flow` / `Node`（直接拼装即可）、非可调用对象、无法获取参数签名的 C 内建函数（如 `int`/`range`/`getattr`）、生成器函数和异步生成器函数（装饰时立即抛 `FlowDefinitionError`）。
 
 ```python
 import anyio
@@ -129,10 +129,10 @@ assert times3.run(5) == 15
 
 所有编排表达式都产出不可变的 `Flow` 对象，可以自由嵌套复用，并在运行前（或手动调用 `.compile()` 时）提前检查参数接线是否正确。
 
-### 2.1 顺序串联 `>>` 与预填参数 `step(k=v)`
+### 2.1 顺序串联 `>>` 与预填参数 `node(k=v)`
 
 - `a >> b >> c`：把上一步的返回值作为位置参数传给下一步。
-- `step(*args, **kwargs)`：提前填好一部分参数，剩下的未填位置参数由上一步的输出自动补上。
+- `node(*args, **kwargs)`：提前填好一部分参数，剩下的未填位置参数由上一步的输出自动补上。
 - 如果下游不收任何位置参数（比如无参函数，或者位置参数已经全部预填完毕），上游返回值会被安全忽略，下游照常运行。
 - 如果上游设置了 `@node(discard_output=True)`，它的返回值不会传给下游（下游使用默认值或预填参数）。
 
@@ -186,7 +186,7 @@ assert (ten >> sub(b=3)).run() == 7
   - 当下游**必填位置参数个数刚好等于并行分支数**（例如 `def add_two(a, b, bias=0)` 接 2 路并行），或者下游**只写了 `*args`**（没有其他未填命名位置参数，如 `def collect(*items)`）时，自动拆开传参 `downstream(res_a, res_b)`；**绝不会拿带默认值的可选位置参数来凑数**；
   - 否则如果下游可以接收 1 个位置参数（例如 `def summarize(pair, title="default")`），就把整个结果元组 `(res_a, res_b)` 作为单个参数传进去，默认参数保持不变；
   - 如果下游不收位置参数，则忽略并行结果；其余接不上的情况在编译时立刻报 `FlowDefinitionError`。
-- **怎么选**：想要完整类型推断、独立运行、预填入口参数或和 `|` / `safe()` 组合时，优先用 `parallel()` / `each()` / `route()`；在 `>>` 管道中间图省事可以用 `[a, b]`、`[step, ...]`、`>> {...}` 简写（注意路由字典 `{...}` 只能写在 `>>` 右侧）。
+- **怎么选**：想要完整类型推断、独立运行、预填入口参数或和 `|` / `safe()` 组合时，优先用 `parallel()` / `each()` / `route()`；在 `>>` 管道中间图省事可以用 `[a, b]`、`[fn, ...]`、`>> {...}` 简写（注意路由字典 `{...}` 只能写在 `>>` 右侧）。
 
 ```python
 from streamlet import node, parallel
@@ -230,7 +230,7 @@ assert (parallel(double, square) >> collect).run(3) == [6, 9]
 assert parallel(double, square).run(3) == (6, 9)
 ```
 
-### 2.3 批量并发 `each()` 与 `[step, ...]`
+### 2.3 批量并发 `each()` 与 `[fn, ...]`
 
 ```python compile-only
 def each(
@@ -240,10 +240,10 @@ def each(
 ) -> Flow[list[OutT]]: ...
 ```
 
-- `each(step, concurrency=N)` 是带完整类型提示的独立函数（返回 `Flow[list[OutT]]`），可以直接 `.run()` / `.arun()`，也能用 `concurrency` 指定这一步的最大并发数（传非正整数时立即抛 `FlowDefinitionError`）；`[step, ...]` 是不带步骤级并发参数的简写。
-- 接收任意可迭代输入，对每个元素并发执行 `step`，按原顺序返回 `list`；空列表直接返回 `[]`。
+- `each(body, concurrency=N)` 是带完整类型提示的独立函数（返回 `Flow[list[OutT]]`），可以直接 `.run()` / `.arun()`，也能用 `concurrency` 指定这一步的最大并发数（传非正整数时立即抛 `FlowDefinitionError`）；`[fn, ...]` 是不带局部并发参数的简写。
+- 接收任意可迭代输入，对每个元素并发执行 `body`，按原顺序返回 `list`；空列表直接返回 `[]`。
 - **防误拆保护**：为避免把字符串拆成单个字符或把字典拆成键名，运行时如果收到 `None`、非可迭代对象、`str`、`bytes`、`bytearray` 或 `Mapping`（如 `dict`），会抛出 **`InputValidationError`**（绝对不会重试，但可被 `safe()` 或 `|` 兜底捕获）。
-- **并发上限**：没设步骤级 `concurrency` 时，自动遵守 `Runtime(concurrency=N)` 的并发上限。
+- **并发上限**：没设局部 `concurrency` 时，自动遵守 `Runtime(concurrency=N)` 的并发上限。
 
 ```python
 from streamlet import InputValidationError, Runtime, each, node, safe
@@ -269,7 +269,7 @@ batch = split_numbers >> each(triple, concurrency=2)
 assert batch.run("1,2,3,4") == [3, 6, 9, 12]
 assert each(triple, concurrency=2).run([2, 5]) == [6, 15]
 
-# 简写 [step, ...] 配合 Runtime(concurrency=...)
+# 简写 [fn, ...] 配合 Runtime(concurrency=...)
 assert Runtime(concurrency=2).run(split_numbers >> [triple, ...], "") == []
 
 # 传入字符串会报 InputValidationError，可被 safe() 隔离
@@ -291,7 +291,7 @@ def route(
 - `route({k1: b1, k2: b2}, default=fallback)` 是带完整类型提示的独立函数，可单独运行或任意组合；`upstream >> {k1: b1, k2: b2, ...: fallback}` 是内联简写（`{...}` 只能放在 `>>` 右侧）。
 - **精确键匹配**：严格区分 `bool` 和 `int`（`True` 不会误匹配 `1`，`False` 不会误匹配 `0`），也支持 `None` 作为键。
 - **默认分支**：可以用 `default=` 参数或在字典里写 `...` 指定默认分支，但不能同时写两个（会报 `FlowDefinitionError`）。
-- **未命中行为**：没有默认分支且运行时找不到匹配键时，抛出 **`RoutingError`**（带 `step_path`；默认不重试，但可被 `safe()` 和 `|` 捕获，也可以写进 `RetryPolicy(retry_on=(RoutingError,))` 显式允许重试）。
+- **未命中行为**：没有默认分支且运行时找不到匹配键时，抛出 **`RoutingError`**（带 `node_path`；默认不重试，但可被 `safe()` 和 `|` 捕获，也可以写进 `RetryPolicy(retry_on=(RoutingError,))` 显式允许重试）。
 - 路由键本身只用于选分支，不会自动传给分支里的步骤；如果分支需要前面步骤的数据，配合 `alias()` + `.output` 传入即可。
 
 ```python
@@ -409,7 +409,7 @@ assert resilient.run("ok") == "data:ok"
 | `.retryable` | `bool` | 是否属于可重试异常。 |
 | `.cause` | `ErrorRecord \| None` | 根因异常记录（如果有）。 |
 | `.node_name` | `str \| None` | 报错的节点名（所有节点内抛出的异常均自动无污染归因，含普通 `ValueError` 等）。 |
-| `.step_path` | `str \| None` | 报错步骤路径（所有节点异常与 `RoutingError` 均自动填充，含 `sub_errors` 叶子项）。 |
+| `.node_path` | `str \| None` | 报错节点路径（所有节点异常与 `RoutingError` 均自动填充，含 `sub_errors` 叶子项）。 |
 | `.sub_errors` | `tuple[ErrorRecord, ...]` | 当原异常是 `ExceptionGroup` 时展开的所有子异常记录；普通异常为空元组 `()`。 |
 | `.matches(*exc_types)` | `(*type[BaseException]) -> bool` | 判断这个错误本身或其父类是否匹配指定异常类型；若 `.sub_errors` 非空，当全部子异常都匹配时也返回 `True`。 |
 
@@ -431,7 +431,7 @@ assert not err_res.ok
 assert err_res.unwrap_or(-1.0) == -1.0
 err = err_res.unwrap_error()
 assert err.matches(ZeroDivisionError, ArithmeticError)
-assert err.node_name == "divide_100" and err.step_path == "/safe/@divide_100"
+assert err.node_name == "divide_100" and err.node_path == "/safe/@divide_100"
 ```
 
 ### 2.7 有界循环 `loop()` 与固定次数 `flow * n`
@@ -474,10 +474,10 @@ assert loop(double, until=lambda v: v >= 20, max_steps=10).run(3) == 24
 assert anyio.run(loop(double, until=reached_target, max_steps=10).arun, 1) == 32
 ```
 
-### 2.8 起别名 `alias("name", step)` 与 `.output` 跨步引用
+### 2.8 起别名 `alias("name", target)` 与 `.output` 跨步引用
 
-- 在顺序流程中，前面任意步骤的结果都可以用 `step.output` 传给后面步骤，例如 `downstream(orig=step.output)`。`.output` 必须直接作为参数传入，不能嵌套在 `list`/`dict`/`tuple` 等容器里（否则立即抛 `FlowDefinitionError`）。
-- **给步骤起别名方便后面引用结果**：如果同一个 `@node` 在流程中用了多次，直接写 `step.output` 会分不清要哪一次的结果，编译时立刻报 `FlowDefinitionError`；用 `alias("name", step)` 分别起个别名即可区分。
+- 在顺序流程中，前面任意节点的结果都可以用 `target.output` 传给后面节点，例如 `downstream(orig=target.output)`。`.output` 必须直接作为参数传入，不能嵌套在 `list`/`dict`/`tuple` 等容器里（否则立即抛 `FlowDefinitionError`）。
+- **给节点起别名方便后面引用结果**：如果同一个 `@node` 在流程中用了多次，直接写 `fn_node.output` 会分不清要哪一次的结果，编译时立刻报 `FlowDefinitionError`；用 `alias("name", fn_node)` 分别起个别名即可区分。
 - **引用范围检查**：不能引用流程之外、还没执行到、兄弟条件分支里、或者 `discard_output=True` 节点的 `.output`，这些错误都会在 `.compile()` 或运行前立刻拦截。
 
 ```python
@@ -552,10 +552,9 @@ assert planner.run("single", "hi") == "A(hi)"
 | `await flow.arun(*args, **kwargs)` | 使用当前生效的 `Runtime` 异步运行。 |
 | `flow.run_with(args=(), kwargs=None, *, run_id=None, flow_name=None, metadata=None, flow_timeout=None)` | 使用当前生效的 `Runtime` 同步运行并指定运行期选项（等价于 `current_runtime().run_with(flow, ...)`）。 |
 | `await flow.arun_with(args=(), kwargs=None, *, run_id=None, flow_name=None, metadata=None, flow_timeout=None)` | 使用当前生效的 `Runtime` 异步运行并指定运行期选项。 |
-| `flow.compile()` | 提前检查流程接线并返回不可变的 `CompiledFlow`（`Flow` 内部会惰性缓存结果，重复调用零开销）。 |
+| `flow.compile()` | 提前检查流程接线并返回满足 `CompiledFlowLike` 协议的编译产物（运行时返回 `CompiledFlow` 实例，内部经弱引用身份缓存复用，重复调用零泄漏低开销；静态类型需要具体 `CompiledFlow` 类时可直接调用 `streamlet.compiler.compile_flow(flow)`）。 |
 | `repr(flow)` | 输出紧凑可读的流程拓扑表达式（如 `Flow(fetch >> parallel(a, b) >> merge)`，不打印预填参数值以防泄露或报错）。 |
-| `flow.output` | 获取该步骤的结果引用（供下游跨步传参使用）。 |
-| `flow.step` | 返回底层的不可变步骤对象（`FlowStep`）。 |
+| `flow.output` | 获取该节点的结果引用（供下游跨步传参使用）。 |
 
 ### 3.2 `Runtime` 构造参数与只读属性
 
@@ -587,7 +586,7 @@ class Runtime:
 | `executors` | `Sequence[NodeExecutor]` | `()` | 按 `@node(tags=...)` 路由的自定义执行器列表（详见[插件开发指南](插件开发指南.md)）。 |
 | `default_executor` | `NodeExecutor \| None` | `LocalExecutor()` | 无标签节点或没找到更匹配执行器时的默认执行器。 |
 | `strict_tags` | `bool` | `False` | 设为 `True` 时，带 `tags` 的节点若找不到匹配执行器会直接抛 `FlowDefinitionError`，不会静默回退到本地。 |
-| `extensions` | `Mapping[str, ExtensionHandler] \| None` | `None` | 自定义 `custom_step(kind, ...)` 步骤的处理器映射。 |
+| `extensions` | `Mapping[str, ExtensionHandler] \| None` | `None` | 自定义 `extension(kind, ...)` 节点的处理器映射。 |
 | `runner` | `FlowRunner \| None` | `None` | 接管整条流程执行的自定义运行器（不能与上述本地选项混传）。 |
 
 常用只读属性：`rt.runner`、`rt.concurrency`、`rt.resources`、`rt.middlewares`、`rt.executors`、`rt.default_executor`、`rt.strict_tags`、`rt.extensions`。
@@ -615,16 +614,17 @@ class Runtime:
 | `ctx.node.remaining_timeout()` | `float \| None` | 当前尝试还剩多少超时秒数；没有超时限制时为 `None`。 |
 | `ctx.node.is_cancelled()` | `bool` | 是否已经收到取消或超时信号（适合同步长任务定期检查并主动退出）。 |
 
-**`step_path` 路径段速查**（用于读懂 `ctx.node.path`、`call.step_path` 与日志中的步骤路径）：
+**`node_path` 路径段速查**（用于读懂 `ctx.node.path`、`call.node_path` 与日志中的节点路径）：
 
 | 路径段 | 含义 | 示例 |
 |---|---|---|
-| `s{i}` / `p{i}` | 顺序第 `i` 步 / 并行第 `i` 分支 | `/s0/p1/@fetch` |
-| `m{i}` / `i{i}` | `each()` 第 `i` 项 / `loop()` 第 `i` 轮 | `/m0/@item`、`/i2/@step` |
+| `s{i}` / `p{i}` | 顺序第 `i` 项 / 并行第 `i` 分支 | `/s0/p1/@fetch` |
+| `e{i}` / `e*` | `each()` 第 `i` 项 / 静态通配段 | `/e0/@item`、`/e*/@item` |
+| `i{i}` / `i*` | `loop()` 第 `i` 轮 / 静态通配段 | `/i2/@node`、`/i*/@node` |
 | `r{i}` / `r*` / `$route` | `route()` 第 `i` 分支 / 默认分支 / 路由决策点 | `/r0/@vip`、`/$route` |
 | `try` / `fb{i}` / `fb*` | `\|` 主分支 / 第 `i` 异常兜底 / 默认兜底 | `/fb0/@recover` |
 | `n[别名]` / `@{节点名}` | `alias()` 别名段 / 叶子节点名 | `/n[order]/@parse` |
-| `safe` / `$sub` / `x[k:n]` | `safe()` / 动态子流 / `custom_step()` | `/safe/@call`、`/@plan/$sub/@a` |
+| `safe` / `$sub` / `x[k:n]` | `safe()` / 动态子流 / `extension()` | `/safe/@call`、`/@plan/$sub/@a` |
 
 ```python
 from streamlet import Runtime, current_context, node
@@ -790,13 +790,13 @@ assert Runtime(validate=False).run(structured_call, "300") == {"code": "invalid"
 
 | 异常 / 信号 | 父类 | 什么时候触发 | `\|` / `safe()` 能捕获？ | `RetryPolicy` 会重试？ |
 |---|---|---|---|---|
-| `StreamletError` | `Exception` | 所有 Streamlet 框架异常的公共基类（统一提供 `.node_name`、`.step_path`、`.retryable`、`.context`） | 是 | 默认否（`retryable=False`） |
+| `StreamletError` | `Exception` | 所有 Streamlet 框架异常的公共基类（统一提供 `.node_name`、`.node_path`、`.retryable`、`.context`） | 是 | 默认否（`retryable=False`） |
 | `FlowDefinitionError` | `StreamletError` | 流程定义或编译出错（参数接不上、`.output` 歧义或越界、缺少 `ExtensionHandler`、在事件循环里误调 `.run()`、有界 `Runtime` 重入等） | **否（直接穿透）** | **绝对不重试**（写进 `retry_on` 也不生效） |
 | `InputValidationError` | `StreamletError` | 入参绑定或 Pydantic 入参校验失败，或 `each()` 收到字符串/字典/非可迭代输入 | 是 | **绝对不重试**（写进 `retry_on` 也不生效） |
 | `OutputValidationError` | `StreamletError` | 节点返回值没通过 Pydantic 校验 | 是 | 仅当显式写进 `retry_on` 时 |
-| `RoutingError` | `StreamletError` | `route()` 运行时找不到匹配分支且没设默认分支（附带 `step_path`） | 是 | 仅当显式写进 `retry_on` 时 |
-| `NodeTimeoutError` | `StreamletError, TimeoutError` | 单次节点尝试超过了 `@node(timeout=...)`（附带 `node_name`、`step_path`、`timeout_seconds`） | 是 | **是（默认 `retryable=True`）** |
-| `FlowTimeoutError` | `StreamletError, TimeoutError` | 整条流程超过了 `run_with(..., flow_timeout=...)`（消息与属性均包含超时节点名与 `step_path`） | **否（直接穿透）** | **绝对不重试**（写进 `retry_on` 也不生效） |
+| `RoutingError` | `StreamletError` | `route()` 运行时找不到匹配分支且没设默认分支（附带 `node_path`） | 是 | 仅当显式写进 `retry_on` 时 |
+| `NodeTimeoutError` | `StreamletError, TimeoutError` | 单次节点尝试超过了 `@node(timeout=...)`（附带 `node_name`、`node_path`、`timeout_seconds`） | 是 | **是（默认 `retryable=True`）** |
+| `FlowTimeoutError` | `StreamletError, TimeoutError` | 整条流程超过了 `run_with(..., flow_timeout=...)`（消息与属性均包含超时节点名与 `node_path`） | **否（直接穿透）** | **绝对不重试**（写进 `retry_on` 也不生效） |
 | `RetryExhaustedError` | `StreamletError` | 重试次数或 `max_total_seconds` 用完仍失败（`.last_exception` 保留末次异常，`.attempt_errors` 记录每次尝试摘要元组，Python 3.11+ 自动附带 `Attempt history:` note） | 是（且自动匹配根因异常类型） | **绝对不重试**（写进 `retry_on` 也不生效） |
 | `UnexpectedAwaitableError` | `StreamletError, TypeError` | 同步 `@node` 错误地返回了协程或 awaitable 对象 | 是 | **绝对不重试**（写进 `retry_on` 也不生效） |
 | `FlowControlSignal` | `BaseException` | 自定义扩展发出的非报错暂停信号（如等待人工审批） | **否（直接穿透）** | **否（直接绕过重试）** |
@@ -846,13 +846,14 @@ else:
 | 模块 | 主要公开导出 | 典型用途 |
 |---|---|---|
 | `streamlet` | 20 个顶层日常符号（`node`、`Node`、`Flow`、`Runtime`、`RetryPolicy`、`Result`、`ErrorRecord`、`parallel`、`each`、`route`、`loop`、`safe`、`alias`、`CAUGHT_ERROR`、`current_context` 及 5 个常用异常） | 日常业务编排与运行 |
-| `streamlet.flow` | `custom_step`（以及顶层已导出的 `Flow`、`Node`、`node`、`parallel`、`each`、`route`、`loop`、`safe`、`alias`） | 定义自定义扩展步骤 |
-| `streamlet.runtime` | `Runtime`、`current_runtime` | 读取或管理当前活跃运行时 |
-| `streamlet.runner` | `LocalRunner`、`LocalExecutor`、`default_middlewares`、`RetryMiddleware`、`TimeoutMiddleware`、`LoggingMiddleware` | 定制本地运行器、拼装中间件列表 |
+| `streamlet.flow` | `extension`（以及顶层已导出的 `Flow`、`Node`、`node`、`parallel`、`each`、`route`、`loop`、`safe`、`alias`） | 定义流程与自定义扩展节点（8 对大小写对称构建器） |
+| `streamlet.nodes` | `Flow`、`Node`、`Bound`、`Sequence`、`Parallel`、`Each`、`Route`、`Loop`、`Safe`、`Catch`、`Alias`、`Extension`、`AnyNode`、`NODE_TYPES`、`OutputRef`、`EvalContext`、`RunSession`、`SavedOutputs`、`CompiledFlowLike`、`walk_nodes`、`iter_children_with_segments`、`flatten_sequence`、`structure_hash`、`default_flow_name`、`format_node_path`、`parse_node_path`、`register_hooks`（并重导出 `NodeSpec`、`RetryPolicy`、`CAUGHT_ERROR`、`ErrorSentinel`、`EMPTY_MAPPING`、`NodePath`） | 遍历统一节点树、做穷尽 `match` 分析、计算结构哈希与路径 |
+| `streamlet.spec` | `NodeSpec`、`RetryPolicy`、`CAUGHT_ERROR`、`ErrorSentinel`、`EMPTY_MAPPING`、`NodePath` | 纯值节点配置规格与哨兵定义 |
+| `streamlet.compiler` | `CompiledFlow`（含 `.root` 与 `.extension_kinds`）、`PipeMode`（`NONE`/`SINGLE`/`UNPACK_PARALLEL`/`DISCARD`）、`ResolvedRef`（含 `relative_path`）、`compile_flow`、`to_static_path` | 编写整图运行器或静态分析工具 |
+| `streamlet.plugins` | 20 个精确导出：4 个核心扩展协议（`FlowRunner`、`NodeExecutor`、`Middleware`、`ExtensionHandler`）、`ChildEvaluator`、`NextCall`、`NodeCall`（含 `.node_path`）、`ExtensionContext`（含 `.node` 与 `.node_path`）、`FlowContext`、`NodeContext`（含 `.path`）、`Result`、`ErrorRecord`（含 `.node_path`）、`NO_PIPE`、`EMPTY_MAPPING`、`current_context`、`use_flow_context`、`dumps`、`loads`、`run_node_callable`、`run_node_callable_sync` | 编写各类插件与跨进程序列化 |
 | `streamlet.validation` | `PydanticValidationMiddleware`、`validate_value`、`get_type_adapter`、`clear_validation_cache` | 定制校验行为、复用校验器或清理校验缓存 |
-| `streamlet.plugins` | 4 个核心扩展协议（`FlowRunner`、`NodeExecutor`、`Middleware`、`ExtensionHandler`）、`ChildEvaluator`、`NextCall`、`NodeCall`、`ExtensionContext`、`FlowContext`、`NodeContext`、`Result`、`ErrorRecord`、`NO_PIPE`、`EMPTY_MAPPING`、`current_context`、`use_flow_context`、`dumps`、`loads`、`run_node_callable`、`run_node_callable_sync` | 编写各类插件与跨进程序列化 |
-| `streamlet.compiler` | `CompiledFlow`、`PipeMode`（`NONE`/`SINGLE`/`UNPACK_PARALLEL`/`DISCARD`）、`ResolvedRef`（含 `relative_path`）、`compile_flow`、`to_static_path` | 编写整图运行器或静态分析工具 |
-| `streamlet.steps` | `EMPTY_MAPPING`、`STEP_TYPES`、`FlowStep`（11 种步骤数据类：`NodeStep`/`BoundStep`/`SequenceStep`/`ParallelStep`/`EachStep`/`RouteStep`/`CatchStep`/`SafeStep`/`LoopStep`/`AliasStep`/`CustomStep`）、`NodeSpec`、`RetryPolicy`、`OutputRef`、`CAUGHT_ERROR`、`ErrorSentinel`、`StepPath`、`structure_hash`、`format_step_path`、`parse_step_path`、`iter_children_with_segments`、`walk_steps`、`extract_subflow_step`、`default_flow_name` | 遍历流程步骤树、计算结构哈希与路径 |
+| `streamlet.runner` | `LocalRunner`、`LocalExecutor`、`default_middlewares`、`RetryMiddleware`、`TimeoutMiddleware`、`LoggingMiddleware` | 定制本地运行器、拼装中间件列表 |
+| `streamlet.runtime` | `Runtime`、`current_runtime` | 读取或管理当前活跃运行时 |
 | `streamlet.exceptions` | 全部 9 个框架异常 + `FlowControlSignal` | 精确捕获异常或编写暂停挂起类插件 |
 
-> **`streamlet.plugins` 子包分工**：内部按无环分层拆为 `protocols`（4 个 `@runtime_checkable` 核心扩展协议，**无需继承基类**）、`context`（`FlowContext`/`NodeContext`/`NodeCall`/`ExtensionContext`/`NO_PIPE`/`NextCall`/`ChildEvaluator` 与执行助手）和 `outcomes`（`Result`/`ErrorRecord`）。日常仍推荐统一 `from streamlet.plugins import ...`（20 个公开符号全部在包顶层精确重导出）。
+> **`streamlet.plugins` 统一入口**：4 个核心扩展协议均为 `@runtime_checkable Protocol`（**无需继承基类**），连同上下文类型、结果记录和序列化工具共 20 个公开符号全部统一通过 `from streamlet.plugins import ...` 导入。

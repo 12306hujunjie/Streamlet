@@ -60,7 +60,7 @@ assert asyncio.run(batch.arun(["  Fast & Clean  ", "  Async Ready  "])) == [
 
 ### 1. 串联、并行与批量并发限流
 
-用 `parallel(a, b)`（或内联简写 `[a, b]`）同时跑多个分支：当下游必填参数个数刚好等于并行分支数时，Streamlet 会自动把结果拆开传给下游（**提示**：待解包接收并行结果的参数勿设默认值；如需整体接收结果 `tuple`，用单参或给后续参数设默认值即可）；用 `each(step, concurrency=...)`（或简写 `[step, ...]`）对列表里的每条数据并发处理并控制并发上限：
+用 `parallel(a, b)`（或内联简写 `[a, b]`）同时跑多个分支：当下游必填参数个数刚好等于并行分支数时，Streamlet 会自动把结果拆开传给下游（**提示**：待解包接收并行结果的参数勿设默认值；如需整体接收结果 `tuple`，用单参或给后续参数设默认值即可）；用 `each(fn, concurrency=...)`（或简写 `[fn, ...]`）对列表里的每条数据并发处理并控制并发上限：
 
 ```python
 from streamlet import Runtime, each, node, parallel
@@ -99,7 +99,7 @@ assert batch_flow.run() == [
     "user-4:40",
 ]
 
-# 也可以用简写 [step, ...] 配合 Runtime(concurrency=...) 统一限流
+# 也可以用简写 [fn, ...] 配合 Runtime(concurrency=...) 统一限流
 assert Runtime(concurrency=2).run(batch_ids >> [user_flow, ...]) == [
     "user-1:10",
     "user-2:20",
@@ -252,7 +252,7 @@ assert isinstance(res, Summary) and res.score == 95
 
 ### 5. 循环迭代与动态子流
 
-用 `loop(step, until=..., max_steps=...)` 或 `step * n` 做有上限的循环；如果下一步流程要在运行时临时决定（例如 Agent 按条件规划后续步骤），节点直接返回一个新的 `Flow` 即可自动衔接执行：
+用 `loop(body, until=..., max_steps=...)` 或 `body * n` 做有上限的循环；如果下一步流程要在运行时临时决定（例如 Agent 按条件规划后续步骤），节点直接返回一个新的 `Flow` 即可自动衔接执行：
 
 ```python
 from streamlet import Flow, loop, node
@@ -430,8 +430,8 @@ assert rt.run(
 ## 文档导航
 
 - **[API 参考手册](docs/API参考.md)**：全部 20 个顶层导出与日常接口速查——`@node`、流程编排、`Runtime` 与上下文、重试/超时/校验、完整异常表。
-- **[插件开发指南](docs/插件开发指南.md)**：手把手编写中间件（追踪/缓存）、自定义执行器（多进程/GPU 标签路由）、整图运行器与自定义流程步骤。
-- **[核心架构设计文档](docs/核心架构设计文档.md)**：21 文件（9 公开 + 6 私有模块/包）分层结构、代码阅读顺序规范、统一领域语言与并发/超时内部设计（供维护者与深度定制者查阅）。
+- **[插件开发指南](docs/插件开发指南.md)**：手把手编写中间件（追踪/缓存）、自定义执行器（多进程/GPU 标签路由）、整图运行器与自定义流程扩展节点。
+- **[核心架构设计文档](docs/核心架构设计文档.md)**：20 文件（L0–L11 无环反转分层）统一 `Flow + Node` 节点树设计、代码阅读顺序规范、统一领域语言与并发/超时内部机制（供维护者与深度定制者查阅）。
 
 ## 本地开发与测试
 

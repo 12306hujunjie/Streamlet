@@ -7,7 +7,7 @@ import hashlib
 import inspect
 import time
 import weakref
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Final, TypeAlias
 
@@ -175,21 +175,15 @@ class _RunSession:
         return None
 
     def _clear_error_origin(
-        self, exc: BaseException, seen: set[int] | None = None
+        self, exc: BaseException, keep_ids: set[int] | None = None
     ) -> None:
-        visited = set() if seen is None else seen
-        key = id(exc)
-        if key in visited:
-            return
-        visited.add(key)
-        entry = self.error_origins.get(key)
-        if entry is not None and _error_origin_matches(entry, exc):
-            self.error_origins.pop(key, None)
-        if isinstance(exc, RetryExhaustedError) and exc.last_exception is not None:
-            self._clear_error_origin(exc.last_exception, visited)
-        if _helpers.exception_group_children(exc) is not None:
-            for leaf in _helpers.flatten_exception_group(exc):
-                self._clear_error_origin(leaf, visited)
+        for item in _iter_exception_chain(exc):
+            key = id(item)
+            if keep_ids is not None and key in keep_ids:
+                continue
+            entry = self.error_origins.get(key)
+            if entry is not None and _error_origin_matches(entry, item):
+                self.error_origins.pop(key, None)
 
     def _error_record(self, exc: BaseException) -> plugins.ErrorRecord:
         return plugins._error_record_from_exception(
@@ -606,19 +600,16 @@ class _RunSession:
 # --- Root Timeout & Node Call Helpers ---
 
 
-def _collect_exception_chain_ids(root: BaseException) -> set[int]:
-    seen: set[int] = set()
+def _iter_exception_chain(root: BaseException) -> Iterator[BaseException]:
+    visited: set[int] = set()
     stack: list[BaseException] = [root]
     while stack:
         current = stack.pop()
         current_id = id(current)
-        if current_id in seen:
+        if current_id in visited:
             continue
-        seen.add(current_id)
-        if current.__cause__ is not None:
-            stack.append(current.__cause__)
-        if current.__context__ is not None and not current.__suppress_context__:
-            stack.append(current.__context__)
+        visited.add(current_id)
+        yield current
         if (
             isinstance(current, RetryExhaustedError)
             and current.last_exception is not None
@@ -627,7 +618,14 @@ def _collect_exception_chain_ids(root: BaseException) -> set[int]:
         sub_exceptions = _helpers.exception_group_children(current)
         if sub_exceptions is not None:
             stack.extend(sub_exceptions)
-    return seen
+        if current.__cause__ is not None:
+            stack.append(current.__cause__)
+        if current.__context__ is not None and not current.__suppress_context__:
+            stack.append(current.__context__)
+
+
+def _collect_exception_chain_ids(root: BaseException) -> set[int]:
+    return {id(exc) for exc in _iter_exception_chain(root)}
 
 
 def _extract_flow_timeout(exc: BaseException) -> FlowTimeoutError | None:

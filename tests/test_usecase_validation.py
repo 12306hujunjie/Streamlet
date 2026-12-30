@@ -33,6 +33,7 @@ from pydantic import (
     PlainValidator,
     WrapValidator,
 )
+from typing_extensions import TypeAliasType
 from typing_extensions import TypedDict as ExtTypedDict
 
 if sys.version_info >= (3, 11):
@@ -1510,3 +1511,109 @@ def test_cloudpickled_closure_resolves_pep563_module_level_annotations() -> None
     with pytest.raises(InputValidationError) as in_err:
         rt.run(restored, {"id": "cp-1", "value": "not-int"})
     assert in_err.value.node_name == "score_item"
+
+
+_RecIntStream = TypeAliasType("_RecIntStream", "int | Iterable[_RecIntStream]")
+_MutualStreamA = TypeAliasType("_MutualStreamA", "int | Iterable[_MutualStreamB]")
+_MutualStreamB = TypeAliasType("_MutualStreamB", "int | Iterable[_MutualStreamA]")
+
+
+def test_nested_lazy_iterators_wrap_inner_errors_without_retry() -> None:
+    rt = Runtime()
+    in_attempts = 0
+    out_attempts = 0
+
+    @node(retry=RetryPolicy(max_attempts=3, delay_seconds=0.0, retry_on=(Exception,)))
+    def consume_nested(rows: Iterable[Iterable[int]]) -> list[list[int]]:
+        nonlocal in_attempts
+        in_attempts += 1
+        return [list(row) for row in rows]
+
+    @node
+    def produce_nested() -> Iterable[Iterable[int]]:
+        return ((x for x in ["10", "oops"]) for _ in range(1))  # type: ignore[misc]
+
+    @node(retry=RetryPolicy(max_attempts=3, delay_seconds=0.0))
+    def drain_nested(rows: Iterable[Iterable[int]]) -> list[list[int]]:
+        nonlocal out_attempts
+        out_attempts += 1
+        return [list(row) for row in rows]
+
+    ok_nested = ((x for x in ["1", "2"]) for _ in range(1))
+    assert rt.run(consume_nested, ok_nested) == [[1, 2]]
+    in_attempts = 0
+
+    bad_nested = ((x for x in ["1", "bad"]) for _ in range(1))
+    with pytest.raises(InputValidationError) as in_err:
+        rt.run(consume_nested, bad_nested)
+    assert in_attempts == 1
+    assert in_err.value.node_name == "consume_nested"
+    assert in_err.value.step_path == "/@consume_nested"
+
+    with pytest.raises(OutputValidationError) as out_err:
+        rt.run(produce_nested >> drain_nested)
+    assert out_attempts == 1
+    assert out_err.value.node_name == "produce_nested"
+    assert out_err.value.step_path == "/s0/@produce_nested"
+
+
+def test_recursive_and_mutual_lazy_iterators_wrap_inner_errors_without_retry() -> None:
+    rt = Runtime()
+    rec_attempts = 0
+    mut_attempts = 0
+
+    @node(retry=RetryPolicy(max_attempts=3, delay_seconds=0.0, retry_on=(Exception,)))
+    def consume_rec(stream: _RecIntStream) -> list[int]:
+        nonlocal rec_attempts
+        rec_attempts += 1
+        if isinstance(stream, int):
+            return [stream]
+        out: list[int] = []
+        for item in stream:
+            if isinstance(item, int):
+                out.append(item)
+            else:
+                for sub in item:
+                    out.append(sub if isinstance(sub, int) else sum(sub))
+        return out
+
+    @node(retry=RetryPolicy(max_attempts=3, delay_seconds=0.0, retry_on=(Exception,)))
+    def consume_mutual(stream: _MutualStreamA) -> list[int]:
+        nonlocal mut_attempts
+        mut_attempts += 1
+        assert not isinstance(stream, int)
+        lvl1 = next(iter(stream))
+        assert not isinstance(lvl1, int)
+        lvl2 = next(iter(lvl1))
+        assert not isinstance(lvl2, int)
+        return [int(x) for x in lvl2]  # type: ignore[arg-type]
+
+    @node
+    def produce_mutual() -> _MutualStreamA:
+        return (  # type: ignore[return-value]
+            x for x in [(y for y in [(z for z in [4, object()])])]
+        )
+
+    bad_rec = (x for x in [(y for y in [1, (z for z in [2, object()])])])
+    with pytest.raises(InputValidationError) as rec_err:
+        rt.run(consume_rec, bad_rec)
+    assert rec_attempts == 1
+    assert rec_err.value.node_name == "consume_rec"
+
+    bad_mut = (x for x in [(y for y in [(z for z in [3, object()])])])
+    with pytest.raises(InputValidationError) as mut_err:
+        rt.run(consume_mutual, bad_mut)
+    assert mut_attempts == 1
+    assert mut_err.value.node_name == "consume_mutual"
+
+    mut_out = rt.run(produce_mutual)
+    assert not isinstance(mut_out, int)
+    lvl1 = next(iter(mut_out))
+    assert not isinstance(lvl1, int)
+    lvl2 = next(iter(lvl1))
+    assert not isinstance(lvl2, int)
+    lvl2_it = iter(lvl2)
+    assert next(lvl2_it) == 4
+    with pytest.raises(OutputValidationError) as mut_out_err:
+        next(lvl2_it)
+    assert mut_out_err.value.node_name == "produce_mutual"

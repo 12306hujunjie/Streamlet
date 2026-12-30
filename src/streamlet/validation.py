@@ -571,12 +571,24 @@ class _ValidatingIterator(Iterator[Any]):
 
     def __next__(self) -> Any:
         try:
-            return next(self._inner)
+            item = next(self._inner)
         except ValidationError as exc:
             message = f"{self._context}: {exc}" if self._context else str(exc)
             raise self._error_cls(
                 message, node_name=self._node_name, step_path=self._step_path
             ) from exc
+        if (
+            _LAZY_VALIDATOR_ITERATOR_TYPE is not None
+            and type(item) is _LAZY_VALIDATOR_ITERATOR_TYPE
+        ):
+            return _ValidatingIterator(
+                item,
+                error_cls=self._error_cls,
+                context=self._context,
+                node_name=self._node_name,
+                step_path=self._step_path,
+            )
+        return item
 
     def __repr__(self) -> str:
         return repr(self._inner)

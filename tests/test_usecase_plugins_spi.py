@@ -17,7 +17,7 @@ import threading
 import time
 import weakref
 from collections.abc import Callable, Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 import anyio
@@ -2014,9 +2014,19 @@ async def test_extension_swallow_preserves_unwrapped_retry_and_group_origins() -
     def retry_fail() -> int:
         raise KeyError("retry-leaf")
 
+    both_entered = anyio.Event()
+    entered = 0
+
     @node
-    def leaf_fail(x: int) -> int:
-        raise ValueError(f"g-{x}")
+    async def leaf_fail(x: int) -> int:
+        nonlocal entered
+        entered += 1
+        if entered == 2:
+            both_entered.set()
+        try:
+            await both_entered.wait()
+        finally:
+            raise ValueError(f"g-{x}")
 
     async def unwrap_retry_handler(ctx: ExtensionContext) -> Any:
         try:
@@ -2065,3 +2075,101 @@ async def test_extension_swallow_preserves_unwrapped_retry_and_group_origins() -
     err_group = res_group.unwrap_error()
     assert len(err_group.sub_errors) == 2
     assert all(sub.node_name == "leaf_fail" for sub in err_group.sub_errors)
+
+
+async def test_wrapped_exception_chain_clears_singleton_origin_on_safe_and_catch() -> (
+    None
+):
+    @dataclass(frozen=True, slots=True)
+    class _FrozenBoom(Exception):
+        code: int
+
+    async def wrap_cause(ctx: ExtensionContext) -> Any:
+        try:
+            return await ctx.eval_child(0)
+        except Exception as exc:
+            raise RuntimeError("wrapped-cause") from exc
+
+    def _raise_implicit_ctx() -> None:
+        raise RuntimeError("wrapped-ctx")
+
+    async def wrap_ctx(ctx: ExtensionContext) -> Any:
+        try:
+            return await ctx.eval_child(0)
+        except Exception:
+            _raise_implicit_ctx()
+        return None
+
+    rt = Runtime(extensions={"wrap_cause": wrap_cause, "wrap_ctx": wrap_ctx})
+
+    @node
+    def fallback() -> str:
+        return "recovered"
+
+    for shared_exc in (ValueError("singleton"), _FrozenBoom(42)):
+
+        @node
+        def node_a(exc: Exception = shared_exc) -> int:
+            raise exc
+
+        @node
+        def node_b(_prev: Any, exc: Exception = shared_exc) -> int:
+            raise exc
+
+        for kind in ("wrap_cause", "wrap_ctx"):
+            wrapped_a = custom_step(kind, "wa", children=[node_a])
+
+            err_safe = (await rt.arun(safe(wrapped_a) >> safe(node_b))).unwrap_error()
+            assert err_safe.node_name == "node_b"
+            assert err_safe.step_path == "/s1/safe/@node_b"
+
+            err_catch = (
+                await rt.arun((wrapped_a | {RuntimeError: fallback}) >> safe(node_b))
+            ).unwrap_error()
+            assert err_catch.node_name == "node_b"
+            assert err_catch.step_path == "/s1/safe/@node_b"
+
+
+async def test_wrapped_ephemeral_exceptions_release_refs_in_concurrent_each() -> None:
+    class _Payload:
+        pass
+
+    @dataclass(frozen=True, slots=True)
+    class _FrozenPayloadError(Exception):
+        payload: _Payload
+
+    payload_refs: list[weakref.ref[_Payload]] = []
+
+    @node
+    def raise_ephemeral(item: int) -> int:
+        payload = _Payload()
+        payload_refs.append(weakref.ref(payload))
+        if item % 2 == 0:
+            raise ValueError(payload)
+        raise _FrozenPayloadError(payload)
+
+    @node
+    def count_retained(_items: list[Any]) -> int:
+        gc.collect()
+        return sum(1 for ref in payload_refs if ref() is not None)
+
+    async def wrap_cause(ctx: ExtensionContext) -> Any:
+        try:
+            return await ctx.eval_child(0)
+        except Exception as exc:
+            raise RuntimeError("wrapped-ephemeral") from exc
+
+    wrapped = custom_step(
+        "wrap_cause",
+        "we",
+        children=[raise_ephemeral],
+        child_pipe="inherit",
+        pipe_out="single",
+    )
+    rt = Runtime(extensions={"wrap_cause": wrap_cause})
+    retained = await rt.arun(
+        each(safe(wrapped), concurrency=8) >> count_retained,
+        list(range(32)),
+    )
+    assert len(payload_refs) == 32
+    assert retained == 0

@@ -1,4 +1,4 @@
-"""Layer 4b: User-facing flow builders and typed @node decorator."""
+"""Layer 4e: User-facing flow builders and typed @node decorator."""
 
 from __future__ import annotations
 
@@ -14,11 +14,12 @@ from typing import (
     overload,
 )
 
-from streamlet import _helpers, nodes
+from streamlet import _helpers
 from streamlet._helpers import EMPTY_MAPPING
 from streamlet._results import Result
 from streamlet.exceptions import FlowDefinitionError
 from streamlet.nodes import Alias, Each, Flow, Loop, Node, Parallel, Safe
+from streamlet.nodes.base import _coerce_flow, _coerce_route
 from streamlet.spec import NodeSpec, RetryPolicy
 
 P = ParamSpec("P")
@@ -89,7 +90,7 @@ def parallel(*branches: Flow[Any] | list[Any]) -> Flow[tuple[Any, ...]]:
     """Run multiple branches concurrently and collect their outputs as a tuple."""
     if not branches:
         raise FlowDefinitionError("parallel() requires at least one branch")
-    return Parallel(branches=tuple(nodes._coerce_flow(branch) for branch in branches))
+    return Parallel(branches=tuple(_coerce_flow(branch) for branch in branches))
 
 
 @overload
@@ -104,7 +105,7 @@ def each(
     body: Flow[Any] | list[Any], *, concurrency: int | None = None
 ) -> Flow[list[Any]]:
     """Apply ``body`` concurrently to each element of an upstream iterable."""
-    return Each(body=nodes._coerce_flow(body), concurrency=concurrency)
+    return Each(body=_coerce_flow(body), concurrency=concurrency)
 
 
 @overload
@@ -137,7 +138,7 @@ def route(
     default: Flow[Any] | list[Any] | None = None,
 ) -> Flow[Any]:
     """Construct a conditional routing :class:`Flow` keyed by upstream output."""
-    return nodes._coerce_route(branches, default=default)
+    return _coerce_route(branches, default=default)
 
 
 @overload
@@ -162,7 +163,7 @@ def loop(
     max_steps: int = 100,
 ) -> Flow[Any]:
     """Repeat ``body`` up to ``max_steps`` times, stopping when ``until`` holds."""
-    return Loop(body=nodes._coerce_flow(body), max_steps=max_steps, until=until)
+    return Loop(body=_coerce_flow(body), max_steps=max_steps, until=until)
 
 
 @overload
@@ -175,7 +176,7 @@ def safe(target: list[Any]) -> Flow[Result[Any]]: ...
 
 def safe(target: Flow[Any] | list[Any]) -> Flow[Result[Any]]:
     """Wrap ``target`` so normal returns or exceptions resolve to :class:`Result`."""
-    return Safe(target=nodes._coerce_flow(target))
+    return Safe(target=_coerce_flow(target))
 
 
 @overload
@@ -188,7 +189,7 @@ def alias(name: str, target: list[Any]) -> Flow[Any]: ...
 
 def alias(name: str, target: Flow[Any] | list[Any]) -> Flow[Any]:
     """Attach a ``name`` to ``target`` for unambiguous ``.output`` references."""
-    return Alias(alias=name, target=nodes._coerce_flow(target))
+    return Alias(alias=name, target=_coerce_flow(target))
 
 
 # --- @node Decorator & Typed Overloads ---

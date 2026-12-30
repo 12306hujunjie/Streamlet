@@ -24,6 +24,7 @@ from streamlet.nodes import (
 from streamlet.nodes import (
     ResolvedRef as ResolvedRef,
 )
+from streamlet.nodes.tree import _as_node
 from streamlet.spec import NodePath, NodeSpec
 
 # --- Public Compilation Entry Points & Detached Cache Plan ---
@@ -61,7 +62,7 @@ def _collect_node_specs(root: AnyNode) -> Mapping[str, NodeSpec]:
 
 def compile_flow(flow: Flow[Any]) -> CompiledFlow:
     """Statically validate and compile ``flow`` into a frozen :class:`CompiledFlow`."""
-    root = nodes._as_node(flow)
+    root = _as_node(flow)
     return _compile_plan(root).materialize(root)
 
 
@@ -283,7 +284,7 @@ def _compile_bound(
         pending_bind=_merge_bind(ctx.pending_bind, node),
         bind_depth=ctx.bind_depth + 1,
     )
-    result = _compile_any_node(nodes._as_node(node.target), inner_ctx, state)
+    result = _compile_any_node(_as_node(node.target), inner_ctx, state)
     target = ResolvedRef(
         target_static_path=ctx.static_path,
         scope_depth=ctx.scope_depth,
@@ -306,7 +307,7 @@ def _compile_sequence(
             pending_bind=ctx.pending_bind if index == 0 else _NO_BIND,
             visible_outputs=visible_outputs,
         )
-        result = _compile_any_node(nodes._as_node(child), child_ctx, state)
+        result = _compile_any_node(_as_node(child), child_ctx, state)
         _merge_visible_outputs(visible_outputs, result.exported)
         _merge_visible_outputs(exported, result.exported)
         pipe = result.output
@@ -319,7 +320,7 @@ def _compile_parallel(
     exported: dict[int, _OutputScopeEntry] = {}
     for index, branch in enumerate(node.branches):
         branch_result = _compile_any_node(
-            nodes._as_node(branch),
+            _as_node(branch),
             ctx.enter(
                 _node_path.parallel_segment(index), allow_ignoring_entry_args=True
             ),
@@ -348,7 +349,7 @@ def _compile_each(
         visible_outputs=ctx.visible_outputs,
         in_catch_fallback=ctx.in_catch_fallback,
     )
-    _compile_any_node(nodes._as_node(node.body), body_ctx, state)
+    _compile_any_node(_as_node(node.body), body_ctx, state)
     return _CompileResult(output=_PIPE_SINGLE, exported={})
 
 
@@ -367,7 +368,7 @@ def _compile_route(
     )
     outputs = [
         _compile_any_node(
-            nodes._as_node(branch),
+            _as_node(branch),
             branch_base.enter(_node_path.route_branch_segment(index)),
             state,
         ).output
@@ -375,7 +376,7 @@ def _compile_route(
     ]
     if node.default is not None:
         default_res = _compile_any_node(
-            nodes._as_node(node.default),
+            _as_node(node.default),
             branch_base.enter(_node_path.PATH_ROUTE_DEFAULT),
             state,
         )
@@ -388,7 +389,7 @@ def _compile_catch(
 ) -> _CompileResult:
     _require_no_bind(node, ctx.pending_bind)
     primary_res = _compile_any_node(
-        nodes._as_node(node.primary), ctx.enter(_node_path.PATH_CATCH_TRY), state
+        _as_node(node.primary), ctx.enter(_node_path.PATH_CATCH_TRY), state
     )
     outputs = [primary_res.output]
     fallback_ctx = replace(
@@ -400,14 +401,14 @@ def _compile_catch(
     )
     for index, (_, handler) in enumerate(node.handlers):
         handler_res = _compile_any_node(
-            nodes._as_node(handler),
+            _as_node(handler),
             fallback_ctx.enter(_node_path.catch_handler_segment(index)),
             state,
         )
         outputs.append(handler_res.output)
     if node.default is not None:
         default_res = _compile_any_node(
-            nodes._as_node(node.default),
+            _as_node(node.default),
             fallback_ctx.enter(_node_path.PATH_CATCH_DEFAULT),
             state,
         )
@@ -418,9 +419,7 @@ def _compile_catch(
 def _compile_safe(
     node: nodes.Safe[Any], ctx: _CompileContext, state: _CompileState
 ) -> _CompileResult:
-    _compile_any_node(
-        nodes._as_node(node.target), ctx.enter(_node_path.PATH_SAFE), state
-    )
+    _compile_any_node(_as_node(node.target), ctx.enter(_node_path.PATH_SAFE), state)
     return _CompileResult(output=_PIPE_SINGLE, exported={})
 
 
@@ -435,7 +434,7 @@ def _compile_loop(
         scope_depth=ctx.scope_depth + 1,
         bind_depth=0,
     )
-    body_node = nodes._as_node(node.body)
+    body_node = _as_node(node.body)
     iter0_result = _compile_any_node(body_node, iter0_ctx, state)
     if node.max_steps > 1:
         repeat = _LoopRepeatSpec(
@@ -451,7 +450,7 @@ def _compile_alias(
     node: nodes.Alias[Any], ctx: _CompileContext, state: _CompileState
 ) -> _CompileResult:
     segment = _node_path.alias_segment(node.alias)
-    result = _compile_any_node(nodes._as_node(node.target), ctx.enter(segment), state)
+    result = _compile_any_node(_as_node(node.target), ctx.enter(segment), state)
     target = ResolvedRef(
         target_static_path=(*ctx.static_path, segment),
         scope_depth=ctx.scope_depth,
@@ -759,7 +758,7 @@ def _check_loop_parallel(
 ) -> None:
     for index, branch in enumerate(node.branches):
         _check_loop_entry_frontier(
-            nodes._as_node(branch),
+            _as_node(branch),
             (*static_path, _node_path.parallel_segment(index)),
             pending_bind,
             repeat,
@@ -774,21 +773,21 @@ def _check_loop_catch(
 ) -> None:
     _require_no_bind(node, pending_bind)
     _check_loop_entry_frontier(
-        nodes._as_node(node.primary),
+        _as_node(node.primary),
         (*static_path, _node_path.PATH_CATCH_TRY),
         _NO_BIND,
         repeat,
     )
     for index, (_, handler) in enumerate(node.handlers):
         _check_loop_entry_frontier(
-            nodes._as_node(handler),
+            _as_node(handler),
             (*static_path, _node_path.catch_handler_segment(index)),
             _NO_BIND,
             repeat,
         )
     if node.default is not None:
         _check_loop_entry_frontier(
-            nodes._as_node(node.default),
+            _as_node(node.default),
             (*static_path, _node_path.PATH_CATCH_DEFAULT),
             _NO_BIND,
             repeat,
@@ -806,14 +805,14 @@ def _check_loop_entry_frontier(
             _check_loop_leaf(node, static_path, pending_bind, repeat)
         case nodes.Bound():
             _check_loop_entry_frontier(
-                nodes._as_node(node.target),
+                _as_node(node.target),
                 static_path,
                 _merge_bind(pending_bind, node),
                 repeat,
             )
         case nodes.Sequence():
             _check_loop_entry_frontier(
-                nodes._as_node(node.nodes[0]),
+                _as_node(node.nodes[0]),
                 (*static_path, _node_path.sequence_segment(0)),
                 pending_bind,
                 repeat,
@@ -830,21 +829,21 @@ def _check_loop_entry_frontier(
             _check_loop_catch(node, static_path, pending_bind, repeat)
         case nodes.Safe():
             _check_loop_entry_frontier(
-                nodes._as_node(node.target),
+                _as_node(node.target),
                 (*static_path, _node_path.PATH_SAFE),
                 pending_bind,
                 repeat,
             )
         case nodes.Loop():
             _check_loop_entry_frontier(
-                nodes._as_node(node.body),
+                _as_node(node.body),
                 (*static_path, _node_path.PATH_LOOP_WILDCARD),
                 pending_bind,
                 repeat,
             )
         case nodes.Alias():
             _check_loop_entry_frontier(
-                nodes._as_node(node.target),
+                _as_node(node.target),
                 (*static_path, _node_path.alias_segment(node.alias)),
                 pending_bind,
                 repeat,

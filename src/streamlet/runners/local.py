@@ -9,7 +9,7 @@ Execution flows through three explicit layers:
    (:class:`~streamlet.executors.NodeExecutor` and
    :class:`~streamlet.plugins.Middleware`) with zero imports of concrete
    middlewares.
-3. ``_LocalRunSession`` — implements :class:`~streamlet.nodes.RunSession`
+3. ``_LocalRunSession`` — implements :class:`~streamlet._session.RunSession`
    (5 methods + 1 property), owning weak-ref ``error_origins`` attribution and
    dynamic subflow compilation while composite nodes evaluate themselves
    directly.
@@ -27,14 +27,15 @@ from typing import Any, Final, TypeAlias
 
 import anyio
 
-from streamlet import _concurrency, _helpers, _node_path, nodes
+from streamlet import _concurrency, _helpers, _node_path, _session, nodes
 from streamlet._context import NO_PIPE, NextCall, NodeCall
 from streamlet._helpers import EMPTY_MAPPING
 from streamlet._results import ErrorRecord, _error_record_from_exception
+from streamlet._session import EvalContext, SavedOutputs
 from streamlet.compiler import CompiledFlow, PipeMode, compile_flow
 from streamlet.exceptions import FlowDefinitionError, RetryExhaustedError
 from streamlet.executors import LocalExecutor, NodeExecutor
-from streamlet.nodes import AnyNode, EvalContext, Flow, SavedOutputs
+from streamlet.nodes import Flow, OutputRef
 from streamlet.plugins.protocols import Middleware
 from streamlet.spec import CAUGHT_ERROR, NodePath, NodeSpec
 
@@ -163,12 +164,12 @@ class LocalRunner:
         )
 
 
-# --- Local Run Session (Implements nodes.RunSession) ---
+# --- Local Run Session (Implements _session.RunSession) ---
 
 
 @dataclass(slots=True)
 class _LocalRunSession:
-    """Per-run execution session implementing :class:`~streamlet.nodes.RunSession`."""
+    """Per-run execution session implementing ``_session.RunSession``."""
 
     run_id: str
     flow_name: str
@@ -181,10 +182,10 @@ class _LocalRunSession:
     subflow_depth: int = 0
     error_origins: dict[int, _ErrorOriginEntry] = field(default_factory=dict)
 
-    async def eval_root(self, root: AnyNode, root_ctx: EvalContext) -> Any:
+    async def eval_root(self, root: Flow[Any], root_ctx: EvalContext) -> Any:
         """Evaluate ``root`` and release tracked error origins on exit."""
         try:
-            return _no_pipe_to_none(await root._eval(self, root_ctx, {}))
+            return _session.no_pipe_to_none(await root._eval(self, root_ctx, {}))
         finally:
             self.error_origins.clear()
 
@@ -261,7 +262,7 @@ class _LocalRunSession:
             is_entry=True,
         )
         raw = await compiled_subflow.root._eval(subflow_session, subflow_ctx, {})
-        return _no_pipe_to_none(raw)
+        return _session.no_pipe_to_none(raw)
 
     def capture_error(self, exc: BaseException) -> ErrorRecord:
         return _error_record_from_exception(
@@ -284,7 +285,7 @@ class _LocalRunSession:
     ) -> Any:
         if value is CAUGHT_ERROR:
             return ctx.active_error
-        if isinstance(value, nodes.OutputRef):
+        if isinstance(value, OutputRef):
             ref = self.compiled.resolved_refs[site]
             output_key = (*ctx.scope_path_stack[ref.scope_depth], *ref.relative_path)
             return saved[output_key]
@@ -476,10 +477,6 @@ def _derive_subflow_hash(parent_hash: str, subflow_hash: str) -> str:
 def _error_origin_matches(entry: _ErrorOriginEntry, exc: BaseException) -> bool:
     holder = entry[0]
     return holder() is exc if isinstance(holder, weakref.ref) else holder is exc
-
-
-def _no_pipe_to_none(value: Any) -> Any:
-    return None if value is NO_PIPE else value
 
 
 __all__ = ["LocalRunner"]

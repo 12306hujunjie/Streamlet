@@ -25,12 +25,13 @@ from typing import Any, Final, TypeAlias, TypeVar, overload
 
 import anyio
 
-from streamlet import _helpers, compiler, nodes
+from streamlet import _helpers, _session, compiler, nodes
 from streamlet._helpers import EMPTY_MAPPING
 from streamlet.compiler import _CachedPlan
 from streamlet.exceptions import FlowDefinitionError
 from streamlet.executors import LocalExecutor, NodeExecutor
 from streamlet.nodes import AnyNode, CompiledFlow, Flow
+from streamlet.nodes.tree import _as_node
 from streamlet.plugins import (
     Middleware,
     PydanticValidationMiddleware,
@@ -452,7 +453,7 @@ class _WeakFlowCache:
         self._maxsize = maxsize
 
     def get_or_compile(self, flow: Flow[Any]) -> CompiledFlow:
-        root = nodes._as_node(flow)
+        root = _as_node(flow)
         key = id(root)
         with self._lock:
             entry = self._entries.get(key)
@@ -586,7 +587,7 @@ def _build_local_updates(
     return updates
 
 
-nodes.register_hooks(
+_session.register_hooks(
     get_runtime=current_runtime,
     compile_flow=_COMPILE_CACHE.get_or_compile,
 )

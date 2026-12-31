@@ -119,7 +119,7 @@ class NodeState:
 
 @dataclass(frozen=True, slots=True)
 class ControlState:
-    """Serializable latest state of a control-flow node (route/each/loop)."""
+    """Serializable latest state of a control-flow node (route/parallel/each/loop)."""
 
     kind: _ControlKind
     node_path: str

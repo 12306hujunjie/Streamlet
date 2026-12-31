@@ -24,6 +24,7 @@ from streamlet.exceptions import (
     StreamletError,
     _exception_group_children,
     _flatten_exception_group,
+    _infer_remote_retryable,
     _record_contains_any,
 )
 
@@ -320,11 +321,16 @@ def _is_exception_non_retryable(
     exc: BaseException, retry_on: tuple[type[Exception], ...]
 ) -> bool:
     if isinstance(exc, RemoteNodeError):
-        if _is_remote_record_non_retryable(exc.record, retry_on):
+        if not exc.record.matches(Exception) or _record_contains_any(
+            exc.record, _NEVER_RETRYABLE_ERRORS
+        ):
             return True
-        return not exc.retryable and not _is_remote_explicitly_opted_in(
-            exc.record, retry_on
-        )
+        inferred = _infer_remote_retryable(exc.record)
+        if not exc.retryable and inferred:
+            return True
+        if exc.retryable and not inferred:
+            return False
+        return _is_remote_record_non_retryable(exc.record, retry_on)
     if not isinstance(exc, Exception) or isinstance(exc, _NEVER_RETRYABLE_ERRORS):
         return True
     if isinstance(exc, StreamletError) and not exc.retryable:

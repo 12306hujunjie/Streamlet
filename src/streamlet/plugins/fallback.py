@@ -125,6 +125,7 @@ async def _invoke_fallback(
         fb_args,
         EMPTY_MAPPING,
         is_async=_helpers.is_async_callable(target),
+        frame_path_suffix=_helpers.PATH_FALLBACK_CONTROL,
     )
 
 

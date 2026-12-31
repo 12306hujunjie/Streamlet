@@ -22,6 +22,7 @@ from streamlet import (
     InputValidationError,
     OutputValidationError,
     RetryPolicy,
+    RoutingError,
     Runtime,
     StreamletError,
     current_context,
@@ -979,13 +980,20 @@ async def test_parallel_each_cancel_events_and_validation_debug_log(
     def boom_branch(x: int) -> int:
         raise ValueError(f"boom:{x}")
 
+    @node
+    async def boom_first(x: int) -> int:
+        if x == 1:
+            raise ValueError("boom:1")
+        await anyio.sleep(5.0)
+        return x
+
     with pytest.raises(ValueError, match="boom:1"):
-        await rt.arun_with(parallel(boom_branch, boom_branch), args=(1,), run_id="p-f")
+        await rt.arun_with(parallel(boom_branch, slow_branch), args=(1,), run_id="p-f")
     pf = [ev for ev in bus.get_events("p-f") if ev.kind == "parallel.finished"]
     assert len(pf) == 1 and pf[0].detail["status"] == "failed"
 
     with pytest.raises(ValueError, match="boom:1"):
-        await rt.arun_with(each(boom_branch), args=([1, 2],), run_id="e-f")
+        await rt.arun_with(each(boom_first), args=([1, 2],), run_id="e-f")
     ef = [ev for ev in bus.get_events("e-f") if ev.kind == "each.finished"]
     assert len(ef) == 1 and ef[0].detail["status"] == "failed"
 
@@ -1015,3 +1023,115 @@ async def test_parallel_each_cancel_events_and_validation_debug_log(
 
     assert await Runtime().arun(with_missing_hint, "42") == 42
     assert any("Skipping unresolvable annotation" in r.message for r in caplog.records)
+
+
+def test_remote_node_error_mixed_eg_opt_in_and_explicit_retryable_override() -> None:
+    # 1. Mixed ExceptionGroup([ValueError, OutputValidationError]) with opt-in
+    eg_mixed = ExcGroup("mixed", [ValueError("v"), OutputValidationError("o")])
+    p_mixed = RetryPolicy(retry_on=(ValueError, OutputValidationError))
+    assert p_mixed.should_retry(eg_mixed) is True
+    assert (
+        p_mixed.should_retry(ErrorRecord.from_exception(eg_mixed).to_exception())
+        is True
+    )
+    assert (
+        RetryPolicy(retry_on=(ValueError,)).should_retry(
+            ErrorRecord.from_exception(eg_mixed).to_exception()
+        )
+        is False
+    )
+
+    # 2. Dual StreamletError ExceptionGroup([OutputValidationError, RoutingError])
+    eg_two = ExcGroup("two", [OutputValidationError("o"), RoutingError("r")])
+    p_two = RetryPolicy(retry_on=(OutputValidationError, RoutingError))
+    assert p_two.should_retry(eg_two) is True
+    assert p_two.should_retry(ErrorRecord.from_exception(eg_two).to_exception()) is True
+
+    # 3. Explicit retryable=True overrides StreamletError default non-retryable
+    local_ov = OutputValidationError("o", retryable=True)
+    remote_ov_true = RemoteNodeError(
+        ErrorRecord.from_exception(local_ov), retryable=True
+    )
+    assert RetryPolicy().should_retry(local_ov) is True
+    assert RetryPolicy().should_retry(remote_ov_true) is True
+    assert (
+        RetryPolicy().should_retry(ErrorRecord.from_exception(local_ov).to_exception())
+        is False
+    )
+
+    # 4. Remote FlowDefinitionError is NEVER retryable even with explicit retryable=True
+    def_rec = ErrorRecord.from_exception(FlowDefinitionError("wiring"))
+    assert RetryPolicy().should_retry(RemoteNodeError(def_rec, retryable=True)) is False
+    assert (
+        RetryPolicy(retry_on=(FlowDefinitionError,)).should_retry(
+            RemoteNodeError(def_rec, retryable=True)
+        )
+        is False
+    )
+
+    # 5. Explicit retryable=False downgrades ordinary ValueError to non-retryable
+    val_rec = ErrorRecord.from_exception(ValueError("hard"))
+    assert (
+        RetryPolicy().should_retry(RemoteNodeError(val_rec, retryable=False)) is False
+    )
+    assert RetryPolicy().should_retry(val_rec.to_exception()) is True
+
+
+async def test_fallback_shared_run_id_subflow_isolated_from_primary_checkpoint() -> (
+    None
+):
+    store = MemoryStore()
+    tracker = RunTracker(store)
+    cp = CheckpointMiddleware(store)
+    rt = Runtime(
+        store=store,
+        middlewares=default_middlewares(before_retry=[cp]),
+        events=[tracker],
+    )
+    seen_fb_paths: list[str] = []
+
+    @node
+    def sub_work(tag: str) -> str:
+        return f"{tag}:{current_context().node.path}"
+
+    async def async_fb(err: ErrorRecord) -> str:
+        ctx = current_context()
+        seen_fb_paths.append(ctx.node.path)
+        assert err.matches(RuntimeError)
+        return await rt.arun_with(sub_work, args=("from_fb",), run_id=ctx.run_id)
+
+    @node(fallback=async_fb)
+    async def primary_fail() -> str:
+        rid = current_context().run_id
+        _ = await rt.arun_with(sub_work, args=("from_primary",), run_id=rid)
+        raise RuntimeError("primary-boom")
+
+    out = await rt.arun_with(primary_fail, run_id="fb-iso-1")
+    assert seen_fb_paths == ["/@primary_fail"]
+    assert out == "from_fb:/@primary_fail/$fallback/sub0/@sub_work"
+
+    snap = await tracker.get_run("fb-iso-1")
+    assert snap is not None and snap.status == "succeeded"
+    assert snap.nodes["/@primary_fail/sub0/@sub_work"].output == (
+        "from_primary:/@primary_fail/sub0/@sub_work"
+    )
+    assert snap.nodes["/@primary_fail/$fallback/sub0/@sub_work"].output == (
+        "from_fb:/@primary_fail/$fallback/sub0/@sub_work"
+    )
+
+    # Sync fallback also isolates shared run_id subflow under /$fallback/sub0
+    def sync_fb(err: ErrorRecord) -> str:
+        ctx = current_context()
+        assert ctx.node.path == "/@sync_primary_fail" and err.matches(RuntimeError)
+        with rt:
+            return sub_work.run_with(args=("sync_fb",), run_id=ctx.run_id)
+
+    @node(fallback=sync_fb)
+    def sync_primary_fail() -> str:
+        rid = current_context().run_id
+        with rt:
+            _ = sub_work.run_with(args=("sync_primary",), run_id=rid)
+        raise RuntimeError("sync-boom")
+
+    out_sync = await rt.arun_with(sync_primary_fail, run_id="fb-iso-sync")
+    assert out_sync == "sync_fb:/@sync_primary_fail/$fallback/sub0/@sub_work"

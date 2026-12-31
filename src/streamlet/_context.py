@@ -463,10 +463,14 @@ def _invoke_sync_with_context(
     fn: Callable[..., Any],
     args: tuple[Any, ...],
     kwargs: Mapping[str, Any],
+    frame_path_suffix: str | None = None,
 ) -> Any:
     finished = False
     try:
-        with use_flow_context(_build_flow_context(call, is_finished=lambda: finished)):
+        with _FlowContextScope(
+            _build_flow_context(call, is_finished=lambda: finished),
+            frame_path_suffix=frame_path_suffix,
+        ):
             return _check_sync_result(
                 call.spec,
                 fn(*args, **kwargs),
@@ -483,13 +487,15 @@ async def _invoke_with_context(
     kwargs: Mapping[str, Any],
     *,
     is_async: bool,
+    frame_path_suffix: str | None = None,
 ) -> Any:
     cancel_event = call.cancel_event
     if is_async:
         finished = False
         try:
-            with use_flow_context(
-                _build_flow_context(call, is_finished=lambda: finished)
+            with _FlowContextScope(
+                _build_flow_context(call, is_finished=lambda: finished),
+                frame_path_suffix=frame_path_suffix,
             ):
                 return await fn(*args, **kwargs)
         except anyio.get_cancelled_exc_class():
@@ -505,6 +511,7 @@ async def _invoke_with_context(
             fn,
             args,
             kwargs,
+            frame_path_suffix,
             abandon_on_cancel=True,
         )
     except anyio.get_cancelled_exc_class():
@@ -747,10 +754,16 @@ def _exit_active_run(token: Token[tuple[_ActiveRunFrame, ...]]) -> None:
 
 
 class _FlowContextScope(AbstractContextManager[FlowContext]):
-    __slots__ = ("_ctx", "_token", "_frame_token")
+    __slots__ = ("_ctx", "_frame_path_suffix", "_token", "_frame_token")
 
-    def __init__(self, ctx: FlowContext) -> None:
+    def __init__(
+        self,
+        ctx: FlowContext,
+        *,
+        frame_path_suffix: str | None = None,
+    ) -> None:
         self._ctx = ctx
+        self._frame_path_suffix = frame_path_suffix
         self._token: Token[FlowContext | None] | None = None
         self._frame_token: Token[tuple[_ActiveRunFrame, ...]] | None = None
 
@@ -758,9 +771,12 @@ class _FlowContextScope(AbstractContextManager[FlowContext]):
         self._token = _CURRENT_CONTEXT.set(self._ctx)
         frames = _ACTIVE_RUN_FRAMES.get()
         if any(f.run_id == self._ctx.run_id for f in frames):
+            base_path = _helpers.parse_node_path(self._ctx.node.path)
+            if self._frame_path_suffix is not None:
+                base_path = (*base_path, self._frame_path_suffix)
             leaf_frame = _ActiveRunFrame(
                 run_id=self._ctx.run_id,
-                path_prefix=_helpers.parse_node_path(self._ctx.node.path),
+                path_prefix=base_path,
                 sub_counter=itertools.count(),
             )
             self._frame_token = _ACTIVE_RUN_FRAMES.set((*frames, leaf_frame))

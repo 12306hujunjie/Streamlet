@@ -63,9 +63,9 @@ def worker_run_serialized_call(payload: bytes) -> Any:
     return run_node_callable_sync(call)
 
 
-def worker_run_serialized_compiled(payload: bytes, arg: int) -> Any:
-    compiled = loads(payload)
-    return Runtime().run(compiled, arg)
+def worker_run_serialized_flow(payload: bytes, arg: int) -> Any:
+    flow = loads(payload)
+    return Runtime().run(flow, arg)
 
 
 def worker_roundtrip_bytes(payload: bytes) -> bytes:

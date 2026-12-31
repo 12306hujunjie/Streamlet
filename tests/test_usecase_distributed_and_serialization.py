@@ -189,18 +189,18 @@ def test_real_spawn_process_pool_cloudpickle_cold_and_hot_flows() -> None:
             assert restored == target_flow and structure_hash(restored) == hot_digest
             assert (
                 pool.submit(
-                    wf.worker_run_serialized_compiled, dumps(target_flow), 6
+                    wf.worker_run_serialized_flow, dumps(target_flow), 6
                 ).result(timeout=20)
                 == 24
             )
         assert (
-            pool.submit(
-                wf.worker_run_serialized_compiled, dumps(closure_flow), 5
-            ).result(timeout=20)
+            pool.submit(wf.worker_run_serialized_flow, dumps(closure_flow), 5).result(
+                timeout=20
+            )
             == 36
         )
         assert (
-            pool.submit(wf.worker_run_serialized_compiled, dumps(fb_flow), 4).result(
+            pool.submit(wf.worker_run_serialized_flow, dumps(fb_flow), 4).result(
                 timeout=20
             )
             == "lambda:spawn_fb:boom:4"

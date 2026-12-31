@@ -10,7 +10,7 @@ from typing import Any, NoReturn
 import anyio
 import anyio.lowlevel
 
-from streamlet._context import NextCall, NodeCall
+from streamlet._context import NextCall, NodeCall, _check_not_cancelled
 from streamlet.exceptions import NodeTimeoutError
 
 
@@ -19,6 +19,7 @@ class TimeoutMiddleware:
 
     async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
         """Enforce ``call.timeout`` via ``anyio.CancelScope``."""
+        await _check_not_cancelled(call)
         if call.timeout is None and call._deadline_mono is None:
             return await call_next(call)
         budget = _resolve_timeout_budget(call, time.monotonic())

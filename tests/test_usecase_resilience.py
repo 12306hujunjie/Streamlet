@@ -1139,3 +1139,36 @@ def test_retry_notes_and_non_exception_tuple_attribute() -> None:
     assert RetryPolicy().should_retry(sample) is True
     assert RetryPolicy(retry_on=(_CodedTupleError,)).should_retry(sample) is True
     assert RetryPolicy(retry_on=(KeyError,)).should_retry(sample) is False
+
+
+async def test_timeout_middleware_rejects_preset_cancel_event() -> None:
+    preset_cancel = threading.Event()
+    calls = 0
+
+    class InjectCancel:
+        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+            return await call_next(replace(call, cancel_event=preset_cancel))
+
+    @node(timeout=1.0)
+    async def guarded_node(x: int) -> int:
+        nonlocal calls
+        calls += 1
+        return x * 2
+
+    stacks = (
+        Runtime(middlewares=default_middlewares(per_attempt=[InjectCancel()])),
+        Runtime(middlewares=[InjectCancel(), TimeoutMiddleware()]),
+    )
+
+    preset_cancel.set()
+    for rt in stacks:
+        with pytest.raises(StreamletError, match="cancelled") as err:
+            await rt.arun(guarded_node, 21)
+        assert err.value.retryable is False
+        assert err.value.node_name == "guarded_node"
+    assert calls == 0
+
+    preset_cancel.clear()
+    for rt in stacks:
+        assert await rt.arun(guarded_node, 21) == 42
+    assert calls == 2

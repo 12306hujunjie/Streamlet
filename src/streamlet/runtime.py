@@ -176,11 +176,12 @@ def current_runtime() -> Runtime:
 class _Trace:
     """Per-leaf outcome observed by the kernel stages (never exposed)."""
 
-    __slots__ = ("attempt", "fallback_used")
+    __slots__ = ("attempt", "fallback_used", "started")
 
-    def __init__(self) -> None:
+    def __init__(self, started: float) -> None:
         self.attempt = 1
         self.fallback_used = False
+        self.started = started
 
 
 class _Run(EvalSession):
@@ -253,7 +254,8 @@ class _Run(EvalSession):
             kwargs=kwargs,
             metadata=self._metadata,
         )
-        trace, started, t0 = _Trace(), time.time(), time.perf_counter()
+        started, t0 = time.time(), time.perf_counter()
+        trace = _Trace(started)
         await self._emit("node.started", call, detail={"started_at": started})
         try:
             result = await self._fallback(call, trace)
@@ -302,7 +304,14 @@ class _Run(EvalSession):
                 node_path=call.node_path,
             )
         trace.fallback_used = True
-        await self._emit("node.fallback", call, None, None, trace, error=record)
+        await self._emit(
+            "node.fallback",
+            call,
+            None,
+            {"started_at": trace.started},
+            trace,
+            error=record,
+        )
         target = unwrap_callable(fallback)
         return await _run_with_context(
             replace(call, attempt=record.attempts, last_error=record),
@@ -329,8 +338,11 @@ class _Run(EvalSession):
         if policy.max_total is None:
             return await self._retry_loop(call, policy, trace, None, history)
         deadline = anyio.current_time() + policy.max_total
-        with anyio.CancelScope(deadline=deadline):
-            return await self._retry_loop(call, policy, trace, deadline, history)
+        result: Any = None
+        with anyio.CancelScope(deadline=deadline) as scope:
+            result = await self._retry_loop(call, policy, trace, deadline, history)
+        if not scope.cancel_called:
+            return result
         await anyio.lowlevel.checkpoint()  # an expired outer deadline wins
         budget = NodeTimeoutError(
             f"Node {call.spec.name!r} exceeded max_total={policy.max_total}s",
@@ -338,9 +350,10 @@ class _Run(EvalSession):
             node_name=call.spec.name,
             node_path=call.node_path,
         )
-        history.append(
-            f"#{trace.attempt} streamlet.exceptions.NodeTimeoutError: {budget}"
-        )
+        if len(history) < trace.attempt:
+            history.append(
+                f"#{trace.attempt} streamlet.exceptions.NodeTimeoutError: {budget}"
+            )
         raise _exhausted(
             call,
             f"exceeded max_total={policy.max_total}s",
@@ -375,7 +388,11 @@ class _Run(EvalSession):
                     f"#{trace.attempt} {last_error.type_name}: {last_error.message}"
                 )
                 delay = _next_delay(call, policy, exc, trace.attempt, deadline, history)
-            detail = {"next_attempt": trace.attempt + 1, "delay": delay}
+            detail = {
+                "started_at": trace.started,
+                "next_attempt": trace.attempt + 1,
+                "delay": delay,
+            }
             await self._emit(
                 "node.retrying", call, None, detail, trace, error=last_error
             )

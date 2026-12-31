@@ -42,6 +42,8 @@ class Route(Flow[OutT_co]):
         frozen = tuple((k, require_flow(b)) for k, b in self.branches)
         if not frozen and self.default is None:
             raise FlowDefinitionError("route() requires at least one branch or default")
+        if self.default is not None:
+            require_flow(self.default)
         if self.key is not None and not callable(self.key):
             raise FlowDefinitionError("route() key must be callable")
         lookup: dict[tuple[bool, Any], tuple[str, Flow[Any]]] = {}

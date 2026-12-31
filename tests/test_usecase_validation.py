@@ -342,3 +342,32 @@ def test_per_parameter_type_checking_forward_ref_degradation() -> None:
             object(),
             5,
         )
+
+
+def test_partial_typed_class_constructors_and_parenthesized_node_name() -> None:
+    class Widget:
+        def __init__(self, count: int, label: str) -> None:
+            self.count = count
+            self.label = label
+
+    class Triple:
+        def __init__(self, a: int, b: int, c: int) -> None:
+            self.vals = (a, b, c)
+
+    rt = Runtime()
+    w = rt.run(node(functools.partial(Widget, 10)), "hi")
+    assert isinstance(w, Widget) and w.count == 10 and w.label == "hi"
+
+    t = rt.run(node(functools.partial(functools.partial(Triple, 1), 2)), "3")
+    assert isinstance(t, Triple) and t.vals == (1, 2, 3)
+
+    @node(name="calc(v2)")
+    def calc(x: int) -> int:
+        return x * 2
+
+    with pytest.raises(InputValidationError) as err_info:
+        rt.run(calc, "not-an-int")
+    assert err_info.value.node_name == "calc(v2)"
+
+    fb_rec = rt.run(calc.with_fallback(lambda err: err), "not-an-int")
+    assert fb_rec.node_name == "calc(v2)"

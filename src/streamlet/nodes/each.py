@@ -9,7 +9,13 @@ from typing import Any, TypeVar
 from streamlet._concurrency import run_indexed
 from streamlet._helpers import format_node_path, validate_positive_int
 from streamlet.exceptions import FlowDefinitionError, InputValidationError
-from streamlet.nodes.base import EvalContext, EvalSession, Flow, unwrap_pipe
+from streamlet.nodes.base import (
+    EvalContext,
+    EvalSession,
+    Flow,
+    require_flow,
+    unwrap_pipe,
+)
 
 OutT_co = TypeVar("OutT_co", covariant=True)
 
@@ -22,6 +28,7 @@ class Each(Flow[OutT_co]):
     concurrency: int | None = None
 
     def __post_init__(self) -> None:
+        require_flow(self.body)
         if self.concurrency is not None:
             try:
                 validate_positive_int("concurrency", self.concurrency)

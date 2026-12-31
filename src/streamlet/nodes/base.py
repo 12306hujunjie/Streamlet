@@ -119,10 +119,6 @@ class Flow(ABC, Generic[OutT_co]):
         """Default ``flow_name`` used by runs of this flow."""
         return "flow"
 
-    def _needs_grouping(self) -> bool:
-        """Whether ``format_expr`` must be parenthesized inside ``>>``."""
-        return False
-
     @abstractmethod
     def format_expr(self) -> str:
         """Readable DSL expression used by ``repr``."""
@@ -144,16 +140,9 @@ class Sequence(Flow[OutT_co]):
     def __post_init__(self) -> None:
         object.__setattr__(self, "nodes", _flatten(self.nodes))
 
-    def _needs_grouping(self) -> bool:
-        """Sequences are grouped when nested in another expression."""
-        return True
-
     def format_expr(self) -> str:
         """Render ``a >> b``."""
-        return " >> ".join(
-            f"({n.format_expr()})" if n._needs_grouping() else n.format_expr()
-            for n in self.nodes
-        )
+        return " >> ".join(n.format_expr() for n in self.nodes)
 
     async def _eval(self, session: EvalSession, ctx: EvalContext) -> Any:
         """Evaluate children in order, piping each result into the next."""

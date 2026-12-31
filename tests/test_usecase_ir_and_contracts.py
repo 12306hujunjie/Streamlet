@@ -130,7 +130,13 @@ def test_public_nodes_and_plugins_construction_boundary_guards() -> None:
     with pytest.raises(FlowDefinitionError):
         Parallel(branches=())
     with pytest.raises(FlowDefinitionError):
+        Each(body=123)  # type: ignore[arg-type]
+    with pytest.raises(FlowDefinitionError):
         Route(branches=(), default=None)
+    with pytest.raises(FlowDefinitionError):
+        Route(default=123)  # type: ignore[arg-type]
+    with pytest.raises(FlowDefinitionError):
+        Loop(body=123, max_steps=1)  # type: ignore[arg-type]
     with pytest.raises(FlowDefinitionError):
         Loop(body=leaf, max_steps=0)
     with pytest.raises(FlowDefinitionError):

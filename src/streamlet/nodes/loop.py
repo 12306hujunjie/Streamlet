@@ -13,7 +13,14 @@ from streamlet._helpers import (
     validate_positive_int,
 )
 from streamlet.exceptions import FlowDefinitionError, LoopExhaustedError
-from streamlet.nodes.base import NO_PIPE, EvalContext, EvalSession, Flow, unwrap_pipe
+from streamlet.nodes.base import (
+    NO_PIPE,
+    EvalContext,
+    EvalSession,
+    Flow,
+    require_flow,
+    unwrap_pipe,
+)
 
 OutT_co = TypeVar("OutT_co", covariant=True)
 
@@ -28,6 +35,7 @@ class Loop(Flow[OutT_co]):
     on_exhausted: Literal["return", "raise"] = "return"
 
     def __post_init__(self) -> None:
+        require_flow(self.body)
         try:
             validate_positive_int("max_steps", self.max_steps)
         except (TypeError, ValueError) as exc:

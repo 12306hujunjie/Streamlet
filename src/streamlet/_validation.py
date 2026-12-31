@@ -54,13 +54,36 @@ def validate_inputs(
         if adapter is None:
             continue
         kind = plan.signature.parameters[name].kind
-        label = f"{node_name}({name})"
         if kind is inspect.Parameter.VAR_POSITIONAL:
-            value = tuple(_check(adapter, v, label, node_path) for v in value)
+            value = tuple(
+                _check(
+                    adapter,
+                    v,
+                    node_name=node_name,
+                    param_name=name,
+                    node_path=node_path,
+                )
+                for v in value
+            )
         elif kind is inspect.Parameter.VAR_KEYWORD:
-            value = {k: _check(adapter, v, label, node_path) for k, v in value.items()}
+            value = {
+                k: _check(
+                    adapter,
+                    v,
+                    node_name=node_name,
+                    param_name=name,
+                    node_path=node_path,
+                )
+                for k, v in value.items()
+            }
         else:
-            value = _check(adapter, value, label, node_path)
+            value = _check(
+                adapter,
+                value,
+                node_name=node_name,
+                param_name=name,
+                node_path=node_path,
+            )
         bound.arguments[name] = value
     return bound.args, bound.kwargs
 
@@ -80,12 +103,21 @@ def validate_output(
         ) from exc
 
 
-def _check(adapter: TypeAdapter[Any], value: Any, label: str, node_path: str) -> Any:
+def _check(
+    adapter: TypeAdapter[Any],
+    value: Any,
+    *,
+    node_name: str,
+    param_name: str,
+    node_path: str,
+) -> Any:
     try:
         return adapter.validate_python(value)
     except ValidationError as exc:
         raise InputValidationError(
-            f"{label}: {exc}", node_name=label.split("(")[0], node_path=node_path
+            f"{node_name}({param_name}): {exc}",
+            node_name=node_name,
+            node_path=node_path,
         ) from exc
 
 
@@ -94,7 +126,7 @@ def _plan(fn: Callable[..., Any], node_name: str) -> _Plan:
         return _PLANS[fn]
     except (KeyError, TypeError):
         pass
-    target = _annotation_target(fn)
+    target, is_class = _annotation_target(fn)
     hints = _hints(target)
     signature = inspect_signature(fn, node_name=node_name)
     params = {
@@ -102,7 +134,6 @@ def _plan(fn: Callable[..., Any], node_name: str) -> _Plan:
         for name in signature.parameters
         if name in hints and (adapter := _adapter(hints[name])) is not None
     }
-    is_class = isinstance(unwrap_callable(fn), type)
     returns = None if is_class or "return" not in hints else _adapter(hints["return"])
     plan = _Plan(signature, params, returns)
     with contextlib.suppress(TypeError):
@@ -110,15 +141,15 @@ def _plan(fn: Callable[..., Any], node_name: str) -> _Plan:
     return plan
 
 
-def _annotation_target(fn: Any) -> Any:
+def _annotation_target(fn: Any) -> tuple[Any, bool]:
     target = unwrap_callable(fn)
     while isinstance(target, functools.partial):
-        target = target.func
+        target = unwrap_callable(target.func)
     if isinstance(target, type):
-        return cast(Any, target).__init__
+        return cast(Any, target).__init__, True
     if inspect.isroutine(target):
-        return target
-    return type(target).__call__
+        return target, False
+    return type(target).__call__, False
 
 
 def _hints(target: Any) -> dict[str, Any]:

@@ -570,3 +570,55 @@ async def test_checkpoint_middleware_explicit_store_key_fn_and_no_fallback_cache
     assert await rt_key.store.list_items("checkpoint:r-k") == {}
     assert len(await cp_store.list_items("checkpoint:r-k")) == 2
     _ = FlowDefinitionError("unused")
+
+
+async def test_error_record_output_excludes_exception_and_started_at_stable() -> None:
+    store = _JsonOnlyStore()
+    tracker = RunTracker(store)
+    observed_starts: list[tuple[str, float | None]] = []
+
+    class SnapshotObserver:
+        async def emit(self, event: FlowEvent) -> None:
+            await tracker.emit(event)
+            if event.kind.startswith("node."):
+                snap = await tracker.get_run(event.run_id)
+                assert snap is not None
+                ns = snap.nodes[event.node_path or ""]
+                observed_starts.append((event.kind, ns.started_at))
+
+    @node(
+        retry=RetryPolicy(max_attempts=2, delay=0.015),
+        fallback=lambda err: err,
+    )
+    async def fail_to_record(x: int) -> Any:
+        await anyio.sleep(0.01)
+        raise ValueError(f"bad:{x}")
+
+    rt = Runtime(store=store, events=[SnapshotObserver()])
+    out = await rt.arun_with(fail_to_record, args=(1,), run_id="r-er-out")
+    assert isinstance(out, ErrorRecord) and out.exception is not None
+
+    # L3: started_at stays identical across started/retrying/fallback/succeeded
+    assert [k for k, _ in observed_starts] == [
+        "node.started",
+        "node.retrying",
+        "node.fallback",
+        "node.succeeded",
+    ]
+    starts = {ts for _, ts in observed_starts}
+    assert len(starts) == 1 and next(iter(starts)) is not None
+
+    # L2: ErrorRecord returned as Any output never serializes 'exception'
+    raw_trace = json.dumps(store.data["trace:r-er-out"])
+    assert '"exception"' not in raw_trace
+    ev_out = FlowEvent(
+        kind="node.succeeded",
+        run_id="r-er-out",
+        flow_name="f",
+        timestamp=1.0,
+        node_path="/@fail_to_record",
+        node_name="fail_to_record",
+        detail={"output": [out]},
+    )
+    ev_wire = TypeAdapter(FlowEvent).dump_python(ev_out, mode="json", fallback=repr)
+    assert '"exception"' not in json.dumps(ev_wire)

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import field
 from typing import Annotated, Any
 
-from pydantic import ConfigDict, Field, with_config
+from pydantic import ConfigDict, Field
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 
 class StreamletError(Exception):
@@ -96,8 +97,9 @@ class LoopExhaustedError(StreamletError):
         super().__init__(message, node_path=node_path)
 
 
-@with_config(ConfigDict(arbitrary_types_allowed=True))
-@dataclass(frozen=True, slots=True)
+@pydantic_dataclass(
+    frozen=True, slots=True, config=ConfigDict(arbitrary_types_allowed=True)
+)
 class ErrorRecord:
     """Immutable error snapshot passed to fallbacks, ``ctx.last_error`` and events.
 

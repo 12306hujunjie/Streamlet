@@ -1010,3 +1010,71 @@ async def test_flat_context_args_in_fallback_and_attempt_parity() -> None:
 
     assert await rt.arun(always_fail.with_fallback(sync_fb)) == (3, 3)
     assert await rt.arun(always_fail.with_fallback(async_fb)) == (3, 3)
+
+
+async def test_max_total_catches_swallowed_cancellation_and_no_dup_history() -> None:
+    rt = Runtime()
+
+    @node(retry=RetryPolicy(max_attempts=3, delay=0.0, max_total=0.04))
+    async def swallow_no_timeout() -> int:
+        try:
+            await anyio.sleep(5.0)
+        except anyio.get_cancelled_exc_class():
+            return 99
+        return 1
+
+    with pytest.raises(RetryExhaustedError) as e1:
+        await rt.arun(swallow_no_timeout)
+    assert isinstance(e1.value.last_exception, NodeTimeoutError)
+    assert e1.value.attempts == 1
+
+    @node(timeout=0.5, retry=RetryPolicy(max_attempts=3, delay=0.0, max_total=0.04))
+    async def swallow_total_lt_timeout() -> int:
+        try:
+            await anyio.sleep(5.0)
+        except anyio.get_cancelled_exc_class():
+            return 99
+        return 1
+
+    with pytest.raises(RetryExhaustedError) as e2:
+        await rt.arun(swallow_total_lt_timeout)
+    assert isinstance(e2.value.last_exception, NodeTimeoutError)
+    assert e2.value.attempts == 1
+
+    @node(retry=RetryPolicy(max_attempts=3, delay=0.0, max_total=0.05))
+    async def fail_then_swallow() -> int:
+        if current_context().attempt == 1:
+            raise ValueError("first-fail")
+        try:
+            await anyio.sleep(5.0)
+        except anyio.get_cancelled_exc_class():
+            return 777
+        return 2
+
+    with pytest.raises(RetryExhaustedError) as e3:
+        await rt.arun(fail_then_swallow)
+    assert e3.value.attempts == 2
+    assert isinstance(e3.value.last_exception, NodeTimeoutError)
+    assert len(e3.value.attempt_errors) == 2
+
+    # M2: max_total expiring during slow node.retrying emit must not duplicate #1
+    class SlowRetryingSink:
+        async def emit(self, event: FlowEvent) -> None:
+            if event.kind == "node.retrying":
+                await anyio.sleep(0.08)
+
+    @node(retry=RetryPolicy(max_attempts=3, delay=0.01, max_total=0.04))
+    async def fail_fast() -> int:
+        raise ValueError("boom")
+
+    with pytest.raises(RetryExhaustedError) as e4:
+        await Runtime(events=[SlowRetryingSink()]).arun(fail_fast)
+    assert e4.value.attempts == 1
+    assert len(e4.value.attempt_errors) == 1
+    assert e4.value.attempt_errors[0].startswith("#1 builtins.ValueError: boom")
+
+    @node(retry=RetryPolicy(max_attempts=2, delay=0.0, max_total=1.0))
+    async def succeeds_within_total() -> int:
+        return 42
+
+    assert await rt.arun(succeeds_within_total) == 42

@@ -29,7 +29,7 @@ uv build                                          # 验证打包（提交前清�
 2. **仅 3 个内置轻量核心依赖**：
    - `anyio>=4.4.0`（结构化并发、原生 `CancelScope(deadline=...)` / `current_effective_deadline()` 超时、同步线程桥）；
    - `immutables>=0.21`（不可变 HAMT `Map`，O(1) 短路冻结）；
-   - `pydantic>=2.11.7,<3`（按参数 `TypeAdapter` + `WeakKeyDictionary` 校验、`@with_config` 冻结 dataclass JSON 往返）。
+   - `pydantic>=2.11.7,<3`（按参数 `TypeAdapter` + `WeakKeyDictionary` 校验、冻结 dataclass JSON 往返）。
    - 已彻底移除 `cloudpickle`。
 3. **20 文件微内核 + 固定叶子流水线**：
    - 叶子执行固定为：`Fallback → 用户 Middlewares → Retry(max_total) → Timeout → Validation → Executor`（全部为 `runtime._Run` 方法）；
@@ -46,7 +46,7 @@ uv build                                          # 验证打包（提交前清�
 
 | 层级 | 模块 | 可见性 / 导出 | 职责 |
 |---|---|---|---|
-| L0 | `exceptions.py` | 公开（9） | 8 个框架异常 + 6 字段 `ErrorRecord`（`@with_config` + `Field(exclude=True)`） |
+| L0 | `exceptions.py` | 公开（9） | 8 个框架异常 + 6 字段 `ErrorRecord`（`pydantic.dataclasses.dataclass` + `Field(exclude=True)`） |
 | L1 | `_helpers.py` | 私有 | 冻结映射、节点路径、标量/标签校验、签名/async/generator/fallback 检查（支持 `partial`）、`attach_note` |
 | L1 | `_concurrency.py` | 私有 | `run_indexed` 并发扇出与 `ExceptionGroup` 拆包 |
 | L2 | `spec.py` | 公开（3） | `RetryPolicy`、`NodeSpec`（含 `validate: bool`、`.ref`）、`resolve_node_ref` |

@@ -1274,3 +1274,20 @@ async def test_node_context_args_in_fallback_and_call_tracker_isolation() -> Non
 
     assert await rt_obs.arun(outer_flaky) == "inner-ok"
     assert observed_attempts == [("inner_flaky", 4), ("outer_flaky", 2)]
+
+
+async def test_fallback_context_attempt_matches_error_record_attempts() -> None:
+    def sync_fb(err: ErrorRecord) -> tuple[int, int]:
+        return current_context().node.attempt, err.attempts
+
+    async def async_fb(err: ErrorRecord) -> tuple[int, int]:
+        await anyio.lowlevel.checkpoint()
+        return current_context().node.attempt, err.attempts
+
+    @node(retry=RetryPolicy(max_attempts=3, delay=0.0))
+    def always_fail() -> int:
+        raise RuntimeError("boom")
+
+    rt = Runtime()
+    assert await rt.arun(always_fail.with_fallback(sync_fb)) == (3, 3)
+    assert await rt.arun(always_fail.with_fallback(async_fb)) == (3, 3)

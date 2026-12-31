@@ -106,7 +106,12 @@ async def _invoke_fallback(
     target = _helpers.unwrap_callable(fallback)
     fb_args: tuple[Any, ...] = (error_record,) if call.spec.fallback_arity == 1 else ()
     # Preserve call._deadline_mono so any outer TimeoutMiddleware still bounds fallback.
-    fallback_call = replace(call, last_error=error_record, timeout=None)
+    fallback_call = replace(
+        call,
+        attempt=error_record.attempts,
+        last_error=error_record,
+        timeout=None,
+    )
     return await _invoke_with_context(
         fallback_call,
         target,

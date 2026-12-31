@@ -412,7 +412,11 @@ def _toggle_validation_middleware(
         )
     if want_validate and not has_validation:
         insert_idx = next(
-            (i for i, mw in enumerate(items) if isinstance(mw, TimeoutMiddleware)),
+            (
+                i
+                for i in range(len(items) - 1, -1, -1)
+                if isinstance(items[i], TimeoutMiddleware)
+            ),
             len(items),
         )
         items.insert(insert_idx, PydanticValidationMiddleware())

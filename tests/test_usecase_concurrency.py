@@ -25,6 +25,7 @@ from streamlet import (
 from streamlet.exceptions import (
     InputValidationError,
     NodeTimeoutError,
+    OutputValidationError,
     RetryExhaustedError,
 )
 from streamlet.executors import LocalExecutor
@@ -681,3 +682,38 @@ async def test_each_concurrency_bounded_by_min_of_node_and_runtime() -> None:
         range(8)
     )
     assert peak == 2
+
+
+async def test_override_validate_with_outer_timeout_keeps_fallback_and_retry() -> None:
+    rt = Runtime(
+        middlewares=default_middlewares(outer=[TimeoutMiddleware()], validate=False)
+    ).override(validate=True)
+    assert isinstance(rt.runner, LocalRunner)
+    assert [type(m) for m in rt.runner.middlewares] == [
+        TimeoutMiddleware,
+        FallbackMiddleware,
+        RetryMiddleware,
+        PydanticValidationMiddleware,
+        TimeoutMiddleware,
+    ]
+
+    @node(fallback=lambda err: f"caught:{err.matches(InputValidationError)}")
+    def strict_in(x: int) -> int:
+        return x
+
+    assert await rt.arun(strict_in, "not-an-int") == "caught:True"
+
+    tries = 0
+
+    @node(
+        retry=RetryPolicy(max_attempts=2, delay=0.0, retry_on=(OutputValidationError,))
+    )
+    def heal_out(x: int) -> int:
+        nonlocal tries
+        tries += 1
+        if tries == 1:
+            return "bad-int"  # type: ignore[return-value]
+        return x * 10
+
+    assert await rt.arun(heal_out, "4") == 40
+    assert tries == 2

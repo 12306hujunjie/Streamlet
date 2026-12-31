@@ -2,11 +2,30 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from pydantic import BaseModel
 
 from streamlet import ErrorRecord, Flow, Runtime, current_context, node
 from streamlet.executors import NodeCall, run_node_callable_sync
 from streamlet.serializers import dumps, loads
+
+if TYPE_CHECKING:
+
+    class OnlyInTypeChecking:
+        marker: int
+
+
+class JobItem(BaseModel):
+    item_id: str
+    value: int
+
+
+class JobResult(BaseModel):
+    item_id: str
+    doubled: int
+    was_model: bool
+    from_state: str
 
 
 def default_fallback_zero() -> int:
@@ -52,6 +71,38 @@ def combine_with_state(x: int) -> int:
 @node(fallback=recover_with_error)
 def fail_with_fallback(x: int) -> int:
     raise ValueError(f"boom:{x}")
+
+
+@node
+async def remote_process_item(item: JobItem, factor: int = 2) -> JobResult:
+    tag = str(await current_context().state.get("worker_tag", "none"))
+    return JobResult(
+        item_id=item.item_id,
+        doubled=item.value * factor,
+        was_model=isinstance(item, JobItem),
+        from_state=tag,
+    )
+
+
+@node
+def remote_process_item_sync(item: JobItem, factor: int = 2) -> JobResult:
+    tag = str(current_context().state.get_sync("worker_tag", "none"))
+    return JobResult(
+        item_id=item.item_id,
+        doubled=item.value * factor,
+        was_model=isinstance(item, JobItem),
+        from_state=tag,
+    )
+
+
+@node
+def partial_fwd_ref_node(
+    item: JobItem,
+    ghost: OnlyInTypeChecking,
+    count: int,
+) -> JobItem:
+    del ghost
+    return JobItem(item_id=item.item_id, value=item.value + count)
 
 
 def build_state_flow() -> Flow[int]:

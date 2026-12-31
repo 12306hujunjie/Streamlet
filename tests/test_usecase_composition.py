@@ -27,10 +27,11 @@ from streamlet import (
 )
 from streamlet.exceptions import (
     InputValidationError,
+    LoopExhaustedError,
     OutputValidationError,
     RoutingError,
 )
-from streamlet.nodes import structure_hash
+from streamlet.nodes import Route, structure_hash
 from streamlet.serializers import dumps, loads
 from tests import _worker_fixtures as wf
 
@@ -713,3 +714,160 @@ def test_compact_flow_repr_all_6_nodes_and_exploding_route_key() -> None:
         Runtime().run(route({"a": _emit_label("A")}), _BadRepr())
     assert err_info.value.node_path == "/$route"
     _ = ErrorRecord.from_exception(ValueError("x"))
+
+
+async def test_route_key_passthrough_async_each_parallel_and_bool_int_isolation() -> (
+    None
+):
+    @node
+    async def fetch_order(order_id: str) -> dict[str, Any]:
+        await anyio.sleep(0.005 if order_id.startswith("VIP") else 0.001)
+        return {"id": order_id, "tier": "vip" if order_id.startswith("VIP") else "std"}
+
+    @node
+    def handle_vip(order: dict[str, Any]) -> str:
+        return f"vip:{order['id']}"
+
+    @node
+    def handle_std(order: dict[str, Any]) -> str:
+        return f"std:{order['id']}"
+
+    order_flow = fetch_order >> route(
+        {"vip": handle_vip, "std": handle_std},
+        key=lambda order: order["tier"],
+    )
+    rt = Runtime()
+    batch = await rt.arun(
+        each(order_flow, concurrency=4), ["VIP-1", "ORD-2", "VIP-3", "ORD-4"]
+    )
+    assert batch == ["vip:VIP-1", "std:ORD-2", "vip:VIP-3", "std:ORD-4"]
+
+    async def async_key(order: dict[str, Any]) -> str:
+        forced = await current_context().state.get("force_tier")
+        return str(forced) if forced else str(order["tier"])
+
+    @node
+    async def seed_force(oid: str) -> str:
+        await current_context().state.set("force_tier", "vip")
+        return oid
+
+    assert (
+        await rt.arun(
+            seed_force
+            >> fetch_order
+            >> route({"vip": handle_vip, "std": handle_std}, key=async_key),
+            "ORD-9",
+        )
+        == "vip:ORD-9"
+    )
+
+    @node
+    def a_plus(x: int) -> int:
+        return x + 1
+
+    @node
+    def b_mul(x: int) -> int:
+        return x * 10
+
+    @node
+    def merge_two(a: int, b: int) -> str:
+        return f"{a}+{b}"
+
+    @node
+    def skip_zero() -> str:
+        return "skipped"
+
+    par_route = parallel(a_plus, b_mul) >> route(
+        {"big": merge_two, "small": skip_zero},
+        key=lambda pair: "big" if pair[1] >= 50 else "small",
+    )
+    assert await rt.arun(par_route, 5) == "6+50"
+    assert await rt.arun(par_route, 2) == "skipped"
+    entry_rt = route({"vip": handle_vip, "skip": skip_zero}, key=lambda d: d["tier"])
+    assert await rt.arun(entry_rt, {"id": "E1", "tier": "vip"}) == "vip:E1"
+    assert await rt.arun(entry_rt, {"id": "E2", "tier": "skip"}) == "skipped"
+
+    bool_only = route({True: _emit_label("T"), False: _emit_label("F")})
+    assert await rt.arun(bool_only, True) == "T"
+    with pytest.raises(RoutingError):
+        await rt.arun(bool_only, 1)
+    mixed: Route[str] = Route(
+        branches=((True, _emit_label("BOOL")), (1, _emit_label("INT")))
+    )
+    assert await rt.arun(mixed, True) == "BOOL" and await rt.arun(mixed, 1) == "INT"
+    assert "key=..." in repr(route({"a": skip_zero}, key=str))
+    assert structure_hash(route({"a": skip_zero}, key=str)) != structure_hash(
+        route({"a": skip_zero})
+    )
+    with pytest.raises(FlowDefinitionError, match="Route key selector"):
+        route({"a": skip_zero}, key="not-callable")  # type: ignore[arg-type]
+
+
+async def test_node_with_options_and_loop_on_exhausted_context() -> None:
+    @node(
+        tags="cpu", retry=2, timeout=5.0, metadata={"tier": "std"}, fallback=lambda: -1
+    )
+    def base_step(x: int) -> int:
+        return x * 2
+
+    assert base_step.with_options() is base_step
+    tuned = base_step.with_options(
+        name="fast_step",
+        tags={"gpu", "fast"},
+        retry=None,
+        timeout=1.5,
+        metadata={"tier": "fast"},
+    )
+    assert tuned.name == "fast_step" and tuned.tags == frozenset({"gpu", "fast"})
+    assert tuned.retry is None and tuned.timeout == 1.5
+    assert tuned.metadata["tier"] == "fast" and tuned.fallback is base_step.fallback
+    assert base_step.with_options(retry=4).retry == RetryPolicy(max_attempts=4)
+    assert dict(base_step.with_options(metadata=None).metadata) == {}
+
+    @node
+    def inc(x: int) -> int:
+        return x + 1
+
+    rt = Runtime()
+    seen_paths: list[str] = []
+
+    async def async_until(v: int) -> bool:
+        ctx = current_context()
+        seen_paths.append(ctx.node.path)
+        target = await ctx.state.get("target", 3)
+        return v >= int(target)
+
+    @node
+    async def seed_target(x: int) -> int:
+        await current_context().state.set("target", 4)
+        return x
+
+    assert (
+        await rt.arun(
+            seed_target
+            >> loop(inc, until=async_until, max_steps=10, on_exhausted="raise"),
+            1,
+        )
+        == 4
+    )
+    assert seen_paths == ["/s1/i0/$loop", "/s1/i1/$loop", "/s1/i2/$loop"]
+
+    exhaust_flow = loop(
+        inc,
+        until=lambda v: v >= 100 and current_context().run_id == "r-ex",
+        max_steps=3,
+        on_exhausted="raise",
+    )
+    assert "on_exhausted='raise'" in repr(exhaust_flow)
+    assert structure_hash(exhaust_flow) != structure_hash(
+        loop(inc, until=lambda v: v >= 100, max_steps=3, on_exhausted="return")
+    )
+    with pytest.raises(LoopExhaustedError, match="max_steps=3") as loop_err:
+        await rt.arun_with(exhaust_flow, args=(0,), run_id="r-ex")
+    assert loop_err.value.max_steps == 3 and loop_err.value.last_value == 3
+    assert loop_err.value.node_path == "/$loop"
+
+    with pytest.raises(FlowDefinitionError, match="requires an 'until' predicate"):
+        loop(inc, max_steps=3, on_exhausted="raise")
+    with pytest.raises(FlowDefinitionError, match="on_exhausted must be"):
+        loop(inc, until=bool, max_steps=3, on_exhausted="skip")  # type: ignore[arg-type]

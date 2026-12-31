@@ -33,6 +33,7 @@ from streamlet import (
     node,
     parallel,
 )
+from streamlet.events import LoggingEventSink
 from streamlet.exceptions import (
     InputValidationError,
     NodeTimeoutError,
@@ -42,7 +43,6 @@ from streamlet.exceptions import (
 )
 from streamlet.plugins import (
     FallbackMiddleware,
-    LoggingMiddleware,
     NextCall,
     NodeCall,
     NodeContext,
@@ -137,7 +137,16 @@ def test_error_record_cause_chain_cycle_guard_and_sub_errors() -> None:
     eg_same = ExcGroup("eg", [ValueError("v1"), ExcGroup("sub", [ValueError("v2")])])
     rec_same = ErrorRecord.from_exception(eg_same)
     assert len(rec_same.sub_errors) == 2
-    assert rec_same.matches(ValueError) and rec_same.cause is not None
+    assert rec_same.matches(ValueError) and rec_same.cause is None
+
+    try:
+        try:
+            raise RuntimeError("root")
+        except RuntimeError as r:
+            raise ExcGroup("eg-cause", [ValueError("v1")]) from r
+    except ExcGroup as eg_caused:
+        rec_caused = ErrorRecord.from_exception(eg_caused)
+        assert rec_caused.cause is not None and rec_caused.cause.matches(RuntimeError)
 
     rec_rt = ErrorRecord.from_exception(
         RoutingError("no branch", node_path="/s1/$route")
@@ -224,7 +233,7 @@ def test_node_fallback_validation_and_arity_variants() -> None:
 
 async def test_node_fallback_retry_timeout_validation_and_partial_failure() -> None:
     @node(
-        retry=RetryPolicy(max_attempts=3, delay_seconds=0.0),
+        retry=RetryPolicy(max_attempts=3, delay=0.0),
         fallback=lambda err: (
             err.attempts,
             err.matches(RetryExhaustedError),
@@ -248,7 +257,7 @@ async def test_node_fallback_retry_timeout_validation_and_partial_failure() -> N
     )
 
     @node(
-        retry=RetryPolicy(max_attempts=4, delay_seconds=0.0, retry_on=(RuntimeError,)),
+        retry=RetryPolicy(max_attempts=4, delay=0.0, retry_on=(RuntimeError,)),
         fallback=lambda err: (err.attempts, err.matches(ValueError)),
     )
     def second_attempt_non_retryable() -> int:
@@ -378,19 +387,15 @@ async def test_node_fallback_non_blocking_state_propagation_and_cancel_safety() 
     assert fb_called is False
 
 
-async def test_fallback_nested_staticmethod_and_partial_wrappers() -> None:
+async def test_fallback_nested_staticmethod_and_partial_rejection() -> None:
     class AsyncCallableObj:
-        async def __call__(self, prefix: str, err: ErrorRecord) -> str:
+        async def __call__(self, err: ErrorRecord) -> str:
             await anyio.lowlevel.checkpoint()
-            return f"{prefix}:{err.node_name}:{err.message}"
+            return f"obj:{err.node_name}:{err.message}"
 
     class GenCallableObj:
         def __call__(self, _err: ErrorRecord) -> Any:
             yield 1
-
-    async def async_prefix(prefix: str, err: ErrorRecord) -> str:
-        await anyio.lowlevel.checkpoint()
-        return f"{prefix}:{err.node_name}:{err.message}"
 
     async def async_plain(err: ErrorRecord) -> str:
         await anyio.lowlevel.checkpoint()
@@ -404,29 +409,16 @@ async def test_fallback_nested_staticmethod_and_partial_wrappers() -> None:
         raise ValueError("oops")
 
     rt = Runtime()
-    assert (
-        await rt.arun(
-            boom.with_fallback(functools.partial(AsyncCallableObj(), "obj"))  # type: ignore[call-overload]
-        )
-        == "obj:boom:oops"
-    )
-    assert (
-        await rt.arun(
-            boom.with_fallback(functools.partial(staticmethod(async_prefix), "sm"))  # type: ignore[call-overload]
-        )
-        == "sm:boom:oops"
-    )
+    assert await rt.arun(boom.with_fallback(AsyncCallableObj())) == "obj:boom:oops"
     assert (
         await rt.arun(
             boom.with_fallback(staticmethod(staticmethod(async_plain)))  # type: ignore[call-overload]
         )
         == "nested:oops"
     )
-    for bad_wrapped in (
-        functools.partial(GenCallableObj()),
-        functools.partial(staticmethod(gen_fn)),
-        staticmethod(staticmethod(gen_fn)),
-    ):
+    with pytest.raises(FlowDefinitionError, match="functools.partial"):
+        boom.with_fallback(functools.partial(async_plain))  # type: ignore[call-overload]
+    for bad_wrapped in (GenCallableObj(), staticmethod(staticmethod(gen_fn))):
         with pytest.raises(FlowDefinitionError, match="generator"):
             boom.with_fallback(bad_wrapped)  # type: ignore[call-overload]
 
@@ -434,9 +426,9 @@ async def test_fallback_nested_staticmethod_and_partial_wrappers() -> None:
 def test_retry_policy_validation_should_retry_and_delay() -> None:
     p = RetryPolicy(
         max_attempts=3,
-        delay_seconds=0.1,
+        delay=0.1,
         backoff_factor=2.0,
-        max_delay_seconds=0.5,
+        max_delay=0.5,
         jitter=0.2,
     )
     assert p.should_retry(ValueError("x")) is True
@@ -489,14 +481,12 @@ def test_retry_policy_validation_should_retry_and_delay() -> None:
 
     assert 0.0 <= p.compute_delay(1) <= 0.5
     assert (
-        RetryPolicy(
-            delay_seconds=1.0, backoff_factor=1e300, max_delay_seconds=5.0
-        ).compute_delay(5)
+        RetryPolicy(delay=1.0, backoff_factor=1e300, max_delay=5.0).compute_delay(5)
         == 5.0
     )
 
-    rp_neg_zero = RetryPolicy(delay_seconds=-0.0, max_delay_seconds=-0.0, jitter=-0.0)
-    assert math.copysign(1.0, rp_neg_zero.delay_seconds) == 1.0
+    rp_neg_zero = RetryPolicy(delay=-0.0, max_delay=-0.0, jitter=-0.0)
+    assert math.copysign(1.0, rp_neg_zero.delay) == 1.0
     assert rp_neg_zero.compute_delay(1) == 0.0
     for bad_attempt in (0, -1, True, 1.5, "1"):
         with pytest.raises((TypeError, ValueError)):
@@ -505,10 +495,10 @@ def test_retry_policy_validation_should_retry_and_delay() -> None:
     for bad_kwargs in (
         {"max_attempts": 0},
         {"max_attempts": True},
-        {"delay_seconds": -0.1},
-        {"delay_seconds": float("nan")},
-        {"delay_seconds": 10**400},
-        {"max_total_seconds": 0.0},
+        {"delay": -0.1},
+        {"delay": float("nan")},
+        {"delay": 10**400},
+        {"max_total": 0.0},
         {"backoff_factor": 0.5},
         {"jitter": 1.5},
         {"retry_on": ()},
@@ -519,7 +509,7 @@ def test_retry_policy_validation_should_retry_and_delay() -> None:
 
 
 async def test_retry_budgets_backoff_and_single_attempt_passthrough() -> None:
-    @node(timeout=0.03, retry=RetryPolicy(max_attempts=2, delay_seconds=0.0))
+    @node(timeout=0.03, retry=RetryPolicy(max_attempts=2, delay=0.0))
     async def slow_async() -> int:
         await asyncio.sleep(1.0)
         return 1
@@ -528,14 +518,14 @@ async def test_retry_budgets_backoff_and_single_attempt_passthrough() -> None:
         await Runtime().arun(slow_async)
     assert isinstance(exc_info.value.__cause__, NodeTimeoutError)
 
-    @node(retry=RetryPolicy(max_attempts=5, delay_seconds=0.05, max_total_seconds=0.02))
+    @node(retry=RetryPolicy(max_attempts=5, delay=0.05, max_total=0.02))
     def slow_backoff() -> int:
         raise RuntimeError("boom")
 
-    with pytest.raises(RetryExhaustedError, match="max_total_seconds"):
+    with pytest.raises(RetryExhaustedError, match="max_total"):
         await Runtime().arun(slow_backoff)
 
-    @node(retry=RetryPolicy(max_attempts=1, delay_seconds=0.0))
+    @node(retry=RetryPolicy(max_attempts=1, delay=0.0))
     def single_attempt_fail() -> int:
         raise ValueError("direct-err")
 
@@ -544,7 +534,7 @@ async def test_retry_budgets_backoff_and_single_attempt_passthrough() -> None:
 
     backoff_tries = 0
 
-    @node(retry=RetryPolicy(max_attempts=2, delay_seconds=0.01))
+    @node(retry=RetryPolicy(max_attempts=2, delay=0.01))
     def recover_after_backoff() -> int:
         nonlocal backoff_tries
         backoff_tries += 1
@@ -569,7 +559,7 @@ async def test_timeout_attribution_business_timeout_and_swallowed_cancel() -> No
             seen_timeouts.append(call.timeout)
             return await call_next(call)
 
-    @node(timeout=10.0, retry=RetryPolicy(max_attempts=3, delay_seconds=0.0))
+    @node(timeout=10.0, retry=RetryPolicy(max_attempts=3, delay=0.0))
     def fail_twice() -> int:
         nonlocal attempts
         attempts += 1
@@ -627,7 +617,7 @@ async def test_native_cancel_event_five_invariants_attempt_sync_and_finally() ->
         async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
             return await call_next(replace(call, cancel_event=external_cancel))
 
-    @node(timeout=0.03, retry=RetryPolicy(max_attempts=2, delay_seconds=0.0))
+    @node(timeout=0.03, retry=RetryPolicy(max_attempts=2, delay=0.0))
     async def timeout_then_succeed() -> str:
         nonlocal attempts
         attempts += 1
@@ -847,18 +837,18 @@ async def test_broken_str_isolation_and_sync_async_exception_context_parity(
         def __str__(self) -> str:
             raise RuntimeError("str exploded")
 
-    @node(retry=RetryPolicy(max_attempts=2, delay_seconds=0.0))
+    @node(retry=RetryPolicy(max_attempts=2, delay=0.0))
     def raise_broken() -> int:
         raise BrokenStrError()
 
-    log_mw = LoggingMiddleware(logger_name="streamlet.broken_str", level=logging.INFO)
-    rt_log = Runtime(middlewares=default_middlewares(before_retry=[log_mw]))
+    log_sink = LoggingEventSink(logger_name="streamlet.broken_str", level=logging.INFO)
+    rt_log = Runtime(events=[log_sink])
     with (
         caplog.at_level(logging.INFO, logger="streamlet.broken_str"),
         pytest.raises(RetryExhaustedError),
     ):
         await rt_log.arun(raise_broken)
-    assert "Node failed:" in caplog.text
+    assert "event=node.failed" in caplog.text
 
     res_err = await rt_log.arun(raise_broken.with_fallback(lambda err: err))
     assert isinstance(res_err, ErrorRecord)
@@ -896,7 +886,7 @@ def test_retry_policy_retry_if_filtering_hashability_and_cloudpickle() -> None:
         RetryPolicy(retry_if="not-callable")  # type: ignore[arg-type]
 
     pred = _UnhashablePredicate()
-    policy = RetryPolicy(max_attempts=3, delay_seconds=0.0, retry_if=pred)
+    policy = RetryPolicy(max_attempts=3, delay=0.0, retry_if=pred)
     assert isinstance(hash(policy), int)
 
     calls: list[int] = []
@@ -942,7 +932,7 @@ def test_retry_policy_retry_if_filtering_hashability_and_cloudpickle() -> None:
     @node(
         retry=RetryPolicy(
             max_attempts=2,
-            delay_seconds=0.0,
+            delay=0.0,
             retry_if=lambda e: isinstance(e, ValueError) and "retry" in str(e),
         )
     )
@@ -964,7 +954,7 @@ def test_last_error_self_healing_isolation_and_context_pickle() -> None:
     @node(
         retry=RetryPolicy(
             max_attempts=3,
-            delay_seconds=0.0,
+            delay=0.0,
             retry_on=(OutputValidationError,),
         )
     )
@@ -1000,7 +990,7 @@ async def test_retry_exhausted_attempt_errors_truncation_and_notes() -> None:
         timeout=0.02,
         retry=RetryPolicy(
             max_attempts=3,
-            delay_seconds=0.0,
+            delay=0.0,
             retry_on=(Exception, OutputValidationError),
         ),
     )
@@ -1021,7 +1011,7 @@ async def test_retry_exhausted_attempt_errors_truncation_and_notes() -> None:
     assert "#2 NodeTimeoutError:" in err.attempt_errors[1]
     assert "#3 OutputValidationError:" in err.attempt_errors[2]
 
-    @node(retry=RetryPolicy(max_attempts=12, delay_seconds=0.0))
+    @node(retry=RetryPolicy(max_attempts=12, delay=0.0))
     def fail_twelve() -> int:
         raise RuntimeError(f"fail-{current_context().node.attempt}")
 
@@ -1033,7 +1023,7 @@ async def test_retry_exhausted_attempt_errors_truncation_and_notes() -> None:
         assert "... (2 more attempt(s) omitted)" in notes12
 
     @node(
-        retry=RetryPolicy(max_attempts=5, delay_seconds=0.05, max_total_seconds=0.02),
+        retry=RetryPolicy(max_attempts=5, delay=0.05, max_total=0.02),
     )
     def budget_exhaust() -> int:
         raise RuntimeError("transient-outage")
@@ -1113,9 +1103,7 @@ async def test_non_mutating_error_attribution_frozen_exceptions_and_zero_gc_leak
 
 
 def test_retry_notes_and_non_exception_tuple_attribute() -> None:
-    @node(
-        retry=RetryPolicy(max_attempts=3, delay_seconds=0.0, retry_on=(RuntimeError,))
-    )
+    @node(retry=RetryPolicy(max_attempts=3, delay=0.0, retry_on=(RuntimeError,)))
     def non_retryable_on_second() -> int:
         if current_context().node.attempt == 1:
             raise RuntimeError("transient-1")
@@ -1172,3 +1160,117 @@ async def test_timeout_middleware_rejects_preset_cancel_event() -> None:
     for rt in stacks:
         assert await rt.arun(guarded_node, 21) == 42
     assert calls == 2
+
+
+async def test_retry_max_total_narrows_attempt_timeout_and_outer_fallback_budget() -> (
+    None
+):
+    rt = Runtime()
+    attempt_budgets: list[tuple[int, float | None]] = []
+
+    @node(
+        timeout=10.0,
+        retry=RetryPolicy(max_attempts=5, delay=0.0, max_total=0.12),
+    )
+    async def slow_then_hang() -> str:
+        ctx = current_context()
+        attempt_budgets.append((ctx.node.attempt, ctx.node.remaining_timeout()))
+        if ctx.node.attempt == 1:
+            await anyio.sleep(0.08)
+            raise ConnectionError("fail after 80ms")
+        await anyio.sleep(5.0)
+        return "never"
+
+    t0 = time.monotonic()
+    with pytest.raises(RetryExhaustedError) as exc_info:
+        await rt.arun(slow_then_hang)
+    assert (time.monotonic() - t0) < 0.45
+    assert isinstance(exc_info.value.last_exception, NodeTimeoutError)
+    assert len(attempt_budgets) == 2
+    assert attempt_budgets[1][1] is not None and attempt_budgets[1][1] < 0.08
+
+    @node(retry=RetryPolicy(max_attempts=3, delay=0.0, max_total=0.06))
+    async def hang_only_total() -> str:
+        await anyio.sleep(5.0)
+        return "never"
+
+    t1 = time.monotonic()
+    with pytest.raises(RetryExhaustedError):
+        await rt.arun(hang_only_total)
+    assert (time.monotonic() - t1) < 0.35
+
+    def fb_read_rem(err: ErrorRecord) -> float | None:
+        del err
+        return current_context().node.remaining_timeout()
+
+    @node(timeout=2.0, fallback=fb_read_rem)
+    def instant_fail() -> float | None:
+        raise ValueError("fail")
+
+    rt_outer = Runtime(middlewares=default_middlewares(outer=[TimeoutMiddleware()]))
+    rem_in_fb = await rt_outer.arun(instant_fail)
+    assert rem_in_fb is not None and 0.0 < rem_in_fb <= 2.0
+
+
+async def test_node_context_args_in_fallback_and_call_tracker_isolation() -> None:
+    def claude_fb(err: ErrorRecord) -> str:
+        nc = current_context().node
+        return (
+            f"fb[{nc.name}]:arg={nc.args[0]}:temp={nc.kwargs.get('temperature')}:"
+            f"err={err.type_name.split('.')[-1]}"
+        )
+
+    @node(name="gpt4", fallback=claude_fb)
+    async def call_gpt4(prompt: int, *, temperature: float = 0.7) -> str:
+        await anyio.sleep(0.005 if prompt == 1 else 0.001)
+        raise ConnectionError(f"down:{prompt}:{temperature}")
+
+    rt = Runtime()
+    assert (
+        await rt.arun(call_gpt4, "not-int", temperature=0.2)
+        == "fb[gpt4]:arg=not-int:temp=0.2:err=InputValidationError"
+    )
+    out_a, out_b = await rt.arun(
+        parallel(
+            call_gpt4.with_name("gpt4_a"),
+            call_gpt4.with_name("gpt4_b"),
+        ),
+        1,
+        temperature=0.9,
+    )
+    assert out_a == "fb[gpt4_a]:arg=1:temp=0.9:err=ConnectionError"
+    assert out_b == "fb[gpt4_b]:arg=1:temp=0.9:err=ConnectionError"
+
+    observed_attempts: list[tuple[str, int]] = []
+
+    async def observe_latest(call: NodeCall, call_next: NextCall) -> Any:
+        try:
+            res = await call_next(call)
+            observed_attempts.append((call.spec.name, call.latest_attempt))
+            return res
+        except Exception:
+            observed_attempts.append((call.spec.name, call.latest_attempt))
+            raise
+
+    rt_obs = Runtime(middlewares=default_middlewares(before_retry=[observe_latest]))
+    inner_tries = 0
+    outer_tries = 0
+
+    @node(retry=RetryPolicy(max_attempts=5, delay=0.0))
+    async def inner_flaky() -> str:
+        nonlocal inner_tries
+        inner_tries += 1
+        if inner_tries < 4:
+            raise RuntimeError("inner")
+        return "inner-ok"
+
+    @node(retry=RetryPolicy(max_attempts=3, delay=0.0))
+    async def outer_flaky() -> str:
+        nonlocal outer_tries
+        outer_tries += 1
+        if outer_tries == 1:
+            raise RuntimeError("outer")
+        return await rt_obs.arun(inner_flaky)
+
+    assert await rt_obs.arun(outer_flaky) == "inner-ok"
+    assert observed_attempts == [("inner_flaky", 4), ("outer_flaky", 2)]

@@ -30,6 +30,7 @@ from streamlet import (
     node,
     parallel,
 )
+from streamlet.events import LoggingEventSink
 from streamlet.exceptions import (
     InputValidationError,
     NodeTimeoutError,
@@ -46,7 +47,6 @@ from streamlet.executors import (
 from streamlet.nodes import structure_hash
 from streamlet.plugins import (
     FallbackMiddleware,
-    LoggingMiddleware,
     NextCall,
     PydanticValidationMiddleware,
     RetryMiddleware,
@@ -156,19 +156,18 @@ async def test_middleware_onion_order_and_empty_stack_takeover(
 
     trace: list[str] = []
 
-    class TraceMW:
-        def __init__(self, label: str) -> None:
-            self.label = label
-
-        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
-            trace.append(f"in:{self.label}:{call.attempt}")
+    def _trace_mw(label: str) -> Any:
+        async def _mw(call: NodeCall, call_next: NextCall) -> Any:
+            trace.append(f"in:{label}:{call.attempt}")
             res = await call_next(call)
-            trace.append(f"out:{self.label}:{call.attempt}")
+            trace.append(f"out:{label}:{call.attempt}")
             return res
+
+        return _mw
 
     calls = 0
 
-    @node(retry=RetryPolicy(max_attempts=2, delay_seconds=0.0))
+    @node(retry=RetryPolicy(max_attempts=2, delay=0.0))
     def flaky() -> str:
         nonlocal calls
         calls += 1
@@ -178,63 +177,58 @@ async def test_middleware_onion_order_and_empty_stack_takeover(
 
     rt = Runtime(
         middlewares=default_middlewares(
-            before_retry=[TraceMW("outer")], per_attempt=[TraceMW("attempt")]
+            outer=[_trace_mw("outermost")],
+            before_retry=[_trace_mw("before_retry")],
+            per_attempt=[_trace_mw("attempt")],
         )
     )
     assert await rt.arun(flaky) == "ok"
     assert trace == [
-        "in:outer:1",
+        "in:outermost:1",
+        "in:before_retry:1",
         "in:attempt:1",
         "in:attempt:2",
         "out:attempt:2",
-        "out:outer:1",
+        "out:before_retry:1",
+        "out:outermost:1",
     ]
-
     calls = 0
     with pytest.raises(RuntimeError, match="once"):
         await Runtime(middlewares=()).arun(flaky)
 
     attempt_events: list[str] = []
 
-    class AttemptObserverMW:
-        async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
-            try:
-                res = await call_next(call)
-            except Exception as exc:
-                attempt_events.append(f"err:{call.attempt}:{type(exc).__name__}")
-                raise
-            attempt_events.append(f"ok:{call.attempt}")
-            return res
+    async def observe_attempt(call: NodeCall, call_next: NextCall) -> Any:
+        try:
+            res = await call_next(call)
+        except Exception as exc:
+            attempt_events.append(f"err:{call.attempt}:{type(exc).__name__}")
+            raise
+        attempt_events.append(f"ok:{call.attempt}")
+        return res
 
     out_tries = 0
 
     @node(
-        retry=RetryPolicy(
-            max_attempts=3, delay_seconds=0.0, retry_on=(OutputValidationError,)
-        )
+        retry=RetryPolicy(max_attempts=3, delay=0.0, retry_on=(OutputValidationError,))
     )
     def heal_output(x: int) -> int:
         nonlocal out_tries
         out_tries += 1
-        if out_tries == 1:
-            return "bad-int"  # type: ignore[return-value]
-        return x * 2
+        return "bad-int" if out_tries == 1 else x * 2  # type: ignore[return-value]
 
-    log_mw = LoggingMiddleware(logger_name="streamlet.plugins_test", level=logging.INFO)
     obs_rt = Runtime(
-        middlewares=default_middlewares(per_attempt=[log_mw, AttemptObserverMW()])
+        middlewares=default_middlewares(per_attempt=[observe_attempt]),
+        events=[LoggingEventSink(logger_name="streamlet.plugins_test")],
     )
     with caplog.at_level(logging.INFO, logger="streamlet.plugins_test"):
         assert await obs_rt.arun(heal_output, "5") == 10
     assert attempt_events == ["err:1:OutputValidationError", "ok:2"]
-    assert "OutputValidationError" in caplog.text and "Node finished:" in caplog.text
-
-    caplog.clear()
+    assert (
+        "OutputValidationError" in caplog.text and "event=node.succeeded" in caplog.text
+    )
     attempt_events.clear()
-    with (
-        caplog.at_level(logging.INFO, logger="streamlet.plugins_test"),
-        pytest.raises(InputValidationError),
-    ):
+    with pytest.raises(InputValidationError):
         await obs_rt.arun(heal_output, "not-an-int")
     assert attempt_events == ["err:1:InputValidationError"]
 
@@ -245,7 +239,9 @@ async def test_logging_middleware_lifecycle_contextvars_and_callable_helpers(
     span_var: contextvars.ContextVar[str] = contextvars.ContextVar("span", default="")
     seen_spans: list[str] = []
     seen_remaining_timeouts: list[Any] = []
-    log_mw = LoggingMiddleware(logger_name="streamlet.plugins_life", level=logging.INFO)
+    log_sink = LoggingEventSink(
+        logger_name="streamlet.plugins_life", level=logging.INFO
+    )
 
     class SpanAndTimeoutMW:
         async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
@@ -279,7 +275,8 @@ async def test_logging_middleware_lifecycle_contextvars_and_callable_helpers(
         raise ValueError("sibling-boom")
 
     rt_log = Runtime(
-        middlewares=default_middlewares(before_retry=[log_mw, SpanAndTimeoutMW()])
+        middlewares=default_middlewares(before_retry=[SpanAndTimeoutMW()]),
+        events=[log_sink],
     )
     with caplog.at_level(logging.INFO, logger="streamlet.plugins_life"):
         assert await rt_log.arun(ok_step, 5) == 6
@@ -292,10 +289,10 @@ async def test_logging_middleware_lifecycle_contextvars_and_callable_helpers(
     assert isinstance(seen_remaining_timeouts[0], float)
     assert 0.0 < seen_remaining_timeouts[0] <= 5.0
     for marker in (
-        "Node started:",
-        "Node finished:",
-        "Node failed:",
-        "Node cancelled:",
+        "event=node.started",
+        "event=node.succeeded",
+        "event=node.failed",
+        "event=node.cancelled",
     ):
         assert marker in caplog.text
 
@@ -426,7 +423,7 @@ async def test_tier1_flow_runner_composition_tracing_and_isolation_guards() -> N
 
     inner_lr = LocalRunner(concurrency=2, middlewares=default_middlewares())
     wrapped = TracingFlowRunner(inner_lr)
-    rt = Runtime(runner=wrapped)
+    rt = Runtime.from_runner(wrapped)
     assert rt.store is None
 
     assert await rt.arun(add_offset, "5") == 105
@@ -448,8 +445,6 @@ async def test_tier1_flow_runner_composition_tracing_and_isolation_guards() -> N
         == 105
     )
 
-    with pytest.raises(FlowDefinitionError, match="Cannot combine custom FlowRunner"):
-        Runtime(runner=wrapped, concurrency=2)
     with pytest.raises(
         FlowDefinitionError, match="Cannot override LocalRunner options"
     ):
@@ -556,9 +551,12 @@ class _MockExecutor:
         mock_fn = self._mocks.get(call.node_path) or self._mocks.get(call.spec.name)
         if mock_fn is None:
             return await self._inner.execute(call)
-        mock_spec = replace(
-            call.spec, fn=mock_fn, is_async=inspect.iscoroutinefunction(mock_fn)
+        is_async = inspect.iscoroutinefunction(mock_fn) or (
+            not inspect.isroutine(mock_fn)
+            and not isinstance(mock_fn, type)
+            and inspect.iscoroutinefunction(type(mock_fn).__call__)
         )
+        mock_spec = replace(call.spec, fn=mock_fn, is_async=is_async)
         return await self._local.execute(replace(call, spec=mock_spec))
 
 
@@ -587,9 +585,7 @@ async def test_mock_executor_recipe_preserves_validation_retry_timeout_and_tags(
     @node(
         tags="gpu",
         timeout=0.05,
-        retry=RetryPolicy(
-            max_attempts=3, delay_seconds=0.0, retry_on=(ConnectionError,)
-        ),
+        retry=RetryPolicy(max_attempts=3, delay=0.0, retry_on=(ConnectionError,)),
     )
     def call_llm(prompt: str) -> _AnswerModel:
         real_sdk_calls.append(prompt)
@@ -630,6 +626,14 @@ async def test_mock_executor_recipe_preserves_validation_retry_timeout_and_tags(
     with pytest.raises(NodeTimeoutError) as to_err:
         await rt_slow.arun(pipeline, "hi")
     assert to_err.value.node_name == "call_llm"
+
+    class AsyncCallableMock:
+        async def __call__(self, prompt: str) -> dict[str, Any]:
+            await anyio.lowlevel.checkpoint()
+            return {"answer": f"obj:{prompt}", "score": 7}
+
+    rt_async_obj = _with_mocks(prod_rt, {call_llm: AsyncCallableMock()})
+    assert await rt_async_obj.arun(pipeline, "hi") == "obj:hi:7"
 
 
 async def test_wildcard_tag_routing_and_remote_worker_primitives() -> None:

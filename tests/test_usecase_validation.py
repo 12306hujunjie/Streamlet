@@ -31,6 +31,7 @@ from streamlet.plugins.validation import (
 from streamlet.plugins.validation import _get_validator as get_type_adapter
 from streamlet.runtime import default_middlewares
 from streamlet.serializers import dumps, loads
+from tests import _worker_fixtures as wf
 from tests.conftest import ItemModel, ScoreModel
 
 
@@ -134,9 +135,7 @@ def test_default_self_healing_output_retry_and_hard_input_error() -> None:
     attempts = 0
 
     @node(
-        retry=RetryPolicy(
-            max_attempts=3, delay_seconds=0.0, retry_on=(OutputValidationError,)
-        )
+        retry=RetryPolicy(max_attempts=3, delay=0.0, retry_on=(OutputValidationError,))
     )
     def flaky_llm(x: int) -> ScoreModel:
         nonlocal attempts
@@ -151,7 +150,7 @@ def test_default_self_healing_output_retry_and_hard_input_error() -> None:
 
     in_calls = 0
 
-    @node(retry=RetryPolicy(max_attempts=3, delay_seconds=0.0, retry_on=(Exception,)))
+    @node(retry=RetryPolicy(max_attempts=3, delay=0.0, retry_on=(Exception,)))
     def strict_in(x: int) -> int:
         nonlocal in_calls
         in_calls += 1
@@ -209,8 +208,11 @@ def test_pep563_local_class_graceful_degradation_and_non_pep563_native() -> None
         return use_local
 
     rt = Runtime()
-    # Under PEP 563, local class NameError degrades gracefully to passthrough
-    assert rt.run(build_local_pep563(), "raw-payload", "3") == ("raw-payload", "3")
+    # Under PEP 563, per-parameter fallback skips broken LocalPayload while
+    # STILL validating resolvable parameters like `scale: int`!
+    assert rt.run(build_local_pep563(), "raw-payload", "3") == ("raw-payload", 3)
+    with pytest.raises(InputValidationError, match="scale"):
+        rt.run(build_local_pep563(), "raw-payload", "not-an-int")
 
     # Without PEP 563, factory-local BaseModel validates and coerces natively
     ns: dict[str, Any] = {}
@@ -406,3 +408,30 @@ def test_custom_field_structs_and_typing_self_graceful_handling() -> None:
     widget = rt.run(node(_SelfWidget.from_value), "7")
     assert isinstance(widget, _SelfWidget) and widget.value == 7
     assert rt.run(node(widget.merge), _SelfWidget(3)) == _SelfWidget(10)
+
+
+def test_per_parameter_type_checking_forward_ref_degradation() -> None:
+    clear_validation_cache()
+    rt = Runtime()
+    out = rt.run(
+        wf.partial_fwd_ref_node,
+        {"item_id": "X1", "value": "10"},
+        object(),
+        "5",
+    )
+    assert isinstance(out, wf.JobItem) and out.value == 15
+
+    with pytest.raises(InputValidationError, match="count"):
+        rt.run(
+            wf.partial_fwd_ref_node,
+            {"item_id": "X1", "value": 10},
+            object(),
+            "not-an-int",
+        )
+    with pytest.raises(InputValidationError, match="item"):
+        rt.run(
+            wf.partial_fwd_ref_node,
+            {"item_id": "X1", "value": "bad"},
+            object(),
+            5,
+        )

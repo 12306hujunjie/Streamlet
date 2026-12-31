@@ -92,10 +92,14 @@ jobs:
             "streamlet.storage",
             "streamlet.storage.protocol",
             "streamlet.storage.memory",
+            "streamlet.events",
+            "streamlet.events.protocol",
+            "streamlet.events.memory",
+            "streamlet.events.tracker",
+            "streamlet.events.logging",
             "streamlet.nodes",
             "streamlet.nodes.base",
             "streamlet.nodes.node",
-            "streamlet.nodes.sequence",
             "streamlet.nodes.parallel",
             "streamlet.nodes.each",
             "streamlet.nodes.route",
@@ -111,8 +115,6 @@ jobs:
             "streamlet.plugins.validation",
             "streamlet.plugins.timeout",
             "streamlet.plugins.retry",
-            "streamlet.plugins.logging",
-            "streamlet.plugins.tracker",
             "streamlet.plugins.checkpoint",
             "streamlet.runners",
             "streamlet.runners.protocol",
@@ -120,6 +122,7 @@ jobs:
             "streamlet.runtime",
         ):
             __import__(mod)
+        import streamlet.events as _events
         import streamlet.exceptions as _exceptions
         import streamlet.executors as _executors
         import streamlet.nodes as _nodes
@@ -128,18 +131,19 @@ jobs:
         import streamlet.serializers as _serializers
         import streamlet.storage as _storage
         from streamlet.runtime import default_middlewares
-        assert len(_exceptions.__all__) == 8
+        assert len(_exceptions.__all__) == 9
         assert len(_nodes.__all__) == 19
         assert len(_nodes.NODE_TYPES) == 6
         assert len(_serializers.__all__) == 5
+        assert len(_events.__all__) == 11
         assert len(_executors.__all__) == 6
         assert len(_storage.__all__) == 2
-        assert len(_plugins.__all__) == 19
+        assert len(_plugins.__all__) == 15
         assert len(_runners.__all__) == 2
         mws = default_middlewares()
         assert isinstance(mws[0], FallbackMiddleware)
         assert not any(
-            isinstance(mw, (_plugins.RunTrackerMiddleware, _plugins.CheckpointMiddleware))
+            isinstance(mw, _plugins.CheckpointMiddleware)
             for mw in mws
         )
 
@@ -152,7 +156,7 @@ jobs:
         @node(
             retry=RetryPolicy(
                 max_attempts=2,
-                delay_seconds=0.0,
+                delay=0.0,
                 retry_on=(OutputValidationError,),
             )
         )
@@ -171,24 +175,19 @@ jobs:
             return s.value
 
         @node
-        def tag_label(n: int) -> str:
-            return "high" if n >= 5 else "low"
+        def fmt_high(n: int) -> str:
+            return f"H:{n}"
 
         @node
-        def fmt_high() -> str:
-            score = current_context().state.get_sync("score")
-            return f"H:{score}"
-
-        @node
-        def fmt_low() -> str:
-            score = current_context().state.get_sync("score")
-            return f"L:{score}"
+        def fmt_low(n: int) -> str:
+            return f"L:{n}"
 
         def recover_err(err: ErrorRecord) -> str:
             return f"{err.type_name}:{err.attempts}"
 
-        routed = score_it.with_name("score") >> extract >> tag_label >> route(
+        routed = score_it.with_name("score") >> extract >> route(
             {"high": fmt_high},
+            key=lambda n: "high" if n >= 5 else "low",
             default=fmt_low,
         )
         flow = parallel(routed, each(node(lambda v: int(v) * 2, name="smoke_dbl")))
@@ -196,9 +195,12 @@ jobs:
         restored = loads(dumps(flow))
         assert _nodes.structure_hash(restored) == h1
 
-        rt = Runtime(concurrency=2).override(concurrency=4)
+        bus = _events.MemoryEventBus()
+        tracker = _events.RunTracker()
+        rt = Runtime(concurrency=2, events=[bus, tracker]).override(concurrency=4)
         assert rt.run_with(routed, args=("4",), run_id="smoke-1") == "H:5"
         assert attempts == 2
+        assert any(ev.kind == "route.decided" for ev in bus.get_events("smoke-1"))
         assert rt.run(each(node(lambda v: int(v) * 2, name="smoke_dbl2")), [2, 3]) == [4, 6]
         assert rt.run(loop(node(lambda n: n + 1, name="smoke_inc"), max_steps=3), 1) == 4
 

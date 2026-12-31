@@ -16,6 +16,8 @@ import types
 from enum import Enum
 from typing import Any
 
+import anyio
+import anyio.to_thread
 import pytest
 
 from streamlet import (
@@ -29,10 +31,16 @@ from streamlet import (
     node,
     parallel,
 )
-from streamlet.exceptions import NodeTimeoutError, RetryExhaustedError
+from streamlet.exceptions import (
+    LoopExhaustedError,
+    NodeTimeoutError,
+    RetryExhaustedError,
+)
+from streamlet.executors import run_node_callable, run_node_callable_sync
 from streamlet.nodes import Route, structure_hash
 from streamlet.plugins import FlowContext, NodeCall, NodeContext
-from streamlet.serializers import dumps, loads
+from streamlet.serializers import JsonSerializer, dumps, loads
+from streamlet.storage import MemoryStore
 from tests import _worker_fixtures as wf
 
 
@@ -45,6 +53,7 @@ from tests import _worker_fixtures as wf
         OutputValidationError("out"),
         RoutingError("miss", node_path="/s1/$route"),
         NodeTimeoutError("nt", timeout=2.5, node_name="n3"),
+        LoopExhaustedError("loop", max_steps=5, last_value=42, node_path="/$loop"),
         RetryExhaustedError(
             "exhausted",
             attempts=3,
@@ -339,9 +348,10 @@ def test_structure_hash_sensitivity_and_metadata_invariance() -> None:
     assert structure_hash(node(_base, name="n1", metadata={"k": 1})) == structure_hash(
         f1
     )
-    assert structure_hash(node(_base, name="n1", tags="gpu")) != structure_hash(f1)
-    assert structure_hash(node(_base, name="n1", timeout=5.0)) != structure_hash(f1)
-    assert structure_hash(node(_base, name="n1", retry=3)) != structure_hash(f1)
+    # Operational tuning params (tags, timeout, retry) do NOT invalidate structure hash
+    assert structure_hash(node(_base, name="n1", tags="gpu")) == structure_hash(f1)
+    assert structure_hash(node(_base, name="n1", timeout=5.0)) == structure_hash(f1)
+    assert structure_hash(node(_base, name="n1", retry=3)) == structure_hash(f1)
     assert structure_hash(parallel(parallel(s_a), s_b)) != structure_hash(
         parallel(parallel(s_a, s_b))
     )
@@ -430,3 +440,70 @@ def test_resolve_node_ref_and_node_spec_ref_property() -> None:
         spec_resolve("", "double_value")
     with pytest.raises(FlowDefinitionError):
         spec_resolve("tests._worker_fixtures", "  ")
+
+
+async def test_node_call_json_roundtrip_remote_worker_and_json_default() -> None:
+    store = MemoryStore()
+    await store.set("state:job-json-1", "worker_tag", "gpu-node-7")
+    js = JsonSerializer(
+        default=lambda obj: (
+            obj.model_dump(mode="json") if hasattr(obj, "model_dump") else str(obj)
+        )
+    )
+
+    coord_call = NodeCall(
+        run_id="job-json-1",
+        flow_name="remote_pipeline",
+        node_path="/s0/@remote_process_item",
+        spec=wf.remote_process_item.spec,
+        args=(wf.JobItem(item_id="SKU-9", value=21),),
+        kwargs={"factor": 3},
+        attempt=2,
+        timeout=5.0,
+        metadata={"tenant": "acme"},
+        structure_hash="abc123",
+        last_error=ErrorRecord.from_exception(ConnectionError("prev")),
+    )
+    wire = js.dumps(coord_call.to_dict())
+    worker_cancel = threading.Event()
+    worker_call = NodeCall.from_dict(
+        js.loads(wire), store=store, cancel_event=worker_cancel
+    )
+    assert isinstance(worker_call.args[0], dict)
+    assert worker_call.last_error is not None and worker_call.attempt == 2
+    out = await run_node_callable(worker_call, validate=True)
+    assert isinstance(out, wf.JobResult)
+    assert (
+        out.was_model is True and out.doubled == 63 and out.from_state == "gpu-node-7"
+    )
+
+    encoded_out = js.loads(js.dumps(out))
+    assert encoded_out["item_id"] == "SKU-9" and encoded_out["doubled"] == 63
+
+    # Sync worker path with validate=True
+    sync_wire = js.dumps(
+        NodeCall(
+            run_id="job-json-1",
+            flow_name="remote_pipeline",
+            node_path="/s0/@remote_process_item_sync",
+            spec=wf.remote_process_item_sync.spec,
+            args=(wf.JobItem(item_id="SKU-2", value=10),),
+        ).to_dict()
+    )
+    sync_call = NodeCall.from_dict(js.loads(sync_wire), store=store)
+    sync_out = await anyio.to_thread.run_sync(
+        lambda: run_node_callable_sync(sync_call, validate=True)
+    )
+    assert isinstance(sync_out, wf.JobResult) and sync_out.was_model is True
+    assert sync_out.doubled == 20 and sync_out.from_state == "gpu-node-7"
+
+    # Boundary guards
+    local_node = node(lambda x: x)
+    with pytest.raises(ValueError, match="spec.ref is None"):
+        NodeCall("r", "f", "/@lam", local_node.spec, args=(1,)).to_dict()
+    with pytest.raises(TypeError, match="Mapping"):
+        NodeCall.from_dict("bad")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="StateStore"):
+        NodeCall.from_dict(coord_call.to_dict(), store="bad")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="default must be callable"):
+        JsonSerializer(default="bad")  # type: ignore[arg-type]

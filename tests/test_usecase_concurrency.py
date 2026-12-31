@@ -186,7 +186,8 @@ async def test_parallel_exception_group_partial_fallback_and_single_cause() -> N
     rec = ErrorRecord.from_exception(raw_grp.value)
     assert "ValueError: branch-a" in rec.message
     assert "ValueError: branch-b" in rec.message
-    assert rec.cause is not None and rec.cause.matches(ValueError)
+    assert rec.cause is None
+    assert len(rec.sub_errors) == 2 and rec.matches(ValueError)
 
     res_partial = await parallel(
         ok_branch,
@@ -235,7 +236,7 @@ async def test_parallel_wiring_errors_fatal_base_and_unexpected_cancel() -> None
 
     user_attempts = 0
 
-    @node(retry=RetryPolicy(max_attempts=3, delay_seconds=0.0), fallback=lambda: -1)
+    @node(retry=RetryPolicy(max_attempts=3, delay=0.0), fallback=lambda: -1)
     async def user_group_wiring() -> int:
         nonlocal user_attempts
         user_attempts += 1
@@ -278,7 +279,7 @@ async def test_parallel_timeout_retry_chaos_no_silent_none() -> None:
         @node(
             name=f"jittery_{val}",
             timeout=0.003,
-            retry=RetryPolicy(max_attempts=3, delay_seconds=0.001),
+            retry=RetryPolicy(max_attempts=3, delay=0.001),
         )
         async def _jittery() -> int:
             delay = 0.0045 if (val % 3 == 0) else 0.001
@@ -374,9 +375,9 @@ async def test_runtime_immutability_lifo_context_and_serialization() -> None:
     assert rt1.override(concurrency=None).runner.concurrency is None
 
     with pytest.raises(AttributeError):
-        rt1.foo = 1  # type: ignore[attr-defined]
+        rt1._runner = LocalRunner()  # type: ignore[misc]
     with pytest.raises(AttributeError):
-        del rt1.runner  # type: ignore[misc]
+        del rt1._runner  # type: ignore[misc]
 
     rt_a = Runtime()
     rt_b = Runtime()
@@ -445,23 +446,35 @@ def test_runtime_override_and_default_middlewares_composition() -> None:
     assert derived.runner.default_executor is not default_exec
     assert derived.runner.executors == (custom_exec,)
     assert [type(m) for m in derived.runner.middlewares] == [
-        MetricsMW,
         FallbackMiddleware,
+        MetricsMW,
         RetryMiddleware,
         MetricsMW,
         PydanticValidationMiddleware,
         TimeoutMiddleware,
     ]
-    no_val = derived.override(middlewares=default_middlewares(validate=False))
+    no_val = derived.override(validate=False)
     assert isinstance(no_val.runner, LocalRunner)
     assert [type(m) for m in no_val.runner.middlewares] == [
         FallbackMiddleware,
+        MetricsMW,
         RetryMiddleware,
+        MetricsMW,
+        TimeoutMiddleware,
+    ]
+    re_val = no_val.override(validate=True)
+    assert isinstance(re_val.runner, LocalRunner)
+    assert [type(m) for m in re_val.runner.middlewares] == [
+        FallbackMiddleware,
+        MetricsMW,
+        RetryMiddleware,
+        MetricsMW,
+        PydanticValidationMiddleware,
         TimeoutMiddleware,
     ]
 
     new_runner = LocalRunner()
-    assert rt1.override(runner=new_runner).runner is new_runner
+    assert Runtime.from_runner(new_runner).runner is new_runner
 
 
 async def test_runtime_and_local_runner_argument_validation() -> None:
@@ -476,12 +489,14 @@ async def test_runtime_and_local_runner_argument_validation() -> None:
             return call
 
     rt1 = Runtime()
-    with pytest.raises(TypeError):
-        Runtime(runner="not-a-runner")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="runner must implement FlowRunner"):
+        Runtime.from_runner("not-a-runner")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="StateStore"):
         Runtime(store="not-a-store")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="StateStore"):
         LocalRunner(store="not-a-store")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="EventSink"):
+        LocalRunner(event_sink="not-a-sink")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match=">= 1 tag"):
         Runtime(executors=[LocalExecutor()])
     with pytest.raises(TypeError, match="frozenset"):
@@ -492,16 +507,12 @@ async def test_runtime_and_local_runner_argument_validation() -> None:
         await rt1.arun(123)  # type: ignore[arg-type]
     with pytest.raises(FlowDefinitionError, match="Cannot specify both middlewares"):
         Runtime(middlewares=(), validate=False)
-    with pytest.raises(FlowDefinitionError, match="Cannot combine custom FlowRunner"):
-        Runtime(runner=LocalRunner(), validate=True)
-    with pytest.raises(FlowDefinitionError, match="Cannot combine custom FlowRunner"):
-        Runtime(runner=LocalRunner(), store=MemoryStore())
-    with pytest.raises(FlowDefinitionError, match="Cannot combine runner"):
-        rt1.override(runner=LocalRunner(), strict_tags=True)
-    with pytest.raises(TypeError, match="runner must implement FlowRunner"):
-        rt1.override(runner=None)  # type: ignore[call-overload]
-    with pytest.raises(FlowDefinitionError, match="Cannot combine runner"):
-        rt1.override(runner=None, concurrency=2)  # type: ignore[call-overload]
+    with pytest.raises(FlowDefinitionError, match="Cannot specify both middlewares"):
+        rt1.override(middlewares=(), validate=False)
+    with pytest.raises(TypeError, match="events must be"):
+        Runtime(events="bad")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="EventSink"):
+        Runtime(events=["bad"])  # type: ignore[list-item]
 
     for bad_map in ([1, 2], [], 123):
         with pytest.raises(TypeError, match="Expected a Mapping"):
@@ -650,3 +661,23 @@ async def test_each_worker_pool_fail_fast_group_and_atomic_generator() -> None:
     with pytest.raises(InputValidationError) as int_err:
         await rt.arun(each(touch), 123)
     assert int_err.value.node_path == "/"
+
+
+async def test_each_concurrency_bounded_by_min_of_node_and_runtime() -> None:
+    active = 0
+    peak = 0
+
+    @node
+    async def work(x: int) -> int:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await anyio.sleep(0.01)
+        active -= 1
+        return x
+
+    rt_cap2 = Runtime(concurrency=2)
+    assert await rt_cap2.arun(each(work, concurrency=8), list(range(8))) == list(
+        range(8)
+    )
+    assert peak == 2

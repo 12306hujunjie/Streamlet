@@ -1,106 +1,135 @@
-"""Layer 4a: Flow base class, Sequence node, and associative flatten_sequence."""
+"""Flow base class, Sequence, evaluation context and the engine contract."""
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Iterator, Mapping
-from collections.abc import Sequence as PySequence
-from dataclasses import dataclass
-from typing import Any, Generic, TypeVar, cast
+from collections.abc import Iterable, Mapping
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, replace
+from typing import Any, Final, Generic, TypeVar, cast
 
-from streamlet import _helpers, _session
-from streamlet._context import NO_PIPE
-from streamlet._helpers import NodePath
-from streamlet._session import EvalContext, RunSession
+from streamlet._helpers import EMPTY_MAPPING, NodePath
 from streamlet.exceptions import FlowDefinitionError
+from streamlet.spec import NodeSpec
 
 OutT_co = TypeVar("OutT_co", covariant=True)
 _NextT = TypeVar("_NextT")
 
 
-class Flow(ABC, Generic[OutT_co]):
-    """Immutable declarative workflow node and composable flow base class."""
+class _NoPipe:
+    __slots__ = ()
 
-    __slots__ = ("_cached_hash",)
+    def __repr__(self) -> str:
+        return "NO_PIPE"
+
+
+NO_PIPE: Final = _NoPipe()
+
+
+@dataclass(frozen=True, slots=True)
+class ParallelOutput:
+    """Marks ``parallel()`` results so the next node may unpack them."""
+
+    values: tuple[Any, ...]
+
+
+def unwrap_pipe(value: Any) -> Any:
+    """Turn internal pipe markers into user-visible values."""
+    if value is NO_PIPE:
+        return None
+    if isinstance(value, ParallelOutput):
+        return value.values
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class EvalContext:
+    """Per-position evaluation state threaded down the immutable node tree."""
+
+    node_path: NodePath
+    pipe: Any = NO_PIPE
+    entry_args: tuple[Any, ...] = ()
+    entry_kwargs: Mapping[str, Any] = EMPTY_MAPPING
+    is_entry: bool = False
+    allow_ignoring_entry_args: bool = False
+
+    def enter(self, *segments: str, **updates: Any) -> EvalContext:
+        """Child context with ``segments`` appended to the path."""
+        return replace(self, node_path=(*self.node_path, *segments), **updates)
+
+    def with_pipe(self, pipe: Any = NO_PIPE) -> EvalContext:
+        """Non-entry context carrying ``pipe`` at the same path."""
+        return EvalContext(node_path=self.node_path, pipe=pipe)
+
+    def single_input(self, construct: str) -> Any:
+        """Return the one upstream (or entry) value consumed by each/route."""
+        if not self.is_entry:
+            if self.pipe is NO_PIPE:
+                raise FlowDefinitionError(f"{construct} requires an upstream value")
+            return unwrap_pipe(self.pipe)
+        if self.entry_kwargs or len(self.entry_args) != 1:
+            raise FlowDefinitionError(
+                f"{construct} at entry expects exactly 1 argument"
+            )
+        return self.entry_args[0]
+
+
+class EvalSession(ABC):
+    """The only contract the node tree needs from the engine (``runtime._Run``)."""
+
+    concurrency: int | None
+
+    @abstractmethod
+    async def run_leaf(
+        self,
+        spec: NodeSpec,
+        node_path: str,
+        args: tuple[Any, ...],
+        kwargs: Mapping[str, Any],
+    ) -> Any:
+        """Execute one leaf node through the kernel pipeline."""
+
+    @abstractmethod
+    def control_scope(self, node_path: str) -> AbstractContextManager[object]:
+        """Mount ``current_context()`` for route ``key=`` / loop ``until=``."""
+
+
+class Flow(ABC, Generic[OutT_co]):
+    """Immutable, composable workflow node (``a >> b``)."""
+
+    __slots__ = ()
 
     def run(self, /, *args: Any, **kwargs: Any) -> OutT_co:
-        """Execute synchronously via the active :class:`~streamlet.Runtime`."""
-        return cast(OutT_co, _session.get_runtime().run(self, *args, **kwargs))
+        """Run synchronously on the active ``Runtime``."""
+        from streamlet.runtime import current_runtime
+
+        return current_runtime().run(self, *args, **kwargs)
 
     async def arun(self, /, *args: Any, **kwargs: Any) -> OutT_co:
-        """Execute asynchronously via the active :class:`~streamlet.Runtime`."""
-        return cast(OutT_co, await _session.get_runtime().arun(self, *args, **kwargs))
+        """Run asynchronously on the active ``Runtime``."""
+        from streamlet.runtime import current_runtime
 
-    def run_with(
-        self,
-        args: PySequence[Any] = (),
-        kwargs: Mapping[str, Any] | None = None,
-        *,
-        run_id: str | None = None,
-        flow_name: str | None = None,
-        metadata: Mapping[str, Any] | None = None,
-    ) -> OutT_co:
-        """Execute synchronously via the active runtime with explicit run options."""
-        return cast(
-            OutT_co,
-            _session.get_runtime().run_with(
-                self,
-                args=args,
-                kwargs=kwargs,
-                run_id=run_id,
-                flow_name=flow_name,
-                metadata=metadata,
-            ),
-        )
-
-    async def arun_with(
-        self,
-        args: PySequence[Any] = (),
-        kwargs: Mapping[str, Any] | None = None,
-        *,
-        run_id: str | None = None,
-        flow_name: str | None = None,
-        metadata: Mapping[str, Any] | None = None,
-    ) -> OutT_co:
-        """Execute asynchronously via the active runtime with explicit run options."""
-        return cast(
-            OutT_co,
-            await _session.get_runtime().arun_with(
-                self,
-                args=args,
-                kwargs=kwargs,
-                run_id=run_id,
-                flow_name=flow_name,
-                metadata=metadata,
-            ),
-        )
+        return await current_runtime().arun(self, *args, **kwargs)
 
     def __rshift__(self, other: Flow[_NextT]) -> Flow[_NextT]:
-        """Compose this flow sequentially with ``other``."""
-        return cast(Flow[_NextT], flatten_sequence(self, _require_flow(other)))
+        """Compose sequentially."""
+        return cast(Flow[_NextT], Sequence(nodes=(self, require_flow(other))))
 
     def default_name(self) -> str:
-        """Return the default display flow name derived from this node."""
+        """Default ``flow_name`` used by runs of this flow."""
         return "flow"
 
     def _needs_grouping(self) -> bool:
+        """Whether ``format_expr`` must be parenthesized inside ``>>``."""
         return False
 
     @abstractmethod
-    def children_with_segments(self) -> Iterator[tuple[NodePath, Flow[Any]]]:
-        """Yield ``(relative_segments, child_node)`` pairs in canonical order."""
-
-    @abstractmethod
-    def hash_tokens(self) -> list[Any]:
-        """Return deterministic structure-hash token payload for this node."""
-
-    @abstractmethod
     def format_expr(self) -> str:
-        """Return human-readable DSL expression for ``repr``."""
+        """Readable DSL expression used by ``repr``."""
 
     @abstractmethod
-    async def _eval(self, session: RunSession, ctx: EvalContext) -> Any:
-        """Evaluate this node asynchronously within ``session``."""
+    async def _eval(self, session: EvalSession, ctx: EvalContext) -> Any:
+        """Evaluate this node within ``session``."""
 
     def __repr__(self) -> str:
         return f"Flow({self.format_expr()})"
@@ -108,78 +137,63 @@ class Flow(ABC, Generic[OutT_co]):
 
 @dataclass(frozen=True, slots=True, repr=False)
 class Sequence(Flow[OutT_co]):
-    """Sequential pipeline node with automatic associative flattening."""
+    """Sequential pipeline, flattened associatively."""
 
     nodes: tuple[Flow[Any], ...]
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "nodes", _flatten_nodes(self.nodes))
+        object.__setattr__(self, "nodes", _flatten(self.nodes))
 
     def _needs_grouping(self) -> bool:
+        """Sequences are grouped when nested in another expression."""
         return True
 
-    def children_with_segments(self) -> Iterator[tuple[NodePath, Flow[Any]]]:
-        """Yield sequential children under ``s{index}`` segments."""
-        for index, item in enumerate(self.nodes):
-            yield ((_helpers.sequence_segment(index),), item)
-
-    def hash_tokens(self) -> list[Any]:
-        """Return structure-hash tokens for this sequence."""
-        return ["Sequence", len(self.nodes)]
-
     def format_expr(self) -> str:
-        """Format this sequence with ``>>`` separators."""
-        return " >> ".join(_format_grouped(child) for child in self.nodes)
+        """Render ``a >> b``."""
+        return " >> ".join(
+            f"({n.format_expr()})" if n._needs_grouping() else n.format_expr()
+            for n in self.nodes
+        )
 
-    async def _eval(self, session: RunSession, ctx: EvalContext) -> Any:
-        current_ctx = ctx
+    async def _eval(self, session: EvalSession, ctx: EvalContext) -> Any:
+        """Evaluate children in order, piping each result into the next."""
         result: Any = NO_PIPE
+        current = ctx
         for index, child in enumerate(self.nodes):
-            result = await child._eval(
-                session,
-                current_ctx.enter(_helpers.sequence_segment(index)),
-            )
-            current_ctx = ctx.with_pipe(result)
+            result = await child._eval(session, current.enter(f"s{index}"))
+            current = ctx.with_pipe(result)
         return result
 
 
-def flatten_sequence(*nodes: Flow[Any]) -> Flow[Any]:
-    """Compose nodes sequentially with associative flattening."""
-    flat = _flatten_nodes(nodes)
-    if len(flat) == 1:
-        return flat[0]
-    return Sequence(nodes=flat)
+async def evaluate(
+    flow: Flow[Any],
+    session: EvalSession,
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any],
+) -> Any:
+    """Evaluate ``flow`` as a run root and return the user-visible result."""
+    root = EvalContext(
+        node_path=(), entry_args=args, entry_kwargs=kwargs, is_entry=True
+    )
+    return unwrap_pipe(await flow._eval(session, root))
 
 
-# --- Private Formatting & Coercion Helpers ---
-
-
-def _flatten_nodes(nodes: Iterable[Flow[Any]]) -> tuple[Flow[Any], ...]:
-    flat = [
-        inner
-        for item in nodes
-        for inner in (item.nodes if isinstance(item, Sequence) else (item,))
-    ]
-    if not flat:
-        raise FlowDefinitionError("Sequence requires at least one node")
-    return tuple(flat)
-
-
-def _format_grouped(node: Flow[Any]) -> str:
-    rendered = node.format_expr()
-    return f"({rendered})" if node._needs_grouping() else rendered
-
-
-def _require_flow(obj: Any) -> Flow[Any]:
+def require_flow(obj: object) -> Flow[Any]:
+    """Return ``obj`` if it is a Flow, else raise a newcomer-friendly error."""
     if isinstance(obj, Flow):
         return obj
-    if callable(obj):
-        name = getattr(obj, "__name__", None) or type(obj).__name__
-        raise FlowDefinitionError(
-            f"Expected Flow, got plain callable {name!r} "
-            "(hint: wrap it with @node first)"
+    hint = " (hint: wrap it with @node first)" if callable(obj) else ""
+    raise FlowDefinitionError(f"Expected Flow, got {type(obj).__name__!r}{hint}")
+
+
+def _flatten(nodes: Iterable[Flow[Any]]) -> tuple[Flow[Any], ...]:
+    flat = tuple(
+        inner
+        for item in nodes
+        for inner in (
+            item.nodes if isinstance(item, Sequence) else (require_flow(item),)
         )
-    raise FlowDefinitionError(f"Expected Flow, got {type(obj).__name__!r}")
-
-
-__all__ = ["Flow", "Sequence", "flatten_sequence"]
+    )
+    if not flat:
+        raise FlowDefinitionError("Sequence requires at least one node")
+    return flat

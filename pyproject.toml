@@ -7,7 +7,6 @@ authors = [
 ]
 dependencies = [
     "anyio>=4.4.0",
-    "cloudpickle>=3.0.0",
     "immutables>=0.21",
     "pydantic>=2.11.7,<3",
 ]
@@ -108,10 +107,6 @@ strict = true
 warn_unreachable = true
 warn_unused_configs = true
 show_error_codes = true
-
-[[tool.mypy.overrides]]
-module = ["cloudpickle"]
-ignore_missing_imports = true
 
 # Pytest configuration
 [tool.pytest.ini_options]

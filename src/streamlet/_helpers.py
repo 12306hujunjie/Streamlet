@@ -1,4 +1,4 @@
-"""Layer 1a (internal): Shared freezing, validation, signature, and NodePath helpers."""
+"""Internal helpers: frozen mappings, node paths, argument and callable checks."""
 
 from __future__ import annotations
 
@@ -17,102 +17,30 @@ from streamlet.exceptions import FlowDefinitionError
 NodePath: TypeAlias = tuple[str, ...]
 
 EMPTY_MAPPING: Final[FrozenMap[Any, Any]] = FrozenMap()
-UNCATCHABLE_ERRORS: Final[tuple[type[Exception], ...]] = (FlowDefinitionError,)
-
 PATH_ROUTE_DECISION: Final[str] = "$route"
-PATH_PARALLEL_CONTROL: Final[str] = "$parallel"
-PATH_EACH_CONTROL: Final[str] = "$each"
 PATH_LOOP_CONTROL: Final[str] = "$loop"
-PATH_FALLBACK_CONTROL: Final[str] = "$fallback"
 PATH_ROUTE_DEFAULT: Final[str] = "r*"
-PATH_EACH_WILDCARD: Final[str] = "e*"
-PATH_LOOP_WILDCARD: Final[str] = "i*"
 
-_POSITIONAL_KINDS: Final[tuple[object, ...]] = (
+_POSITIONAL: Final[tuple[object, ...]] = (
     inspect.Parameter.POSITIONAL_ONLY,
     inspect.Parameter.POSITIONAL_OR_KEYWORD,
 )
 
 
-# --- Formatting & Node-Path Helpers ---
-
-
-def qualified_name(obj: Any) -> str:
-    """Return a deterministic ``module.qualname`` string for ``obj`` or its type."""
-    module = getattr(obj, "__module__", None) or type(obj).__module__
-    qualname = getattr(obj, "__qualname__", None) or type(obj).__qualname__
-    return f"{module}.{qualname}"
-
-
 def format_node_path(segments: NodePath) -> str:
-    """Render a canonical ``NodePath`` tuple as a ``/``-prefixed string."""
-    if not isinstance(segments, tuple):
-        raise FlowDefinitionError(
-            f"node_path segments must be a tuple, got {type(segments).__name__}"
-        )
-    if not segments:
-        return "/"
-    for segment in segments:
-        if not isinstance(segment, str) or not segment or "/" in segment:
-            raise FlowDefinitionError(f"Invalid node_path segment: {segment!r}")
+    """Render ``("s0", "@a")`` as ``"/s0/@a"`` (root is ``"/"``)."""
     return "/" + "/".join(segments)
 
 
-def sequence_segment(index: int) -> str:
-    """Return canonical ``Sequence`` segment ``s{index}``."""
-    return f"s{index}"
-
-
-def parallel_segment(index: int) -> str:
-    """Return canonical ``Parallel`` segment ``p{index}``."""
-    return f"p{index}"
-
-
-def each_segment(index: int) -> str:
-    """Return canonical ``Each`` item segment ``e{index}``."""
-    return f"e{index}"
-
-
-def loop_segment(index: int) -> str:
-    """Return canonical ``Loop`` iteration segment ``i{index}``."""
-    return f"i{index}"
-
-
-def route_branch_segment(index: int) -> str:
-    """Return canonical ``Route`` branch segment ``r{index}``."""
-    return f"r{index}"
-
-
-def subflow_segment(index: int) -> str:
-    """Return canonical nested subflow segment ``sub{index}``."""
-    return f"sub{index}"
-
-
-def parse_node_path(rendered: str) -> NodePath:
-    """Parse a rendered ``/``-prefixed node path back into canonical segments."""
-    if not rendered or rendered == "/":
-        return ()
-    return tuple(segment for segment in rendered.split("/") if segment)
-
-
 def node_segment(name: str) -> str:
-    """Return bijectively escaped leaf node segment ``@{name}``."""
+    """Return the escaped leaf segment ``@{name}``."""
     return f"@{quote(name, safe='-._~')}"
-
-
-# --- Immutability & Snapshot Freezing ---
 
 
 def freeze_mapping(
     mapping: Mapping[Any, Any] | None, *, recursive: bool = True
 ) -> FrozenMap[Any, Any]:
-    """Return an immutable ``immutables.Map`` snapshot of ``mapping``.
-
-    Already-frozen ``immutables.Map`` instances return in O(1) time. Nested
-    ``Mapping`` values are recursively frozen when ``recursive=True``, while
-    user container types (``list``, ``set``, ``bytearray``) keep their original
-    types.
-    """
+    """Return an ``immutables.Map`` snapshot (O(1) for already-frozen input)."""
     if mapping is None or mapping is EMPTY_MAPPING:
         return EMPTY_MAPPING
     if isinstance(mapping, FrozenMap):
@@ -125,41 +53,21 @@ def freeze_mapping(
         return FrozenMap(mapping)
     return FrozenMap(
         {
-            key: (
-                freeze_mapping(value, recursive=True)
-                if isinstance(value, Mapping)
-                else value
-            )
-            for key, value in mapping.items()
+            k: freeze_mapping(v) if isinstance(v, Mapping) else v
+            for k, v in mapping.items()
         }
     )
 
 
-# --- Scalar, String, Exception & Tag Validation ---
-
-
-def require_non_empty_str(label: str, value: Any) -> None:
+def require_name(label: str, value: object) -> str:
     """Ensure ``value`` is a non-empty string, raising ``FlowDefinitionError``."""
     if not isinstance(value, str) or not value.strip():
         raise FlowDefinitionError(f"{label} must be a non-empty string")
-
-
-def validate_non_empty_str(name: str, value: Any) -> str:
-    """Ensure ``value`` is a non-empty string, raising ``ValueError``."""
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{name} must be a non-empty string")
     return value
 
 
-def validate_bool(name: str, value: Any) -> bool:
-    """Validate that ``value`` is strictly a ``bool``."""
-    if not isinstance(value, bool):
-        raise TypeError(f"{name} must be a bool, got {type(value).__name__}")
-    return value
-
-
-def validate_positive_int(name: str, value: Any) -> int:
-    """Validate that ``value`` is a strict ``int >= 1`` (rejecting ``bool``)."""
+def validate_positive_int(name: str, value: object) -> int:
+    """Validate a strict ``int >= 1`` (``bool`` rejected)."""
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"{name} must be an int, got {type(value).__name__}")
     if value < 1:
@@ -167,85 +75,75 @@ def validate_positive_int(name: str, value: Any) -> int:
     return value
 
 
-def validate_non_negative_finite(name: str, value: Any) -> float:
-    """Validate that ``value`` is a finite real number ``>= 0``."""
-    return _validate_finite_float(name, value, positive=False)
-
-
-def validate_positive_finite(name: str, value: Any) -> float:
-    """Validate that ``value`` is a finite real number ``> 0``."""
-    return _validate_finite_float(name, value, positive=True)
-
-
-def validate_exception_types(
-    exc_types: Any, *, field_name: str, error_cls: type[Exception]
-) -> None:
-    """Validate that ``exc_types`` is a non-empty tuple of ``Exception`` subclasses."""
-    if isinstance(exc_types, type) and issubclass(exc_types, Exception):
-        raise error_cls(
-            f"{field_name} must be a non-empty tuple of Exception classes "
-            f"(hint: wrap a single class as ({exc_types.__name__},))"
-        )
-    if not isinstance(exc_types, tuple) or not exc_types:
-        raise error_cls(f"{field_name} must be a non-empty tuple of Exception classes")
-    for exc_type in exc_types:
-        if not (isinstance(exc_type, type) and issubclass(exc_type, Exception)):
-            raise error_cls(
-                f"{field_name} must contain Exception classes: {exc_type!r}"
-            )
+def validate_finite(name: str, value: object, *, positive: bool) -> float:
+    """Validate a finite real number (``> 0`` when ``positive`` else ``>= 0``)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a real number, got {type(value).__name__}")
+    try:
+        number = float(value)
+    except OverflowError:
+        number = math.inf
+    if not math.isfinite(number) or number < 0 or (positive and number == 0):
+        bound = "> 0" if positive else ">= 0"
+        raise ValueError(f"{name} must be finite and {bound}, got {value!r}")
+    return 0.0 if number == 0.0 else number
 
 
 def normalize_tags(tags: Iterable[str] | str | None) -> frozenset[str]:
-    """Normalize a tag string or iterable of strings into a ``frozenset[str]``."""
+    """Normalize a tag or iterable of tags into ``frozenset[str]``."""
     raw: Any = tags
     if raw is None:
         return frozenset()
     if isinstance(raw, str):
-        return frozenset({_parse_tag(raw)})
-    if isinstance(raw, (bytes, bytearray)) or not isinstance(raw, Iterable):
+        items: tuple[Any, ...] = (raw,)
+    elif isinstance(raw, (bytes, bytearray)) or not isinstance(raw, Iterable):
         raise TypeError(
             f"tags must be str/Iterable[str]/None, got {type(raw).__name__}"
         )
-    return frozenset(_parse_tag(tag) for tag in raw)
-
-
-# --- Signature Inspection, Callable Validation & Attribution ---
+    else:
+        items = tuple(raw)
+    for tag in items:
+        if not isinstance(tag, str):
+            raise TypeError(f"each tag must be a str, got {type(tag).__name__}")
+        if not tag.strip():
+            raise ValueError(f"tags must be non-empty strings, got {tag!r}")
+    return frozenset(items)
 
 
 def unwrap_callable(fn: Any) -> Any:
-    """Unwrap nested ``staticmethod`` wrappers."""
+    """Strip ``staticmethod`` wrappers."""
     while isinstance(fn, staticmethod):
         fn = fn.__func__
     return fn
 
 
-def is_generator_callable(fn: Any) -> bool:
-    """Return ``True`` if ``fn`` (or its ``__call__``) is a generator function."""
+def is_async_callable(fn: Any) -> bool:
+    """Return ``True`` for coroutine functions, async ``__call__`` and partials."""
     target = unwrap_callable(fn)
+    while isinstance(target, functools.partial):
+        target = target.func
+    if inspect.iscoroutinefunction(target):
+        return True
+    if inspect.isroutine(target) or isinstance(target, type):
+        return False
+    return inspect.iscoroutinefunction(type(target).__call__)
+
+
+def is_generator_callable(fn: Any) -> bool:
+    """Return ``True`` for (async) generator functions."""
+    target = unwrap_callable(fn)
+    while isinstance(target, functools.partial):
+        target = target.func
     if inspect.isgeneratorfunction(target) or inspect.isasyncgenfunction(target):
         return True
     if not inspect.isroutine(target) and not isinstance(target, type):
-        call_method = type(target).__call__
-        return inspect.isgeneratorfunction(call_method) or inspect.isasyncgenfunction(
-            call_method
-        )
+        call = type(target).__call__
+        return inspect.isgeneratorfunction(call) or inspect.isasyncgenfunction(call)
     return False
 
 
-def is_async_callable(fn: Any) -> bool:
-    """Return ``True`` if ``fn`` (or its ``__call__``) is a coroutine callable."""
-    target = unwrap_callable(fn)
-    return inspect.iscoroutinefunction(target) or (
-        not inspect.isroutine(target)
-        and not isinstance(target, type)
-        and inspect.iscoroutinefunction(type(target).__call__)
-    )
-
-
-def inspect_signature(
-    fn: Callable[..., Any], *, node_name: str | None = None
-) -> inspect.Signature:
-    """Inspect ``fn``'s signature safely across Python 3.10-3.14."""
+def inspect_signature(fn: Callable[..., Any], *, node_name: str) -> inspect.Signature:
+    """``inspect.signature`` that tolerates deferred annotations on 3.14+."""
     try:
         if sys.version_info >= (3, 14):
             import annotationlib
@@ -254,114 +152,47 @@ def inspect_signature(
                 fn, annotation_format=annotationlib.Format.FORWARDREF
             )
         return inspect.signature(fn)
-    except (ValueError, TypeError) as exc:
-        label = node_name or getattr(fn, "__qualname__", type(fn).__qualname__)
+    except (TypeError, ValueError) as exc:
         raise FlowDefinitionError(
-            f"Cannot inspect signature for {label!r}: {exc}",
-            node_name=node_name,
+            f"Cannot inspect signature for {node_name!r}: {exc}", node_name=node_name
         ) from exc
 
 
-def validate_fallback_arity(fallback: Any, *, node_name: str | None = None) -> int:
-    """Validate a node ``fallback`` callable and return its call arity (0 or 1)."""
+def fallback_arity(fallback: Any, *, node_name: str) -> int:
+    """Return 1 when ``fallback`` accepts the ErrorRecord positionally, else 0."""
     target = unwrap_callable(fallback)
-    if isinstance(target, functools.partial):
+    if not callable(target) or is_generator_callable(target):
         raise FlowDefinitionError(
-            "functools.partial is not supported; wrap it in a plain function or "
-            "pass shared values via ctx.state",
+            "Node fallback must be a plain (async) callable", node_name=node_name
+        )
+    params = inspect_signature(target, node_name=node_name).parameters.values()
+    required = [p for p in params if p.default is inspect.Parameter.empty]
+    if any(p.kind is inspect.Parameter.KEYWORD_ONLY for p in required) or (
+        sum(p.kind in _POSITIONAL for p in required) > 1
+    ):
+        raise FlowDefinitionError(
+            "Node fallback must accept 0 arguments or 1 positional ErrorRecord",
             node_name=node_name,
         )
-    if not callable(target):
-        raise FlowDefinitionError(
-            f"Node fallback must be callable, got {type(target).__name__!r}",
-            node_name=node_name,
-        )
-    if is_generator_callable(target):
-        raise FlowDefinitionError(
-            f"Node fallback does not support generator function {target!r}",
-            node_name=node_name,
-        )
-    sig = inspect_signature(target, node_name=node_name)
-    params = tuple(sig.parameters.values())
-    required_kwonly = [
-        param.name
-        for param in params
-        if param.kind is inspect.Parameter.KEYWORD_ONLY
-        and param.default is inspect.Parameter.empty
-    ]
-    if required_kwonly:
-        raise FlowDefinitionError(
-            f"Node fallback has unsupported required keyword-only parameter "
-            f"{required_kwonly[0]!r}; fallback must accept 0 arguments or "
-            "1 positional ErrorRecord argument",
-            node_name=node_name,
-        )
-    positional = [param for param in params if param.kind in _POSITIONAL_KINDS]
-    required_pos = sum(
-        1 for param in positional if param.default is inspect.Parameter.empty
+    accepts_one = any(
+        p.kind in _POSITIONAL or p.kind is inspect.Parameter.VAR_POSITIONAL
+        for p in params
     )
-    if required_pos >= 2:
-        raise FlowDefinitionError(
-            f"Node fallback requires {required_pos} positional arguments; "
-            "fallback must accept 0 arguments or 1 positional ErrorRecord argument",
-            node_name=node_name,
-        )
-    has_var_pos = any(
-        param.kind is inspect.Parameter.VAR_POSITIONAL for param in params
-    )
-    return 1 if (required_pos == 1 or positional or has_var_pos) else 0
+    return 1 if accepts_one else 0
 
 
-def attach_streamlet_note(
-    exc: BaseException,
-    *,
-    node_name: str | None,
-    node_path: str,
-    attempt: int | None = None,
-    run_id: str,
+def attach_note(
+    exc: BaseException, *, node_name: str, node_path: str, attempt: int, run_id: str
 ) -> None:
-    """Attach a one-time Streamlet attribution note on Python 3.11+."""
+    """Attach a single ``[streamlet]`` attribution note (Python 3.11+)."""
     add_note = getattr(exc, "add_note", None)
-    if not callable(add_note):
-        return
     notes = getattr(exc, "__notes__", ())
-    if any(isinstance(note, str) and note.startswith("[streamlet]") for note in notes):
+    if add_note is None or any(str(n).startswith("[streamlet]") for n in notes):
         return
-    if node_name is None:
-        note = f"[streamlet] path={node_path!r} (run_id={run_id})"
-    else:
-        note = (
+    try:
+        add_note(
             f"[streamlet] node={node_name!r} path={node_path!r} "
             f"(attempt={attempt}, run_id={run_id})"
         )
-    try:
-        add_note(note)
     except Exception:
         return
-
-
-# --- Private Helpers ---
-
-
-def _validate_finite_float(name: str, value: Any, *, positive: bool) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(f"{name} must be a real number, got {type(value).__name__}")
-    try:
-        numeric = float(value)
-    except OverflowError:
-        numeric = math.inf
-    if not math.isfinite(numeric):
-        raise ValueError(f"{name} must be finite, got {value!r}")
-    if positive and numeric <= 0.0:
-        raise ValueError(f"{name} must be > 0, got {value!r}")
-    if not positive and numeric < 0.0:
-        raise ValueError(f"{name} must be >= 0, got {value!r}")
-    return 0.0 if numeric == 0.0 else numeric
-
-
-def _parse_tag(item: Any) -> str:
-    if not isinstance(item, str):
-        raise TypeError(f"each tag must be a str, got {type(item).__name__}")
-    if not item.strip():
-        raise ValueError("tag cannot be empty or whitespace-only")
-    return item

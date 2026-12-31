@@ -1,71 +1,50 @@
-"""Layer 4d: Unified immutable 6-node Flow/Node tree package and public exports."""
+"""Immutable six-node workflow tree (lazy PEP 562 exports)."""
 
 from __future__ import annotations
 
-from streamlet._helpers import (
-    NodePath as NodePath,
-)
-from streamlet._helpers import (
-    format_node_path as format_node_path,
-)
-from streamlet.nodes.base import (
-    Flow as Flow,
-)
-from streamlet.nodes.base import (
-    Sequence as Sequence,
-)
-from streamlet.nodes.base import (
-    flatten_sequence as flatten_sequence,
-)
-from streamlet.nodes.each import Each as Each
-from streamlet.nodes.loop import Loop as Loop
-from streamlet.nodes.node import Node as Node
-from streamlet.nodes.parallel import Parallel as Parallel
-from streamlet.nodes.route import Route as Route
-from streamlet.nodes.route import RouteKey as RouteKey
-from streamlet.nodes.tree import (
-    NODE_TYPES as NODE_TYPES,
-)
-from streamlet.nodes.tree import (
-    AnyNode as AnyNode,
-)
-from streamlet.nodes.tree import (
-    default_flow_name as default_flow_name,
-)
-from streamlet.nodes.tree import (
-    iter_children_with_segments as iter_children_with_segments,
-)
-from streamlet.nodes.tree import (
-    structure_hash as structure_hash,
-)
-from streamlet.nodes.tree import (
-    walk_nodes as walk_nodes,
-)
-from streamlet.spec import (
-    NodeSpec as NodeSpec,
-)
-from streamlet.spec import (
-    RetryPolicy as RetryPolicy,
-)
+import importlib as _importlib
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from streamlet.nodes.base import Flow, Sequence
+    from streamlet.nodes.each import Each
+    from streamlet.nodes.loop import Loop
+    from streamlet.nodes.node import Node
+    from streamlet.nodes.parallel import Parallel
+    from streamlet.nodes.route import Route, RouteKey
+
+_HOME = {
+    "Flow": "base",
+    "Sequence": "base",
+    "Each": "each",
+    "Loop": "loop",
+    "Node": "node",
+    "Parallel": "parallel",
+    "Route": "route",
+    "RouteKey": "route",
+}
+
+
+def __getattr__(name: str) -> Any:
+    home = _HOME.get(name)
+    if home is None:
+        raise AttributeError(f"module 'streamlet.nodes' has no attribute {name!r}")
+    value = getattr(_importlib.import_module(f"streamlet.nodes.{home}"), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted([*globals(), *_HOME])
+
 
 __all__ = [
-    "NODE_TYPES",
-    "AnyNode",
     "Each",
     "Flow",
     "Loop",
     "Node",
-    "NodePath",
-    "NodeSpec",
     "Parallel",
-    "RetryPolicy",
     "Route",
     "RouteKey",
     "Sequence",
-    "default_flow_name",
-    "flatten_sequence",
-    "format_node_path",
-    "iter_children_with_segments",
-    "structure_hash",
-    "walk_nodes",
 ]

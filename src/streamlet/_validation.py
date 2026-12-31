@@ -1,340 +1,161 @@
-"""Layer 2a (internal): Shared Pydantic v2 input/output validation engine."""
+"""Internal Pydantic v2 input/output validation for node callables."""
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import inspect
-import logging
 import sys
-import threading
 import weakref
-from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from functools import lru_cache
-from typing import Any, Final, TypeAlias, get_type_hints
+from typing import Any, Final, ForwardRef, cast, get_type_hints
 
 from pydantic import ConfigDict, PydanticUserError, TypeAdapter, ValidationError
 
-from streamlet import _helpers
+from streamlet._helpers import inspect_signature, unwrap_callable
 from streamlet.exceptions import InputValidationError, OutputValidationError
 
-_CACHE_SIZE: Final[int] = 1024
-_VALIDATION_LOGGER: Final[logging.Logger] = logging.getLogger("streamlet.validation")
-_DEFAULT_ADAPTER_CONFIG: Final[ConfigDict] = ConfigDict(arbitrary_types_allowed=True)
-_PlanEntry: TypeAlias = tuple[weakref.ref[Any], "_ValidationPlan"]
-_PLAN_CACHE: OrderedDict[int, _PlanEntry] = OrderedDict()
-_PLAN_LOCK: Final = threading.RLock()
+_CONFIG: Final = ConfigDict(arbitrary_types_allowed=True)
 
 
 @dataclass(frozen=True, slots=True)
-class _ValidationPlan:
+class _Plan:
     signature: inspect.Signature
-    param_validators: Mapping[str, TypeAdapter[Any]]
-    return_validator: TypeAdapter[Any] | None
+    params: Mapping[str, TypeAdapter[Any]]
+    returns: TypeAdapter[Any] | None
 
 
-def _clear_validation_cache() -> None:
-    _cached_validator.cache_clear()
-    with _PLAN_LOCK:
-        _PLAN_CACHE.clear()
+_PLANS: weakref.WeakKeyDictionary[Any, _Plan] = weakref.WeakKeyDictionary()
 
 
-def _run_validator(
-    adapter: TypeAdapter[Any],
-    value: Any,
-    *,
-    error_cls: type[InputValidationError | OutputValidationError],
-    context: str,
-    node_name: str,
-    node_path: str | None = None,
-) -> Any:
-    try:
-        return adapter.validate_python(value)
-    except ValidationError as exc:
-        raise error_cls(
-            f"{context}: {exc}", node_name=node_name, node_path=node_path
-        ) from exc
-
-
-def _validate_inputs(
-    plan: _ValidationPlan,
+def validate_inputs(
+    fn: Callable[..., Any],
     args: tuple[Any, ...],
     kwargs: Mapping[str, Any],
     *,
     node_name: str,
-    node_path: str | None = None,
-) -> tuple[tuple[Any, ...], Mapping[str, Any], bool]:
-    signature = plan.signature
+    node_path: str,
+) -> tuple[tuple[Any, ...], Mapping[str, Any]]:
+    """Bind and coerce arguments; raise ``InputValidationError`` on mismatch."""
+    plan = _plan(fn, node_name)
+    if not plan.params:
+        return args, kwargs
     try:
-        bound = signature.bind(*args, **kwargs)
+        bound = plan.signature.bind(*args, **kwargs)
     except TypeError as exc:
         raise InputValidationError(
             f"Invalid arguments for node {node_name!r}: {exc}",
             node_name=node_name,
             node_path=node_path,
         ) from exc
-    if not plan.param_validators:
-        return args, kwargs, False
-    changed = False
-    for name, raw_value in list(bound.arguments.items()):
-        validator = plan.param_validators.get(name)
-        if validator is None:
+    for name, value in list(bound.arguments.items()):
+        adapter = plan.params.get(name)
+        if adapter is None:
             continue
-        validated, item_changed = _validate_bound_param(
-            validator,
-            signature.parameters[name],
-            raw_value,
-            node_name=node_name,
-            node_path=node_path,
-        )
-        if item_changed:
-            bound.arguments[name] = validated
-            changed = True
-    if not changed:
-        return args, kwargs, False
-    return bound.args, dict(bound.kwargs), True
+        kind = plan.signature.parameters[name].kind
+        label = f"{node_name}({name})"
+        if kind is inspect.Parameter.VAR_POSITIONAL:
+            value = tuple(_check(adapter, v, label, node_path) for v in value)
+        elif kind is inspect.Parameter.VAR_KEYWORD:
+            value = {k: _check(adapter, v, label, node_path) for k, v in value.items()}
+        else:
+            value = _check(adapter, value, label, node_path)
+        bound.arguments[name] = value
+    return bound.args, bound.kwargs
 
 
-def _validate_output(
-    plan: _ValidationPlan,
-    result: Any,
-    *,
-    node_name: str,
-    node_path: str | None = None,
+def validate_output(
+    fn: Callable[..., Any], value: Any, *, node_name: str, node_path: str
 ) -> Any:
-    if plan.return_validator is None:
-        return result
-    return _run_validator(
-        plan.return_validator,
-        result,
-        error_cls=OutputValidationError,
-        context=f"{node_name} -> return",
-        node_name=node_name,
-        node_path=node_path,
-    )
+    """Coerce a return value; raise ``OutputValidationError`` on mismatch."""
+    adapter = _plan(fn, node_name).returns
+    if adapter is None:
+        return value
+    try:
+        return adapter.validate_python(value)
+    except ValidationError as exc:
+        raise OutputValidationError(
+            f"{node_name} -> return: {exc}", node_name=node_name, node_path=node_path
+        ) from exc
 
 
-def _validate_bound_param(
-    validator: TypeAdapter[Any],
-    param: inspect.Parameter,
-    raw_value: Any,
-    *,
-    node_name: str,
-    node_path: str | None = None,
-) -> tuple[Any, bool]:
-    if param.kind is inspect.Parameter.VAR_POSITIONAL:
-        validated_items = tuple(
-            _run_validator(
-                validator,
-                item,
-                error_cls=InputValidationError,
-                context=f"{node_name}(*{param.name}[{index}])",
-                node_name=node_name,
-                node_path=node_path,
-            )
-            for index, item in enumerate(raw_value)
-        )
-        changed = any(
-            val is not orig
-            for val, orig in zip(validated_items, raw_value, strict=True)
-        )
-        return validated_items, changed
-    if param.kind is inspect.Parameter.VAR_KEYWORD:
-        validated_dict = {
-            key: _run_validator(
-                validator,
-                val,
-                error_cls=InputValidationError,
-                context=f"{node_name}(**{param.name}[{key!r}])",
-                node_name=node_name,
-                node_path=node_path,
-            )
-            for key, val in raw_value.items()
-        }
-        changed = any(validated_dict[k] is not raw_value[k] for k in validated_dict)
-        return validated_dict, changed
-    coerced = _run_validator(
-        validator,
-        raw_value,
-        error_cls=InputValidationError,
-        context=f"{node_name}({param.name})",
-        node_name=node_name,
-        node_path=node_path,
-    )
-    return coerced, coerced is not raw_value
+def _check(adapter: TypeAdapter[Any], value: Any, label: str, node_path: str) -> Any:
+    try:
+        return adapter.validate_python(value)
+    except ValidationError as exc:
+        raise InputValidationError(
+            f"{label}: {exc}", node_name=label.split("(")[0], node_path=node_path
+        ) from exc
 
 
-def _get_plan(fn: Callable[..., Any], *, node_name: str) -> _ValidationPlan:
-    fn_id = id(fn)
-    with _PLAN_LOCK:
-        cached = _PLAN_CACHE.get(fn_id)
-        if cached is not None and cached[0]() is fn:
-            _PLAN_CACHE.move_to_end(fn_id)
-            return cached[1]
-    signature = _helpers.inspect_signature(fn, node_name=node_name)
-    hints = _resolve_hints(fn)
-    param_validators: dict[str, TypeAdapter[Any]] = {}
-    for name in signature.parameters:
-        if name in hints:
-            adapter = _get_validator(hints[name])
-            if adapter is not None:
-                param_validators[name] = adapter
-    return_validator = (
-        None
-        if isinstance(inspect.unwrap(fn), type) or "return" not in hints
-        else _get_validator(hints["return"])
-    )
-    plan = _ValidationPlan(
-        signature=signature,
-        param_validators=_helpers.freeze_mapping(param_validators, recursive=False),
-        return_validator=return_validator,
-    )
-    _cache_plan(fn, fn_id, plan)
+def _plan(fn: Callable[..., Any], node_name: str) -> _Plan:
+    try:
+        return _PLANS[fn]
+    except (KeyError, TypeError):
+        pass
+    target = _annotation_target(fn)
+    hints = _hints(target)
+    signature = inspect_signature(fn, node_name=node_name)
+    params = {
+        name: adapter
+        for name in signature.parameters
+        if name in hints and (adapter := _adapter(hints[name])) is not None
+    }
+    is_class = isinstance(unwrap_callable(fn), type)
+    returns = None if is_class or "return" not in hints else _adapter(hints["return"])
+    plan = _Plan(signature, params, returns)
+    with contextlib.suppress(TypeError):
+        _PLANS[fn] = plan
     return plan
 
 
-def _cache_plan(fn: Any, fn_id: int, plan: _ValidationPlan) -> None:
-    def _evict(dead_ref: weakref.ref[Any], key: int = fn_id) -> None:
-        with _PLAN_LOCK:
-            current = _PLAN_CACHE.get(key)
-            if current is not None and current[0] is dead_ref:
-                _PLAN_CACHE.pop(key, None)
-
-    try:
-        ref = weakref.ref(fn, _evict)
-    except TypeError:
-        return
-    with _PLAN_LOCK:
-        _PLAN_CACHE.pop(fn_id, None)
-        _PLAN_CACHE[fn_id] = (ref, plan)
-        while len(_PLAN_CACHE) > _CACHE_SIZE:
-            _PLAN_CACHE.popitem(last=False)
-
-
 def _annotation_target(fn: Any) -> Any:
-    unwrapped = inspect.unwrap(_helpers.unwrap_callable(fn))
-    if isinstance(unwrapped, type):
-        init = getattr(unwrapped, "__init__", object.__init__)
-        new_fn = getattr(unwrapped, "__new__", object.__new__)
-        if init is object.__init__ and new_fn is not object.__new__:
-            return inspect.unwrap(new_fn)
-        return inspect.unwrap(init) if init is not object.__init__ else unwrapped
-    if inspect.isroutine(unwrapped):
-        return unwrapped
-    return inspect.unwrap(unwrapped.__call__)
+    target = unwrap_callable(fn)
+    while isinstance(target, functools.partial):
+        target = target.func
+    if isinstance(target, type):
+        return cast(Any, target).__init__
+    if inspect.isroutine(target):
+        return target
+    return type(target).__call__
 
 
-def _resolve_hints(fn: Callable[..., Any]) -> Mapping[str, Any]:
-    target = _annotation_target(fn)
-    raw_fn = getattr(target, "__func__", target)
-    globalns = _collect_globalns(fn, target, raw_fn)
-    type_params = getattr(raw_fn, "__type_params__", ())
-    localns = {param.__name__: param for param in type_params} or None
-    try:
-        return get_type_hints(
-            target, globalns=globalns, localns=localns, include_extras=True
+def _hints(target: Any) -> dict[str, Any]:
+    """Resolve type hints; unresolvable entries are skipped one by one."""
+    type_params = getattr(target, "__type_params__", ())
+    localns = {tp.__name__: tp for tp in type_params} if type_params else None
+    with contextlib.suppress(Exception):
+        return get_type_hints(target, localns=localns, include_extras=True)
+    if sys.version_info >= (3, 14):
+        import annotationlib
+
+        raw = annotationlib.get_annotations(
+            target, format=annotationlib.Format.FORWARDREF
         )
-    except Exception:
-        return _resolve_hints_per_entry(target, globalns=globalns, localns=localns)
+    else:
+        raw = dict(getattr(target, "__annotations__", None) or {})
+    globalns = getattr(inspect.unwrap(target), "__globals__", None)
+    hints: dict[str, Any] = {}
+    for key, annotation in raw.items():
+
+        def probe() -> None: ...
+
+        probe.__annotations__ = {key: annotation}
+        with contextlib.suppress(Exception):
+            hints.update(get_type_hints(probe, globalns, localns, include_extras=True))
+    return {k: v for k, v in hints.items() if not isinstance(v, (str, ForwardRef))}
 
 
-def _collect_globalns(fn: Any, target: Any, raw_fn: Any) -> dict[str, Any] | None:
-    globalns: dict[str, Any] | None = getattr(raw_fn, "__globals__", None)
-    for owner in (target, inspect.unwrap(fn)):
-        mod_name = getattr(owner, "__module__", None)
-        mod = sys.modules.get(mod_name) if isinstance(mod_name, str) else None
-        if mod is not None:
-            mod_ns = vars(mod)
-            if globalns is None:
-                globalns = mod_ns
-            elif mod_ns is not globalns:
-                globalns = (
-                    {**globalns, **mod_ns}
-                    if isinstance(owner, type)
-                    and getattr(target, "__name__", None) == "__new__"
-                    else {**mod_ns, **globalns}
-                )
-    return globalns
-
-
-def _resolve_single_hint(
-    key: str,
-    raw_ann: Any,
-    *,
-    target_label: str,
-    globalns: dict[str, Any] | None,
-    localns: dict[str, Any] | None,
-) -> tuple[bool, Any]:
-    def _stub() -> None:
-        pass
-
-    _stub.__annotations__ = {key: raw_ann}
-    try:
-        single = get_type_hints(
-            _stub, globalns=globalns, localns=localns, include_extras=True
-        )
-    except Exception as exc:
-        _VALIDATION_LOGGER.debug(
-            "Skipping unresolvable annotation %r for %s.%s: %s",
-            raw_ann,
-            target_label,
-            key,
-            exc,
-        )
-        return False, None
-    if key in single:
-        return True, single[key]
-    return False, None
-
-
-def _resolve_hints_per_entry(
-    target: Any,
-    *,
-    globalns: dict[str, Any] | None,
-    localns: dict[str, Any] | None,
-) -> Mapping[str, Any]:
-    raw_annotations = getattr(target, "__annotations__", None)
-    if not isinstance(raw_annotations, Mapping) or not raw_annotations:
-        return {}
-    target_label = getattr(target, "__qualname__", repr(target))
-    resolved: dict[str, Any] = {}
-    for key, raw_ann in raw_annotations.items():
-        ok, hint = _resolve_single_hint(
-            key,
-            raw_ann,
-            target_label=target_label,
-            globalns=globalns,
-            localns=localns,
-        )
-        if ok:
-            resolved[key] = hint
-    return resolved
-
-
-def _get_validator(annotation: Any) -> TypeAdapter[Any] | None:
-    try:
-        return _cached_validator(annotation)
-    except TypeError:
-        return _build_validator(annotation)
-
-
-@lru_cache(maxsize=_CACHE_SIZE)
-def _cached_validator(annotation: Any) -> TypeAdapter[Any] | None:
-    return _build_validator(annotation)
-
-
-def _build_validator(annotation: Any) -> TypeAdapter[Any] | None:
-    if annotation in (inspect.Parameter.empty, Any, object):
+def _adapter(hint: Any) -> TypeAdapter[Any] | None:
+    if hint is Any or hint is object:
         return None
-    try:
-        adapter: TypeAdapter[Any] = TypeAdapter(
-            annotation, config=_DEFAULT_ADAPTER_CONFIG
-        )
-    except PydanticUserError:
+    for config in (_CONFIG, None):
         try:
-            adapter = TypeAdapter(annotation)
+            adapter: TypeAdapter[Any] = TypeAdapter(hint, config=config)
+        except PydanticUserError:
+            continue
         except Exception:
             return None
-    except Exception:
-        return None
-    return adapter if adapter.pydantic_complete else None
+        return adapter if adapter.pydantic_complete else None
+    return None

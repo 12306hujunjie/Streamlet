@@ -1,56 +1,79 @@
-"""Lightweight Python workflow library for concurrent, resilient pipelines.
+"""Streamlet: compose sync and async functions into concurrent, resilient flows.
 
-Compose plain sync and async functions into concurrent, resilient pipelines.
-Top-level package facade: exports the 17 everyday symbols for defining,
-composing, and running workflows. Advanced building blocks live in
-``streamlet.nodes``, ``streamlet.spec``, ``streamlet.serializers``,
-``streamlet.storage``, ``streamlet.events``, ``streamlet.executors``,
-``streamlet.plugins``, ``streamlet.runners``, ``streamlet.runtime``,
-``streamlet.flow``, and ``streamlet.exceptions``.
+The facade exports the 17 everyday symbols lazily (PEP 562) so that cold,
+concurrent first imports of any submodule from several threads can never
+deadlock on package/submodule import locks.
 """
 
 from __future__ import annotations
 
-from streamlet._context import RunState, current_context
-from streamlet.exceptions import (
-    ErrorRecord,
-    FlowDefinitionError,
-    InputValidationError,
-    OutputValidationError,
-    RoutingError,
-    StreamletError,
-)
-from streamlet.flow import (
-    Flow,
-    Node,
-    each,
-    loop,
-    node,
-    parallel,
-    route,
-)
-from streamlet.runtime import Runtime
-from streamlet.spec import RetryPolicy
+import importlib as _importlib
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from streamlet.context import RunState, current_context
+    from streamlet.exceptions import (
+        ErrorRecord,
+        FlowDefinitionError,
+        InputValidationError,
+        OutputValidationError,
+        RoutingError,
+        StreamletError,
+    )
+    from streamlet.flow import each, loop, node, parallel, route
+    from streamlet.nodes import Flow, Node
+    from streamlet.runtime import Runtime
+    from streamlet.spec import RetryPolicy
 
 __version__ = "3.0.0a1"
 
+_HOME = {
+    "RunState": "context",
+    "current_context": "context",
+    "ErrorRecord": "exceptions",
+    "FlowDefinitionError": "exceptions",
+    "InputValidationError": "exceptions",
+    "OutputValidationError": "exceptions",
+    "RoutingError": "exceptions",
+    "StreamletError": "exceptions",
+    "each": "flow",
+    "loop": "flow",
+    "node": "flow",
+    "parallel": "flow",
+    "route": "flow",
+    "Flow": "nodes",
+    "Node": "nodes",
+    "Runtime": "runtime",
+    "RetryPolicy": "spec",
+}
+
+
+def __getattr__(name: str) -> Any:
+    home = _HOME.get(name)
+    if home is None:
+        raise AttributeError(f"module 'streamlet' has no attribute {name!r}")
+    value = getattr(_importlib.import_module(f"streamlet.{home}"), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted([*globals(), *_HOME])
+
+
 __all__ = [
-    # Core authoring & execution (6)
     "node",
     "Node",
     "Flow",
     "Runtime",
     "RetryPolicy",
     "ErrorRecord",
-    # Flow builders (4)
     "parallel",
     "each",
     "route",
     "loop",
-    # Execution context & state (2)
     "current_context",
     "RunState",
-    # Core exceptions (5)
     "StreamletError",
     "FlowDefinitionError",
     "InputValidationError",

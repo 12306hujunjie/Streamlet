@@ -1,119 +1,63 @@
-"""Layer 3 (internal): AnyIO parallel task-group and indexed worker-pool helpers."""
+"""Internal AnyIO fan-out helpers for parallel() and each()."""
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable
 from typing import Any, Final, TypeVar
 
 import anyio
-import anyio.abc
-import anyio.lowlevel
 
-from streamlet._helpers import UNCATCHABLE_ERRORS
-from streamlet.exceptions import StreamletError, _flatten_exception_group
+from streamlet.exceptions import FlowDefinitionError, StreamletError
 
 _T = TypeVar("_T")
-_UNSET: Final[object] = object()
+_UNSET: Final = object()
 
 
-async def _run_parallel(
-    branches: Sequence[Callable[[], Awaitable[_T]]], *, concurrency: int | None
+async def run_indexed(
+    total: int, run_item: Callable[[int], Awaitable[_T]], *, limit: int | None
 ) -> list[_T]:
-    total = len(branches)
-    if total == 1:
-        return [await branches[0]()]
-    if concurrency is not None:
-        return await _run_indexed_pool(
-            total, lambda index: branches[index](), concurrency=concurrency
-        )
+    """Run ``run_item(0..total-1)`` concurrently (bounded by ``limit``), in order.
 
-    def _start(task_group: anyio.abc.TaskGroup, results: list[Any]) -> None:
-        for index in range(total):
-            task_group.start_soon(
-                _run_parallel_branch,
-                branches[index],
-                index,
-                results,
-                task_group.cancel_scope,
-            )
-
-    return await _run_task_group(total, _start)
-
-
-async def _run_indexed_pool(
-    total: int,
-    run_item: Callable[[int], Awaitable[_T]],
-    *,
-    concurrency: int,
-) -> list[_T]:
+    The first failure cancels siblings; a single leaf exception is re-raised
+    unwrapped (``FlowDefinitionError`` wins), otherwise the group propagates.
+    """
     if total == 1:
         return [await run_item(0)]
-    next_idx = 0
-    worker_count = min(concurrency, total)
-
-    async def _worker(results: list[Any], cancel_scope: anyio.CancelScope) -> None:
-        nonlocal next_idx
-        try:
-            while next_idx < total and not cancel_scope.cancel_called:
-                index = next_idx
-                next_idx += 1
-                results[index] = await run_item(index)
-        except anyio.get_cancelled_exc_class():
-            cancel_scope.cancel()
-            raise
-
-    def _start(task_group: anyio.abc.TaskGroup, results: list[Any]) -> None:
-        for _ in range(worker_count):
-            task_group.start_soon(_worker, results, task_group.cancel_scope)
-
-    return await _run_task_group(total, _start)
-
-
-def _unwrap_task_group_error(exc: BaseException) -> BaseException:
-    flattened = _flatten_exception_group(exc)
-    if any(not isinstance(item, Exception) for item in flattened):
-        return exc
-    for item in flattened:
-        if isinstance(item, UNCATCHABLE_ERRORS):
-            return item
-    if len(flattened) == 1:
-        return flattened[0]
-    return exc
-
-
-async def _run_task_group(
-    total: int,
-    starter: Callable[[anyio.abc.TaskGroup, list[Any]], None],
-) -> list[Any]:
     results: list[Any] = [_UNSET] * total
-    pending_exc: BaseException | None = None
+    cursor = iter(range(total))
+
+    async def worker() -> None:
+        for index in cursor:
+            results[index] = await run_item(index)
+
+    failure: BaseException | None = None
     try:
-        async with anyio.create_task_group() as task_group:
-            starter(task_group, results)
+        async with anyio.create_task_group() as tg:
+            for _ in range(total if limit is None else min(limit, total)):
+                tg.start_soon(worker)
     except BaseException as exc:
-        unwrapped = _unwrap_task_group_error(exc)
-        if unwrapped is exc:
+        failure = _unwrap(exc)
+        if failure is exc:
             raise
-        pending_exc = unwrapped
-    if pending_exc is not None:
-        raise pending_exc
+    if failure is not None:
+        raise failure  # outside ``except``: keeps the leaf's own __cause__ chain
     if any(item is _UNSET for item in results):
-        await anyio.lowlevel.checkpoint()
-        raise StreamletError(
-            "Parallel branch cancelled unexpectedly",
-            retryable=False,
-        )
+        raise StreamletError("Parallel branch cancelled unexpectedly")
     return results
 
 
-async def _run_parallel_branch(
-    branch: Callable[[], Awaitable[_T]],
-    index: int,
-    results: list[Any],
-    cancel_scope: anyio.CancelScope,
-) -> None:
-    try:
-        results[index] = await branch()
-    except anyio.get_cancelled_exc_class():
-        cancel_scope.cancel()
-        raise
+def _unwrap(exc: BaseException) -> BaseException:
+    leaves = _leaves(exc)
+    if any(not isinstance(leaf, Exception) for leaf in leaves):
+        return exc
+    for leaf in leaves:
+        if isinstance(leaf, FlowDefinitionError):
+            return leaf
+    return leaves[0] if len(leaves) == 1 else exc
+
+
+def _leaves(exc: BaseException) -> list[BaseException]:
+    children = getattr(exc, "exceptions", None)
+    if not isinstance(children, tuple):
+        return [exc]
+    return [leaf for child in children for leaf in _leaves(child)]

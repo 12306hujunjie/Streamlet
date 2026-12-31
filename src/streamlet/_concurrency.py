@@ -22,7 +22,10 @@ async def _run_parallel(
     total = len(branches)
     if total == 1:
         return [await branches[0]()]
-    limiter = anyio.CapacityLimiter(concurrency) if concurrency is not None else None
+    if concurrency is not None:
+        return await _run_indexed_pool(
+            total, lambda index: branches[index](), concurrency=concurrency
+        )
 
     def _start(task_group: anyio.abc.TaskGroup, results: list[Any]) -> None:
         for index in range(total):
@@ -31,7 +34,6 @@ async def _run_parallel(
                 branches[index],
                 index,
                 results,
-                limiter,
                 task_group.cancel_scope,
             )
 
@@ -108,15 +110,10 @@ async def _run_parallel_branch(
     branch: Callable[[], Awaitable[_T]],
     index: int,
     results: list[Any],
-    limiter: anyio.CapacityLimiter | None,
     cancel_scope: anyio.CancelScope,
 ) -> None:
     try:
-        if limiter is None:
-            results[index] = await branch()
-        else:
-            async with limiter:
-                results[index] = await branch()
+        results[index] = await branch()
     except anyio.get_cancelled_exc_class():
         cancel_scope.cancel()
         raise

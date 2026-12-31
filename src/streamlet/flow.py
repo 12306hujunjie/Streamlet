@@ -7,6 +7,7 @@ from collections.abc import Callable, Coroutine, Iterable, Mapping
 from typing import (
     Any,
     Generic,
+    Literal,
     ParamSpec,
     Protocol,
     TypeVar,
@@ -100,6 +101,7 @@ def each(body: Flow[OutT], *, concurrency: int | None = None) -> Flow[list[OutT]
 def route(
     branches: Mapping[Any, Flow[OutT]],
     *,
+    key: Callable[[Any], Any] | None = None,
     default: None = None,
 ) -> Flow[OutT]: ...
 
@@ -108,6 +110,7 @@ def route(
 def route(
     branches: Mapping[Any, Flow[OutT]],
     *,
+    key: Callable[[Any], Any] | None = None,
     default: Flow[_AltT] | None,
 ) -> Flow[OutT | _AltT]: ...
 
@@ -115,30 +118,37 @@ def route(
 def route(
     branches: Mapping[Any, Flow[Any]],
     *,
+    key: Callable[[Any], Any] | None = None,
     default: Flow[Any] | None = None,
 ) -> Flow[Any]:
-    """Construct a conditional routing :class:`Flow` keyed by upstream output."""
+    """Construct a conditional routing :class:`Flow`.
+
+    When ``key`` is omitted, the upstream output itself is used as the branch
+    lookup key and is consumed (branches receive no upstream value). When
+    ``key`` is provided (sync or async), ``key(upstream)`` selects the branch
+    while the original upstream object is forwarded directly to that branch.
+    """
     if not isinstance(branches, Mapping):
         raise FlowDefinitionError(
             f"route() expects a Mapping of branches, got {type(branches).__name__!r}"
         )
     branch_items: list[tuple[Any, Flow[Any]]] = []
     ellipsis_default: Flow[Any] | None = None
-    for key, branch in branches.items():
-        if key is Ellipsis:
+    for branch_key, branch in branches.items():
+        if branch_key is Ellipsis:
             if default is not None:
                 raise FlowDefinitionError(
                     "Cannot specify both '...' branch and default= in route()"
                 )
             ellipsis_default = _require_flow(branch)
         else:
-            branch_items.append((key, _require_flow(branch)))
+            branch_items.append((branch_key, _require_flow(branch)))
     default_node = (
         ellipsis_default
         if ellipsis_default is not None
         else (_require_flow(default) if default is not None else None)
     )
-    return Route(branches=tuple(branch_items), default=default_node)
+    return Route(branches=tuple(branch_items), default=default_node, key=key)
 
 
 def loop(
@@ -146,9 +156,15 @@ def loop(
     *,
     until: Callable[[OutT], Any] | None = None,
     max_steps: int = 100,
+    on_exhausted: Literal["return", "raise"] = "return",
 ) -> Flow[OutT]:
     """Repeat ``body`` up to ``max_steps`` times, stopping when ``until`` holds."""
-    return Loop(body=_require_flow(body), max_steps=max_steps, until=until)
+    return Loop(
+        body=_require_flow(body),
+        max_steps=max_steps,
+        until=until,
+        on_exhausted=on_exhausted,
+    )
 
 
 # --- @node Decorator & Typed Overloads ---

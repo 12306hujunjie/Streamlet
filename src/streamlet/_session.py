@@ -5,9 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from collections.abc import Sequence as PySequence
 from dataclasses import dataclass, replace
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
-from streamlet._context import NO_PIPE
+from streamlet._context import NO_PIPE, FlowContext
 from streamlet._helpers import EMPTY_MAPPING, NodePath
 from streamlet.exceptions import FlowDefinitionError
 from streamlet.spec import NodeSpec
@@ -50,11 +50,26 @@ class EvalContext:
 
 
 class RunSession(Protocol):
-    """Thin engine protocol (1 method + 1 property) consumed by node ``_eval``."""
+    """Thin engine protocol consumed by composite and leaf node ``_eval``."""
 
     @property
     def concurrency(self) -> int | None:
         """Maximum concurrent branches or items, or ``None`` if unbounded."""
+
+    @property
+    def has_events(self) -> bool:
+        """Return ``True`` when at least one :class:`EventSink` is attached."""
+
+    def make_control_context(self, node_path: str) -> FlowContext:
+        """Build a read-only :class:`FlowContext` for control-flow callbacks."""
+
+    async def emit_control_event(
+        self,
+        kind: Literal["route.decided", "each.started", "loop.step"],
+        node_path: str,
+        detail: Mapping[str, Any],
+    ) -> None:
+        """Emit a control-flow progress event when an event sink is active."""
 
     async def run_leaf(
         self,

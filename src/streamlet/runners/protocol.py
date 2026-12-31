@@ -15,7 +15,7 @@ class FlowRunner(Protocol):
 
     Structural ``Protocol``: no base class inheritance is required (optional
     explicit inheritance lets ``mypy``/IDEs verify signatures at definition
-    time). Implement as a class and register via ``Runtime(runner=...)``.
+    time). Implement as a class and register via ``Runtime.from_runner(...)``.
 
     Required method:
         ``async def arun(self, flow, args=(), kwargs=EMPTY_MAPPING, *,

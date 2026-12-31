@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Coroutine, Iterator, Mapping
+from collections.abc import Callable, Coroutine, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
+from types import EllipsisType
 from typing import Any, Generic, ParamSpec, TypeVar, cast, overload
 
 from streamlet import _helpers, _session
-from streamlet._helpers import NodePath
+from streamlet._helpers import EMPTY_MAPPING, NodePath
 from streamlet._session import EvalContext, RunSession
 from streamlet.exceptions import ErrorRecord, FlowDefinitionError
 from streamlet.nodes.base import Flow
@@ -64,6 +65,37 @@ class Node(Flow[R_co], Generic[P, R_co]):
         _helpers.require_non_empty_str("Node name", name)
         return Node(replace(self.spec, name=name))
 
+    def with_options(
+        self,
+        *,
+        name: str | EllipsisType = ...,
+        tags: Iterable[str] | str | None | EllipsisType = ...,
+        retry: int | RetryPolicy | None | EllipsisType = ...,
+        timeout: float | None | EllipsisType = ...,
+        metadata: Mapping[str, Any] | None | EllipsisType = ...,
+    ) -> Node[P, R_co]:
+        """Return a new immutable :class:`Node` with updated operational options."""
+        updates: dict[str, Any] = {}
+        if not isinstance(name, EllipsisType):
+            _helpers.require_non_empty_str("Node name", name)
+            updates["name"] = name
+        if not isinstance(tags, EllipsisType):
+            updates["tags"] = _helpers.normalize_tags(tags)
+        if not isinstance(retry, EllipsisType):
+            if retry is None or isinstance(retry, RetryPolicy):
+                updates["retry"] = retry
+            else:
+                updates["retry"] = RetryPolicy(
+                    max_attempts=_helpers.validate_positive_int("retry", retry)
+                )
+        if not isinstance(timeout, EllipsisType):
+            updates["timeout"] = timeout
+        if not isinstance(metadata, EllipsisType):
+            updates["metadata"] = EMPTY_MAPPING if metadata is None else metadata
+        if not updates:
+            return self
+        return Node(replace(self.spec, **updates))
+
     @overload
     def with_fallback(self, fallback: None) -> Node[P, R_co]: ...
 
@@ -111,14 +143,11 @@ class Node(Flow[R_co], Generic[P, R_co]):
         return iter(())
 
     def hash_tokens(self) -> list[Any]:
-        """Return deterministic structure-hash tokens for this leaf node."""
+        """Return semantic structure-hash tokens (excluding timeout/retry/tags)."""
         return [
             "Node",
             _helpers.qualified_name(self.spec.fn),
             self.spec.name,
-            sorted(self.spec.tags),
-            self.spec.timeout,
-            _retry_hash_tokens(self.spec.retry),
             _helpers.qualified_name(self.spec.fallback)
             if self.spec.fallback is not None
             else None,
@@ -142,23 +171,6 @@ class Node(Flow[R_co], Generic[P, R_co]):
         if self.spec.fallback is not None:
             parts.append("fallback=...")
         return f"Node({', '.join(parts)})"
-
-
-def _retry_hash_tokens(policy: RetryPolicy | None) -> list[Any] | None:
-    if policy is None:
-        return None
-    return [
-        policy.max_attempts,
-        policy.delay_seconds,
-        policy.backoff_factor,
-        policy.max_delay_seconds,
-        policy.max_total_seconds,
-        [_helpers.qualified_name(exc_type) for exc_type in policy.retry_on],
-        policy.jitter,
-        _helpers.qualified_name(policy.retry_if)
-        if policy.retry_if is not None
-        else None,
-    ]
 
 
 __all__ = ["Node"]

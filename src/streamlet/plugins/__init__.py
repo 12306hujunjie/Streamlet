@@ -1,4 +1,4 @@
-"""Layer 6b: Middleware protocol, execution context/outcomes, and built-in middlewares.
+"""Layer 6b: Middleware protocol, execution context, and behavioral middlewares.
 
 The :class:`Middleware` ``@runtime_checkable`` protocol requires **no base
 class inheritance** (explicit inheritance is optional for static checks);
@@ -8,16 +8,16 @@ defining ``async def __call__(self, call, call_next)``.
 Companion 1-to-1 protocol packages:
 - :mod:`streamlet.serializers` (:class:`Serializer`)
 - :mod:`streamlet.storage` (:class:`StateStore`)
+- :mod:`streamlet.events` (:class:`EventSink`)
 - :mod:`streamlet.executors` (:class:`NodeExecutor`)
 - :mod:`streamlet.runners` (:class:`FlowRunner`)
 
-Built-in middleware plugins shipped in ``streamlet.plugins``:
-- Core middlewares (5): :class:`FallbackMiddleware`,
+Built-in behavioral middleware plugins shipped in ``streamlet.plugins`` (5):
+- Core (4, enabled by default): :class:`FallbackMiddleware`,
   :class:`RetryMiddleware`, :class:`PydanticValidationMiddleware`,
-  :class:`TimeoutMiddleware`, :class:`LoggingMiddleware`
-- Opt-in stateful plugins (2, backed by :class:`~streamlet.storage.StateStore`,
-  never enabled by default): :class:`RunTrackerMiddleware`,
-  :class:`CheckpointMiddleware`
+  :class:`TimeoutMiddleware`
+- Opt-in stateful (1, backed by :class:`~streamlet.storage.StateStore`,
+  never enabled by default): :class:`CheckpointMiddleware`
 """
 
 from __future__ import annotations
@@ -55,19 +55,9 @@ from streamlet.plugins.checkpoint import (
 from streamlet.plugins.fallback import (
     FallbackMiddleware as FallbackMiddleware,
 )
-from streamlet.plugins.logging import LoggingMiddleware as LoggingMiddleware
 from streamlet.plugins.protocol import Middleware as Middleware
 from streamlet.plugins.retry import RetryMiddleware as RetryMiddleware
 from streamlet.plugins.timeout import TimeoutMiddleware as TimeoutMiddleware
-from streamlet.plugins.tracker import (
-    NodeState as NodeState,
-)
-from streamlet.plugins.tracker import (
-    NodeStatus as NodeStatus,
-)
-from streamlet.plugins.tracker import (
-    RunTrackerMiddleware as RunTrackerMiddleware,
-)
 from streamlet.plugins.validation import (
     PydanticValidationMiddleware as PydanticValidationMiddleware,
 )
@@ -86,15 +76,10 @@ __all__ = [
     "NodeCall",
     "run_node_callable",
     "run_node_callable_sync",
-    # 5 core middleware plugins (5)
+    # 5 behavioral middleware plugins (5)
     "FallbackMiddleware",
     "RetryMiddleware",
     "PydanticValidationMiddleware",
     "TimeoutMiddleware",
-    "LoggingMiddleware",
-    # 2 opt-in stateful middleware plugins & records (4)
-    "RunTrackerMiddleware",
-    "NodeState",
-    "NodeStatus",
     "CheckpointMiddleware",
 ]

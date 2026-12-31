@@ -1,13 +1,15 @@
-"""Layer 4a: Flow base class, sequential >> operator hook, and hash slot."""
+"""Layer 4a: Flow base class, Sequence node, and associative flatten_sequence."""
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from collections.abc import Sequence as PySequence
+from dataclasses import dataclass
 from typing import Any, Generic, TypeVar, cast
 
-from streamlet import _session
+from streamlet import _helpers, _session
+from streamlet._context import NO_PIPE
 from streamlet._helpers import NodePath
 from streamlet._session import EvalContext, RunSession
 from streamlet.exceptions import FlowDefinitionError
@@ -75,7 +77,7 @@ class Flow(ABC, Generic[OutT_co]):
 
     def __rshift__(self, other: Flow[_NextT]) -> Flow[_NextT]:
         """Compose this flow sequentially with ``other``."""
-        return cast(Flow[_NextT], _build_sequence(self, _require_flow(other)))
+        return cast(Flow[_NextT], flatten_sequence(self, _require_flow(other)))
 
     def default_name(self) -> str:
         """Return the default display flow name derived from this node."""
@@ -104,24 +106,63 @@ class Flow(ABC, Generic[OutT_co]):
         return f"Flow({self.format_expr()})"
 
 
-# --- Private Sequence Builder Hook & Helpers ---
+@dataclass(frozen=True, slots=True, repr=False)
+class Sequence(Flow[OutT_co]):
+    """Sequential pipeline node with automatic associative flattening."""
+
+    nodes: tuple[Flow[Any], ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "nodes", _flatten_nodes(self.nodes))
+
+    def _needs_grouping(self) -> bool:
+        return True
+
+    def children_with_segments(self) -> Iterator[tuple[NodePath, Flow[Any]]]:
+        """Yield sequential children under ``s{index}`` segments."""
+        for index, item in enumerate(self.nodes):
+            yield ((_helpers.sequence_segment(index),), item)
+
+    def hash_tokens(self) -> list[Any]:
+        """Return structure-hash tokens for this sequence."""
+        return ["Sequence", len(self.nodes)]
+
+    def format_expr(self) -> str:
+        """Format this sequence with ``>>`` separators."""
+        return " >> ".join(_format_grouped(child) for child in self.nodes)
+
+    async def _eval(self, session: RunSession, ctx: EvalContext) -> Any:
+        current_ctx = ctx
+        result: Any = NO_PIPE
+        for index, child in enumerate(self.nodes):
+            result = await child._eval(
+                session,
+                current_ctx.enter(_helpers.sequence_segment(index)),
+            )
+            current_ctx = ctx.with_pipe(result)
+        return result
 
 
-_SEQUENCE_BUILDER: Callable[..., Flow[Any]] | None = None
+def flatten_sequence(*nodes: Flow[Any]) -> Flow[Any]:
+    """Compose nodes sequentially with associative flattening."""
+    flat = _flatten_nodes(nodes)
+    if len(flat) == 1:
+        return flat[0]
+    return Sequence(nodes=flat)
 
 
-def _register_sequence_builder(builder: Callable[..., Flow[Any]]) -> None:
-    global _SEQUENCE_BUILDER
-    _SEQUENCE_BUILDER = builder
+# --- Private Formatting & Coercion Helpers ---
 
 
-def _build_sequence(left: Flow[Any], right: Flow[Any]) -> Flow[Any]:
-    if _SEQUENCE_BUILDER is None:
-        raise RuntimeError(
-            "Streamlet sequence builder is not registered; "
-            "import 'streamlet.nodes' first"
-        )
-    return _SEQUENCE_BUILDER(left, right)
+def _flatten_nodes(nodes: Iterable[Flow[Any]]) -> tuple[Flow[Any], ...]:
+    flat = [
+        inner
+        for item in nodes
+        for inner in (item.nodes if isinstance(item, Sequence) else (item,))
+    ]
+    if not flat:
+        raise FlowDefinitionError("Sequence requires at least one node")
+    return tuple(flat)
 
 
 def _format_grouped(node: Flow[Any]) -> str:
@@ -141,4 +182,4 @@ def _require_flow(obj: Any) -> Flow[Any]:
     raise FlowDefinitionError(f"Expected Flow, got {type(obj).__name__!r}")
 
 
-__all__ = ["Flow"]
+__all__ = ["Flow", "Sequence", "flatten_sequence"]

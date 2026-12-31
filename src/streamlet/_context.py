@@ -9,7 +9,7 @@ import time
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from contextlib import AbstractContextManager
 from contextvars import ContextVar, Token
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from typing import Any, Final, TypeAlias
 
 import anyio
@@ -17,10 +17,11 @@ import anyio.from_thread
 import anyio.lowlevel
 import anyio.to_thread
 
-from streamlet import _helpers
+from streamlet import _helpers, _validation
 from streamlet._helpers import EMPTY_MAPPING
+from streamlet.events.protocol import EventSink, FlowEvent
 from streamlet.exceptions import ErrorRecord, FlowDefinitionError, StreamletError
-from streamlet.spec import NodeSpec, RetryPolicy
+from streamlet.spec import NodeSpec, RetryPolicy, resolve_node_ref
 from streamlet.storage.protocol import StateStore
 
 NextCall: TypeAlias = Callable[["NodeCall"], Awaitable[Any]]
@@ -39,6 +40,23 @@ class _NoPipeType:
 NO_PIPE: Final[_NoPipeType] = _NoPipeType()
 
 
+class _CallTracker:
+    """Per-leaf mutable attempt/outcome tracker isolated per NodeCall invocation."""
+
+    __slots__ = ("attempt", "fallback_used", "cached", "started_at")
+
+    def __init__(
+        self,
+        attempt: int = 1,
+        *,
+        started_at: float | None = None,
+    ) -> None:
+        self.attempt = attempt
+        self.fallback_used = False
+        self.cached = False
+        self.started_at = started_at
+
+
 # --- Per-Run Isolated State View ---
 
 
@@ -46,8 +64,8 @@ class RunState:
     """Run-scoped key-value state view backed by an injected :class:`StateStore`.
 
     All keys are isolated under ``f"state:{run_id}"`` so user workflow state
-    never collides with ``RunTrackerMiddleware`` (``trace:{run_id}``) or
-    ``CheckpointMiddleware`` (``checkpoint:{run_id}``).
+    never collides with :class:`~streamlet.events.RunTracker` (``trace:{run_id}``)
+    or :class:`~streamlet.plugins.CheckpointMiddleware` (``checkpoint:{run_id}``).
 
     Use ``await ctx.state.<method>(...)`` in ``async def`` nodes, and
     ``ctx.state.<method>_sync(...)`` in plain ``def`` nodes running on worker
@@ -61,8 +79,7 @@ class RunState:
             raise TypeError(
                 f"store must implement StateStore, got {type(store).__name__}"
             )
-        if not isinstance(run_id, str) or not run_id.strip():
-            raise ValueError("run_id must be a non-empty string")
+        _helpers.validate_non_empty_str("run_id", run_id)
         self._store = store
         self._run_id = run_id
         self._namespace = f"state:{run_id}"
@@ -155,12 +172,21 @@ class NodeContext:
     path: str
     attempt: int = 1
     last_error: ErrorRecord | None = None
+    name: str = ""
+    args: tuple[Any, ...] = ()
+    kwargs: Mapping[str, Any] = EMPTY_MAPPING
     _remaining_timeout: Callable[[], float | None] | None = field(
         default=None, repr=False, compare=False
     )
     _is_cancelled: Callable[[], bool] | None = field(
         default=None, repr=False, compare=False
     )
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "args", tuple(self.args))
+        object.__setattr__(
+            self, "kwargs", _helpers.freeze_mapping(self.kwargs, recursive=False)
+        )
 
     def remaining_timeout(self) -> float | None:
         """Return remaining seconds for this attempt, or ``None`` if unbounded."""
@@ -175,7 +201,17 @@ class NodeContext:
         return self._is_cancelled()
 
     def __reduce__(self) -> tuple[Any, ...]:
-        return (NodeContext, (self.path, self.attempt, self.last_error))
+        return (
+            NodeContext,
+            (
+                self.path,
+                self.attempt,
+                self.last_error,
+                self.name,
+                self.args,
+                self.kwargs,
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,6 +260,8 @@ class NodeCall:
     last_error: ErrorRecord | None = None
     state: RunState | None = field(default=None, repr=False, compare=False)
     _deadline_mono: float | None = field(default=None, repr=False, compare=False)
+    _tracker: _CallTracker | None = field(default=None, repr=False, compare=False)
+    _event_sink: EventSink | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "args", tuple(self.args))
@@ -232,6 +270,11 @@ class NodeCall:
         )
         object.__setattr__(self, "metadata", _helpers.freeze_mapping(self.metadata))
 
+    @property
+    def latest_attempt(self) -> int:
+        """Return the latest attempt number observed for this leaf invocation."""
+        return self._tracker.attempt if self._tracker is not None else self.attempt
+
     def remaining_timeout(self) -> float | None:
         """Return remaining seconds for this attempt, or ``None`` if unbounded."""
         return _compute_remaining_timeout(self._deadline_mono, self.timeout)
@@ -239,6 +282,90 @@ class NodeCall:
     def is_cancelled(self) -> bool:
         """Return ``True`` when cancellation or timeout has been signaled."""
         return self.cancel_event is not None and self.cancel_event.is_set()
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this invocation envelope into a JSON-friendly dictionary."""
+        ref = self.spec.ref
+        if ref is None:
+            raise ValueError(
+                f"Cannot serialize NodeCall to dict: function for node "
+                f"{self.spec.name!r} is not an importable top-level symbol "
+                "(spec.ref is None)"
+            )
+        return {
+            "run_id": self.run_id,
+            "flow_name": self.flow_name,
+            "node_path": self.node_path,
+            "spec": {
+                "ref": [ref[0], ref[1]],
+                "name": self.spec.name,
+                "is_async": self.spec.is_async,
+                "tags": sorted(self.spec.tags),
+                "timeout": self.spec.timeout,
+                "metadata": _encode_call_value(self.spec.metadata),
+            },
+            "args": [_encode_call_value(arg) for arg in self.args],
+            "kwargs": {k: _encode_call_value(v) for k, v in self.kwargs.items()},
+            "attempt": self.attempt,
+            "timeout": self.remaining_timeout(),
+            "metadata": _encode_call_value(self.metadata),
+            "structure_hash": self.structure_hash,
+            "last_error": (
+                self.last_error.to_dict() if self.last_error is not None else None
+            ),
+        }
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        store: StateStore | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> NodeCall:
+        """Reconstruct a :class:`NodeCall` from a :meth:`to_dict` mapping."""
+        if not isinstance(data, Mapping):
+            raise TypeError(
+                f"NodeCall.from_dict() expects a Mapping, got {type(data).__name__}"
+            )
+        if store is not None and not isinstance(store, StateStore):
+            raise TypeError(
+                f"store must implement StateStore, got {type(store).__name__}"
+            )
+        spec_data = data["spec"]
+        if not isinstance(spec_data, Mapping):
+            raise TypeError("NodeCall.spec must be a Mapping")
+        ref = spec_data["ref"]
+        if not isinstance(ref, (list, tuple)) or len(ref) != 2:
+            raise ValueError("NodeCall.spec.ref must be a 2-element [module, qualname]")
+        fn = resolve_node_ref(ref[0], ref[1])
+        spec = NodeSpec(
+            name=spec_data["name"],
+            fn=fn,
+            is_async=spec_data["is_async"],
+            tags=frozenset(spec_data.get("tags", ())),
+            timeout=spec_data.get("timeout"),
+            metadata=spec_data.get("metadata") or EMPTY_MAPPING,
+        )
+        run_id = data["run_id"]
+        run_state = RunState(store, run_id) if store is not None else None
+        raw_error = data.get("last_error")
+        last_error = ErrorRecord.from_dict(raw_error) if raw_error is not None else None
+        return cls(
+            run_id=run_id,
+            flow_name=data["flow_name"],
+            node_path=data["node_path"],
+            spec=spec,
+            args=tuple(data.get("args", ())),
+            kwargs=data.get("kwargs") or EMPTY_MAPPING,
+            attempt=data.get("attempt", 1),
+            timeout=data.get("timeout"),
+            metadata=data.get("metadata") or EMPTY_MAPPING,
+            structure_hash=data.get("structure_hash", ""),
+            cancel_event=cancel_event,
+            last_error=last_error,
+            state=run_state,
+        )
 
     def __reduce__(self) -> tuple[Any, ...]:
         state = {
@@ -249,7 +376,25 @@ class NodeCall:
         return (_reconstruct_node_call, (state,))
 
 
-# --- Node Invocation & Cancellation Helpers ---
+# --- Shared Event Emission, Invocation & Cancellation Helpers ---
+
+
+async def _emit_event(
+    sink: EventSink | None,
+    event: FlowEvent,
+    *,
+    shield: bool = False,
+) -> None:
+    if sink is None:
+        return
+    if not shield:
+        await sink.emit(event)
+        return
+    with anyio.CancelScope(shield=True):
+        try:
+            await sink.emit(event)
+        except Exception:
+            return
 
 
 def _is_current_task_cancelled() -> bool:
@@ -274,40 +419,40 @@ async def _check_not_cancelled(
         )
 
 
-def run_node_callable_sync(call: NodeCall) -> Any:
-    """Invoke a synchronous ``NodeCall`` with :func:`current_context` mounted."""
-    if call.spec.is_async:
-        raise TypeError(
-            f"Async node {call.spec.name!r} cannot run via run_node_callable_sync(); "
-            "use run_node_callable() instead"
-        )
+def _invoke_sync_with_context(
+    call: NodeCall,
+    fn: Callable[..., Any],
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any],
+) -> Any:
     finished = False
     try:
         with use_flow_context(_build_flow_context(call, is_finished=lambda: finished)):
             return _check_sync_result(
                 call.spec,
-                call.spec.fn(*call.args, **call.kwargs),
+                fn(*args, **kwargs),
                 node_path=call.node_path,
             )
     finally:
         finished = True
 
 
-async def run_node_callable(call: NodeCall) -> Any:
-    """Invoke a sync or async ``NodeCall`` with :func:`current_context` mounted.
-
-    Async nodes execute directly on the active event loop; synchronous nodes
-    are offloaded to an AnyIO worker thread so they do not block the loop and
-    can safely call ``ctx.state.*_sync()``.
-    """
+async def _invoke_with_context(
+    call: NodeCall,
+    fn: Callable[..., Any],
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any],
+    *,
+    is_async: bool,
+) -> Any:
     cancel_event = call.cancel_event
-    if call.spec.is_async:
+    if is_async:
         finished = False
         try:
             with use_flow_context(
                 _build_flow_context(call, is_finished=lambda: finished)
             ):
-                return await call.spec.fn(*call.args, **call.kwargs)
+                return await fn(*args, **kwargs)
         except anyio.get_cancelled_exc_class():
             if cancel_event is not None:
                 cancel_event.set()
@@ -316,8 +461,11 @@ async def run_node_callable(call: NodeCall) -> Any:
             finished = True
     try:
         return await anyio.to_thread.run_sync(
-            run_node_callable_sync,
+            _invoke_sync_with_context,
             call,
+            fn,
+            args,
+            kwargs,
             abandon_on_cancel=True,
         )
     except anyio.get_cancelled_exc_class():
@@ -326,73 +474,76 @@ async def run_node_callable(call: NodeCall) -> Any:
         raise
 
 
-# --- Attempt Tracking Across Fallback, Retry & Tracker Middlewares ---
+def run_node_callable_sync(call: NodeCall, *, validate: bool = False) -> Any:
+    """Invoke a synchronous ``NodeCall`` with :func:`current_context` mounted."""
+    _helpers.validate_bool("validate", validate)
+    if call.spec.is_async:
+        raise TypeError(
+            f"Async node {call.spec.name!r} cannot run via run_node_callable_sync(); "
+            "use run_node_callable() instead"
+        )
+    plan, effective_call = _prepare_validated_call(call, validate=validate)
+    result = _invoke_sync_with_context(
+        effective_call,
+        effective_call.spec.fn,
+        effective_call.args,
+        effective_call.kwargs,
+    )
+    if plan is None:
+        return result
+    return _validation._validate_output(
+        plan,
+        result,
+        node_name=effective_call.spec.name,
+        node_path=effective_call.node_path,
+    )
 
 
-_CURRENT_ATTEMPT_BOX: ContextVar[list[int] | None] = ContextVar(
-    "streamlet_current_attempt_box", default=None
-)
+async def run_node_callable(call: NodeCall, *, validate: bool = False) -> Any:
+    """Invoke a sync or async ``NodeCall`` with :func:`current_context` mounted.
+
+    Async nodes execute directly on the active event loop; synchronous nodes
+    are offloaded to an AnyIO worker thread so they do not block the loop and
+    can safely call ``ctx.state.*_sync()``. Pass ``validate=True`` on remote
+    JSON workers to coerce plain dictionaries back into Pydantic models and
+    validate outputs.
+    """
+    _helpers.validate_bool("validate", validate)
+    plan, effective_call = _prepare_validated_call(call, validate=validate)
+    result = await _invoke_with_context(
+        effective_call,
+        effective_call.spec.fn,
+        effective_call.args,
+        effective_call.kwargs,
+        is_async=effective_call.spec.is_async,
+    )
+    if plan is None:
+        return result
+    return _validation._validate_output(
+        plan,
+        result,
+        node_name=effective_call.spec.name,
+        node_path=effective_call.node_path,
+    )
+
+
+# --- Private Context Scope, Validation, Serialization & Timeout Helpers ---
 
 
 class _FlowContextScope(AbstractContextManager[FlowContext]):
-    __slots__ = ("_ctx", "_token", "_attempt_token")
+    __slots__ = ("_ctx", "_token")
 
     def __init__(self, ctx: FlowContext) -> None:
         self._ctx = ctx
         self._token: Token[FlowContext | None] | None = None
-        self._attempt_token: Token[list[int] | None] | None = None
 
     def __enter__(self) -> FlowContext:
         self._token = _CURRENT_CONTEXT.set(self._ctx)
-        self._attempt_token = _CURRENT_ATTEMPT_BOX.set(None)
         return self._ctx
 
     def __exit__(self, *_: object) -> None:
-        if self._attempt_token is not None:
-            _CURRENT_ATTEMPT_BOX.reset(self._attempt_token)
         if self._token is not None:
             _CURRENT_CONTEXT.reset(self._token)
-
-
-class _AttemptTrackerScope(AbstractContextManager[list[int]]):
-    __slots__ = ("_box", "_parent", "_token")
-
-    def __init__(self, initial: int | None) -> None:
-        self._box: list[int] | None = [initial] if initial is not None else None
-        self._parent: list[int] | None = None
-        self._token: Token[list[int] | None] | None = None
-
-    def __enter__(self) -> list[int]:
-        self._parent = _CURRENT_ATTEMPT_BOX.get()
-        self._token = _CURRENT_ATTEMPT_BOX.set(self._box)
-        return self._box if self._box is not None else []
-
-    def __exit__(self, *_: object) -> None:
-        if (
-            self._box is not None
-            and self._parent is not None
-            and self._box[0] > self._parent[0]
-        ):
-            self._parent[0] = self._box[0]
-        if self._token is not None:
-            _CURRENT_ATTEMPT_BOX.reset(self._token)
-
-
-def _track_attempts(initial: int) -> AbstractContextManager[list[int]]:
-    return _AttemptTrackerScope(initial)
-
-
-def _record_attempt(attempt: int) -> None:
-    box = _CURRENT_ATTEMPT_BOX.get()
-    if box is not None:
-        box[0] = attempt
-
-
-def _reset_attempt_tracker() -> AbstractContextManager[Any]:
-    return _AttemptTrackerScope(None)
-
-
-# --- Private State, Timeout, and Reconstruction Helpers ---
 
 
 _CURRENT_CONTEXT: ContextVar[FlowContext | None] = ContextVar(
@@ -404,8 +555,42 @@ _LOCAL_ONLY_CALL_FIELDS: Final[frozenset[str]] = frozenset(
         "cancel_event",
         "state",
         "_deadline_mono",
+        "_tracker",
+        "_event_sink",
     }
 )
+
+
+def _prepare_validated_call(
+    call: NodeCall, *, validate: bool
+) -> tuple[_validation._ValidationPlan | None, NodeCall]:
+    if not validate or call.spec.metadata.get("validate") is False:
+        return None, call
+    plan = _validation._get_plan(call.spec.fn, node_name=call.spec.name)
+    validated_args, validated_kwargs, changed = _validation._validate_inputs(
+        plan,
+        call.args,
+        call.kwargs,
+        node_name=call.spec.name,
+        node_path=call.node_path,
+    )
+    effective_call = (
+        replace(call, args=validated_args, kwargs=validated_kwargs) if changed else call
+    )
+    return plan, effective_call
+
+
+def _encode_call_value(value: Any) -> Any:
+    model_dump = getattr(value, "model_dump", None)
+    if callable(model_dump):
+        return model_dump(mode="json")
+    if isinstance(value, ErrorRecord):
+        return value.to_dict()
+    if isinstance(value, Mapping):
+        return {str(k): _encode_call_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_encode_call_value(item) for item in value]
+    return value
 
 
 def _validate_state_key(key: Any) -> None:
@@ -486,6 +671,9 @@ def _build_flow_context(
         path=call.node_path,
         attempt=call.attempt,
         last_error=call.last_error,
+        name=call.spec.name,
+        args=call.args,
+        kwargs=call.kwargs,
         _remaining_timeout=_remaining_timeout,
         _is_cancelled=_is_cancelled,
     )

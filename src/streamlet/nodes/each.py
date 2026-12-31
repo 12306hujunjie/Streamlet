@@ -50,13 +50,22 @@ class Each(Flow[OutT_co]):
         return f"each({rendered_body}{suffix})"
 
     async def _eval(self, session: RunSession, ctx: EvalContext) -> Any:
+        each_path = _helpers.format_node_path(
+            (*ctx.node_path, _helpers.PATH_EACH_CONTROL)
+        )
         items = _validate_each_items(
             _session.extract_single_input(ctx, "each()"),
             node_path=_helpers.format_node_path(ctx.node_path),
         )
+        if session.has_events:
+            await session.emit_control_event(
+                "each.started",
+                each_path,
+                {"total": len(items)},
+            )
         if not items:
             return []
-        limit = session.concurrency if self.concurrency is None else self.concurrency
+        limit = _effective_concurrency(self.concurrency, session.concurrency)
 
         async def _run_item(index: int) -> Any:
             item_path = (*ctx.node_path, _helpers.each_segment(index))
@@ -73,6 +82,16 @@ class Each(Flow[OutT_co]):
             ]
             results = await _concurrency._run_parallel(item_tasks, concurrency=None)
         return [_session.unwrap_pipe(result) for result in results]
+
+
+def _effective_concurrency(
+    each_concurrency: int | None, session_concurrency: int | None
+) -> int | None:
+    if each_concurrency is None:
+        return session_concurrency
+    if session_concurrency is None:
+        return each_concurrency
+    return min(each_concurrency, session_concurrency)
 
 
 def _validate_each_items(value: Any, *, node_path: str | None = None) -> list[Any]:

@@ -7,7 +7,7 @@ import inspect
 import math
 import sys
 from collections.abc import Callable, Iterable, Mapping
-from typing import Any, Final, TypeAlias, cast
+from typing import Any, Final, TypeAlias
 from urllib.parse import quote
 
 from immutables import Map as FrozenMap
@@ -20,6 +20,8 @@ EMPTY_MAPPING: Final[FrozenMap[Any, Any]] = FrozenMap()
 UNCATCHABLE_ERRORS: Final[tuple[type[Exception], ...]] = (FlowDefinitionError,)
 
 PATH_ROUTE_DECISION: Final[str] = "$route"
+PATH_EACH_CONTROL: Final[str] = "$each"
+PATH_LOOP_CONTROL: Final[str] = "$loop"
 PATH_ROUTE_DEFAULT: Final[str] = "r*"
 PATH_EACH_WILDCARD: Final[str] = "e*"
 PATH_LOOP_WILDCARD: Final[str] = "i*"
@@ -90,34 +92,49 @@ def node_segment(name: str) -> str:
 def freeze_mapping(
     mapping: Mapping[Any, Any] | None, *, recursive: bool = True
 ) -> FrozenMap[Any, Any]:
-    """Return an immutable ``immutables.Map`` snapshot of ``mapping``."""
+    """Return an immutable ``immutables.Map`` snapshot of ``mapping``.
+
+    Already-frozen ``immutables.Map`` instances return in O(1) time. Nested
+    ``Mapping`` values are recursively frozen when ``recursive=True``, while
+    user container types (``list``, ``set``, ``bytearray``) keep their original
+    types.
+    """
     if mapping is None or mapping is EMPTY_MAPPING:
         return EMPTY_MAPPING
-    if type(mapping) is FrozenMap and not recursive:
+    if isinstance(mapping, FrozenMap):
         return mapping
-    checked = _require_mapping(mapping)
-    if not checked:
+    if not isinstance(mapping, Mapping):
+        raise TypeError(f"Expected a Mapping, got {type(mapping).__name__}")
+    if not mapping:
         return EMPTY_MAPPING
     if not recursive:
-        return checked if isinstance(checked, FrozenMap) else FrozenMap(checked)
-    return cast(FrozenMap[Any, Any], _freeze_nested_mappings(checked))
-
-
-def freeze_node_mapping(mapping: Mapping[Any, Any] | None) -> FrozenMap[Any, Any]:
-    """Deeply freeze mappings and nested lists/sets/bytearrays for node metadata."""
-    checked = _require_mapping(mapping)
-    if not checked:
-        return EMPTY_MAPPING
-    return FrozenMap({key: _freeze_node_value(value) for key, value in checked.items()})
+        return FrozenMap(mapping)
+    return FrozenMap(
+        {
+            key: (
+                freeze_mapping(value, recursive=True)
+                if isinstance(value, Mapping)
+                else value
+            )
+            for key, value in mapping.items()
+        }
+    )
 
 
 # --- Scalar, String, Exception & Tag Validation ---
 
 
 def require_non_empty_str(label: str, value: Any) -> None:
-    """Ensure ``value`` is a non-empty, non-whitespace string."""
+    """Ensure ``value`` is a non-empty string, raising ``FlowDefinitionError``."""
     if not isinstance(value, str) or not value.strip():
         raise FlowDefinitionError(f"{label} must be a non-empty string")
+
+
+def validate_non_empty_str(name: str, value: Any) -> str:
+    """Ensure ``value`` is a non-empty string, raising ``ValueError``."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-empty string")
+    return value
 
 
 def validate_bool(name: str, value: Any) -> bool:
@@ -182,21 +199,15 @@ def normalize_tags(tags: Iterable[str] | str | None) -> frozenset[str]:
 
 
 def unwrap_callable(fn: Any) -> Any:
-    """Unwrap nested ``staticmethod`` wrappers while preserving ``partial``."""
+    """Unwrap nested ``staticmethod`` wrappers."""
     while isinstance(fn, staticmethod):
         fn = fn.__func__
     return fn
 
 
-def _unwrap_callable_target(fn: Any) -> Any:
-    while isinstance(fn, (staticmethod, functools.partial)):
-        fn = fn.__func__ if isinstance(fn, staticmethod) else fn.func
-    return fn
-
-
 def is_generator_callable(fn: Any) -> bool:
     """Return ``True`` if ``fn`` (or its ``__call__``) is a generator function."""
-    target = _unwrap_callable_target(fn)
+    target = unwrap_callable(fn)
     if inspect.isgeneratorfunction(target) or inspect.isasyncgenfunction(target):
         return True
     if not inspect.isroutine(target) and not isinstance(target, type):
@@ -209,7 +220,7 @@ def is_generator_callable(fn: Any) -> bool:
 
 def is_async_callable(fn: Any) -> bool:
     """Return ``True`` if ``fn`` (or its ``__call__``) is a coroutine callable."""
-    target = _unwrap_callable_target(fn)
+    target = unwrap_callable(fn)
     return inspect.iscoroutinefunction(target) or (
         not inspect.isroutine(target)
         and not isinstance(target, type)
@@ -240,6 +251,12 @@ def inspect_signature(
 def validate_fallback_arity(fallback: Any, *, node_name: str | None = None) -> int:
     """Validate a node ``fallback`` callable and return its call arity (0 or 1)."""
     target = unwrap_callable(fallback)
+    if isinstance(target, functools.partial):
+        raise FlowDefinitionError(
+            "functools.partial is not supported; wrap it in a plain function or "
+            "pass shared values via ctx.state",
+            node_name=node_name,
+        )
     if not callable(target):
         raise FlowDefinitionError(
             f"Node fallback must be callable, got {type(target).__name__!r}",
@@ -310,48 +327,6 @@ def attach_streamlet_note(
 
 
 # --- Private Helpers ---
-
-
-def _require_mapping(mapping: Any) -> Mapping[Any, Any] | None:
-    if mapping is None or type(mapping) is dict or type(mapping) is FrozenMap:
-        return cast(Mapping[Any, Any] | None, mapping)
-    if not isinstance(mapping, Mapping):
-        raise TypeError(f"Expected a Mapping, got {type(mapping).__name__}")
-    return mapping
-
-
-def _freeze_nested_mappings(value: Any) -> Any:
-    if isinstance(value, FrozenMap):
-        changed = False
-        frozen_items: dict[Any, Any] = {}
-        for key, item_value in value.items():
-            frozen_value = _freeze_nested_mappings(item_value)
-            if frozen_value is not item_value:
-                changed = True
-            frozen_items[key] = frozen_value
-        return FrozenMap(frozen_items) if changed else value
-    if isinstance(value, Mapping):
-        return FrozenMap(
-            {
-                key: _freeze_nested_mappings(item_value)
-                for key, item_value in value.items()
-            }
-        )
-    return value
-
-
-def _freeze_node_value(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return FrozenMap(
-            {key: _freeze_node_value(item_value) for key, item_value in value.items()}
-        )
-    if isinstance(value, (list, tuple)):
-        return tuple(_freeze_node_value(item) for item in value)
-    if isinstance(value, (set, frozenset)):
-        return frozenset(_freeze_node_value(item) for item in value)
-    if isinstance(value, bytearray):
-        return bytes(value)
-    return value
 
 
 def _validate_finite_float(name: str, value: Any, *, positive: bool) -> float:

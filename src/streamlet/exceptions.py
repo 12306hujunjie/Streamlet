@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Annotated, Any
 
 
 class StreamletError(Exception):
@@ -93,6 +93,45 @@ class RetryExhaustedError(StreamletError):
             self.__cause__ = last_exception
 
 
+class LoopExhaustedError(StreamletError):
+    """Loop reached ``max_steps`` without ``until`` returning truthy."""
+
+    retryable: bool = False
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        max_steps: int,
+        last_value: Any = None,
+        node_path: str | None = None,
+    ) -> None:
+        self.max_steps = max_steps
+        self.last_value = last_value
+        super().__init__(message, node_path=node_path, retryable=False)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        msg = self.args[0] if self.args else ""
+        return (
+            _reconstruct_loop_exhausted_error,
+            (msg, self.max_steps, self.last_value, self.node_path),
+        )
+
+
+def _reconstruct_loop_exhausted_error(
+    message: str,
+    max_steps: int,
+    last_value: Any,
+    node_path: str | None,
+) -> LoopExhaustedError:
+    return LoopExhaustedError(
+        message,
+        max_steps=max_steps,
+        last_value=last_value,
+        node_path=node_path,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ErrorRecord:
     """Immutable, serializable error snapshot shared across fallbacks and plugins."""
@@ -148,12 +187,17 @@ class ErrorRecord:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this error record into a pure JSON-compatible dictionary."""
-        return _error_record_to_dict(self, frozenset())
+        return _error_record_to_dict(self)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ErrorRecord:
         """Reconstruct an :class:`ErrorRecord` from a :meth:`to_dict` mapping."""
-        return _error_record_from_dict(cls, data)
+        if not isinstance(data, Mapping):
+            raise TypeError(
+                f"ErrorRecord.from_dict() expects a Mapping, got {type(data).__name__}"
+            )
+        wire = _get_error_wire_adapter().validate_python(data)
+        return _wire_to_error_record(cls, wire)
 
     def __reduce__(self) -> tuple[Any, ...]:
         return (
@@ -172,6 +216,61 @@ class ErrorRecord:
 
 
 # --- Private Exception Analysis & Snapshot Helpers ---
+
+
+_ERROR_WIRE_ADAPTER: Any = None
+
+
+def _get_error_wire_adapter() -> Any:
+    global _ERROR_WIRE_ADAPTER
+    if _ERROR_WIRE_ADAPTER is None:
+        from pydantic import (
+            BaseModel,
+            ConfigDict,
+            Field,
+            TypeAdapter,
+            model_validator,
+        )
+
+        class _ErrorRecordWire(BaseModel):
+            model_config = ConfigDict(strict=True)
+
+            type_name: str
+            type_mro: list[str] | tuple[str, ...]
+            message: str
+            cause: _ErrorRecordWire | None = None
+            node_name: str | None = None
+            node_path: str | None = None
+            sub_errors: list[_ErrorRecordWire] | tuple[_ErrorRecordWire, ...] = ()
+            attempts: Annotated[int, Field(ge=1)] = 1
+
+            @model_validator(mode="before")
+            @classmethod
+            def _coerce_mapping(cls, value: Any) -> Any:
+                if isinstance(value, ErrorRecord):
+                    return value.to_dict()
+                if isinstance(value, Mapping) and type(value) is not dict:
+                    return dict(value)
+                return value
+
+        _ErrorRecordWire.model_rebuild()
+        _ERROR_WIRE_ADAPTER = TypeAdapter(_ErrorRecordWire)
+    return _ERROR_WIRE_ADAPTER
+
+
+def _wire_to_error_record(cls: type[ErrorRecord], wire: Any) -> ErrorRecord:
+    return cls(
+        type_name=wire.type_name,
+        type_mro=tuple(wire.type_mro),
+        message=wire.message,
+        cause=(
+            _wire_to_error_record(cls, wire.cause) if wire.cause is not None else None
+        ),
+        node_name=wire.node_name,
+        node_path=wire.node_path,
+        sub_errors=tuple(_wire_to_error_record(cls, sub) for sub in wire.sub_errors),
+        attempts=wire.attempts,
+    )
 
 
 def _safe_str(obj: Any) -> str:
@@ -231,10 +330,6 @@ def _extract_cause(exc: BaseException) -> BaseException | None:
         cause = getattr(exc, "last_exception", None)
     if cause is None and not exc.__suppress_context__:
         cause = exc.__context__
-    if cause is None:
-        sub_exceptions = _exception_group_children(exc)
-        if sub_exceptions is not None:
-            cause = sub_exceptions[0]
     return cause if isinstance(cause, BaseException) else None
 
 
@@ -328,98 +423,19 @@ def _error_record_from_exception(
     )
 
 
-def _error_record_to_dict(record: ErrorRecord, seen: frozenset[int]) -> dict[str, Any]:
-    next_seen = seen | {id(record)}
+def _error_record_to_dict(record: ErrorRecord) -> dict[str, Any]:
     return {
         "type_name": record.type_name,
         "type_mro": list(record.type_mro),
         "message": record.message,
-        "cause": (
-            _error_record_to_dict(record.cause, next_seen)
-            if record.cause is not None and id(record.cause) not in next_seen
-            else None
-        ),
+        "cause": _error_record_to_dict(record.cause)
+        if record.cause is not None
+        else None,
         "node_name": record.node_name,
         "node_path": record.node_path,
-        "sub_errors": [
-            _error_record_to_dict(sub, next_seen)
-            for sub in record.sub_errors
-            if id(sub) not in next_seen
-        ],
+        "sub_errors": [_error_record_to_dict(sub) for sub in record.sub_errors],
         "attempts": record.attempts,
     }
-
-
-def _parse_nested(
-    cls: type[ErrorRecord], raw: Any, *, field_name: str, seen: frozenset[int]
-) -> ErrorRecord:
-    if isinstance(raw, cls):
-        return raw
-    if isinstance(raw, Mapping):
-        return _error_record_from_dict(cls, raw, seen)
-    raise TypeError(
-        f"ErrorRecord.{field_name} must be a Mapping or ErrorRecord, "
-        f"got {type(raw).__name__}"
-    )
-
-
-def _error_record_from_dict(
-    cls: type[ErrorRecord],
-    data: Mapping[str, Any],
-    seen: frozenset[int] = frozenset(),
-) -> ErrorRecord:
-    if not isinstance(data, Mapping):
-        raise TypeError(
-            f"ErrorRecord.from_dict() expects a Mapping, got {type(data).__name__}"
-        )
-    data_id = id(data)
-    if data_id in seen:
-        raise ValueError("Cyclic ErrorRecord mapping")
-    next_seen = seen | {data_id}
-    type_name = data["type_name"]
-    message = data["message"]
-    if not isinstance(type_name, str) or not isinstance(message, str):
-        raise TypeError("ErrorRecord.type_name and message must be str")
-    raw_mro = data["type_mro"]
-    if not isinstance(raw_mro, (list, tuple)) or any(
-        not isinstance(item, str) for item in raw_mro
-    ):
-        raise TypeError("ErrorRecord.type_mro must be a list or tuple of str")
-    node_name = data.get("node_name")
-    node_path = data.get("node_path")
-    if (node_name is not None and not isinstance(node_name, str)) or (
-        node_path is not None and not isinstance(node_path, str)
-    ):
-        raise TypeError("ErrorRecord.node_name and node_path must be str or None")
-    raw_cause = data.get("cause")
-    cause = (
-        None
-        if raw_cause is None
-        else _parse_nested(cls, raw_cause, field_name="cause", seen=next_seen)
-    )
-    raw_subs = data.get("sub_errors", ())
-    if not isinstance(raw_subs, (list, tuple)):
-        raise TypeError(
-            f"ErrorRecord.sub_errors must be a list or tuple, "
-            f"got {type(raw_subs).__name__}"
-        )
-    sub_errors = tuple(
-        _parse_nested(cls, item, field_name="sub_errors", seen=next_seen)
-        for item in raw_subs
-    )
-    attempts = data.get("attempts", 1)
-    if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 1:
-        raise ValueError(f"ErrorRecord.attempts must be an int >= 1, got {attempts!r}")
-    return cls(
-        type_name=type_name,
-        type_mro=tuple(raw_mro),
-        message=message,
-        cause=cause,
-        node_name=node_name,
-        node_path=node_path,
-        sub_errors=sub_errors,
-        attempts=attempts,
-    )
 
 
 __all__ = [
@@ -431,4 +447,5 @@ __all__ = [
     "RoutingError",
     "NodeTimeoutError",
     "RetryExhaustedError",
+    "LoopExhaustedError",
 ]

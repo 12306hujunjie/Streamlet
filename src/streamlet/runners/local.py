@@ -3,41 +3,52 @@
 Execution flows through three explicit layers:
 
 1. :class:`~streamlet.runtime.Runtime` — composition root holding the active
-   :class:`~streamlet.runners.FlowRunner`, assembling default middlewares and
-   :class:`~streamlet.storage.MemoryStore`.
+   :class:`~streamlet.runners.FlowRunner`, assembling default middlewares,
+   :class:`~streamlet.storage.MemoryStore`, and bound event sinks.
 2. :class:`LocalRunner` — pure-DIP runner depending only on protocols
    (:class:`~streamlet.executors.NodeExecutor`,
-   :class:`~streamlet.plugins.Middleware`, and
-   :class:`~streamlet.storage.StateStore`) with zero imports of concrete
-   middlewares, storage backends, or serializers.
-3. ``_LocalRunSession`` — implements :class:`~streamlet._session.RunSession`
-   (1 method + 1 property), executing leaf nodes through the middleware chain
-   while composite nodes evaluate themselves directly.
+   :class:`~streamlet.plugins.Middleware`,
+   :class:`~streamlet.storage.StateStore`, and
+   :class:`~streamlet.events.EventSink`) with zero imports of concrete
+   middlewares, storage backends, event implementations, or serializers.
+3. ``_LocalRunSession`` — implements :class:`~streamlet._session.RunSession`,
+   executing leaf nodes through the middleware chain while composite nodes
+   evaluate themselves directly.
 """
 
 from __future__ import annotations
 
 import functools
 import threading
+import time
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 
 from streamlet import _helpers, _session, nodes
 from streamlet._context import (
     NO_PIPE,
+    FlowContext,
     NextCall,
     NodeCall,
+    NodeContext,
     RunState,
+    _CallTracker,
     _check_not_cancelled,
-    _reset_attempt_tracker,
+    _emit_event,
 )
 from streamlet._helpers import EMPTY_MAPPING, NodePath
 from streamlet._session import EvalContext, _ParallelOutput
-from streamlet.exceptions import FlowDefinitionError, RetryExhaustedError
+from streamlet.events.protocol import EventSink, FlowEvent
+from streamlet.exceptions import (
+    ErrorRecord,
+    FlowDefinitionError,
+    RetryExhaustedError,
+    _error_record_from_exception,
+)
 from streamlet.executors import LocalExecutor, NodeExecutor
 from streamlet.nodes import Flow
 from streamlet.plugins.protocol import Middleware
@@ -50,10 +61,11 @@ class LocalRunner:
     """Default :class:`~streamlet.runners.FlowRunner` executing flows via ``anyio``.
 
     Follows strict Dependency Inversion: imports no concrete middleware classes,
-    storage implementations, or serializers. Default middlewares and
-    :class:`~streamlet.storage.MemoryStore` are assembled and injected by
-    :class:`~streamlet.runtime.Runtime`; direct ``LocalRunner()`` instantiation
-    runs with ``middlewares=()`` and ``store=None`` unless provided explicitly.
+    storage implementations, event sink implementations, or serializers. Default
+    middlewares and :class:`~streamlet.storage.MemoryStore` are assembled and
+    injected by :class:`~streamlet.runtime.Runtime`; direct ``LocalRunner()``
+    instantiation runs with ``middlewares=()``, ``store=None``, and
+    ``event_sink=None`` unless provided explicitly.
     """
 
     default_executor: NodeExecutor = field(default_factory=LocalExecutor)
@@ -62,6 +74,7 @@ class LocalRunner:
     concurrency: int | None = None
     strict_tags: bool = False
     store: StateStore | None = None
+    event_sink: EventSink | None = None
 
     def __post_init__(self) -> None:
         _ensure_protocol(self.default_executor, NodeExecutor, "default_executor")
@@ -76,6 +89,8 @@ class LocalRunner:
         )
         if self.store is not None:
             _ensure_protocol(self.store, StateStore, "store")
+        if self.event_sink is not None:
+            _ensure_protocol(self.event_sink, EventSink, "event_sink")
         object.__setattr__(self, "executors", normalized_executors)
         object.__setattr__(self, "middlewares", normalized_middlewares)
         object.__setattr__(self, "concurrency", validated_concurrency)
@@ -112,6 +127,7 @@ class LocalRunner:
             concurrency=self.concurrency,
             middleware_chain=self._build_chain(limiter),
             run_state=run_state,
+            event_sink=self.event_sink,
         )
         root_ctx = EvalContext(
             node_path=(),
@@ -119,8 +135,7 @@ class LocalRunner:
             entry_kwargs=_helpers.freeze_mapping(kwargs, recursive=False),
             is_entry=True,
         )
-        with _reset_attempt_tracker():
-            return await session.eval_root(flow, root_ctx)
+        return await session.eval_root(flow, root_ctx)
 
     def _select_executor(self, spec: NodeSpec) -> NodeExecutor:
         if not spec.tags:
@@ -173,10 +188,102 @@ class _LocalRunSession:
     concurrency: int | None
     middleware_chain: NextCall
     run_state: RunState | None = None
+    event_sink: EventSink | None = None
+
+    @property
+    def has_events(self) -> bool:
+        return self.event_sink is not None
+
+    def make_control_context(self, node_path: str) -> FlowContext:
+        return FlowContext(
+            run_id=self.run_id,
+            name=self.flow_name,
+            node=NodeContext(path=node_path),
+            metadata=self.metadata,
+            _state=self.run_state,
+        )
+
+    async def emit_control_event(
+        self,
+        kind: Literal["route.decided", "each.started", "loop.step"],
+        node_path: str,
+        detail: Mapping[str, Any],
+    ) -> None:
+        if self.event_sink is None:
+            return
+        await _emit_event(
+            self.event_sink,
+            FlowEvent(
+                kind=kind,
+                run_id=self.run_id,
+                flow_name=self.flow_name,
+                timestamp=time.time(),
+                node_path=node_path,
+                detail=detail,
+            ),
+        )
 
     async def eval_root(self, root: Flow[Any], root_ctx: EvalContext) -> Any:
         """Evaluate ``root`` and unwrap internal pipe sentinels."""
-        return _session.unwrap_pipe(await root._eval(self, root_ctx))
+        sink = self.event_sink
+        if sink is None:
+            return _session.unwrap_pipe(await root._eval(self, root_ctx))
+        started_wall = time.time()
+        started_ns = time.perf_counter_ns()
+        await _emit_event(
+            sink,
+            FlowEvent(
+                kind="flow.started",
+                run_id=self.run_id,
+                flow_name=self.flow_name,
+                timestamp=started_wall,
+            ),
+        )
+        try:
+            result = _session.unwrap_pipe(await root._eval(self, root_ctx))
+        except anyio.get_cancelled_exc_class():
+            await _emit_event(
+                sink,
+                FlowEvent(
+                    kind="flow.cancelled",
+                    run_id=self.run_id,
+                    flow_name=self.flow_name,
+                    timestamp=time.time(),
+                    duration_ms=(time.perf_counter_ns() - started_ns) / 1_000_000.0,
+                    detail={"started_at": started_wall},
+                ),
+                shield=True,
+            )
+            raise
+        except Exception as exc:
+            err_record = _error_record_from_exception(
+                ErrorRecord, exc, seen=frozenset(), include_exception=False
+            )
+            await _emit_event(
+                sink,
+                FlowEvent(
+                    kind="flow.failed",
+                    run_id=self.run_id,
+                    flow_name=self.flow_name,
+                    timestamp=time.time(),
+                    duration_ms=(time.perf_counter_ns() - started_ns) / 1_000_000.0,
+                    detail={"started_at": started_wall},
+                    error=err_record,
+                ),
+            )
+            raise
+        await _emit_event(
+            sink,
+            FlowEvent(
+                kind="flow.succeeded",
+                run_id=self.run_id,
+                flow_name=self.flow_name,
+                timestamp=time.time(),
+                duration_ms=(time.perf_counter_ns() - started_ns) / 1_000_000.0,
+                detail={"started_at": started_wall, "output": result},
+            ),
+        )
+        return result
 
     async def run_leaf(
         self,
@@ -187,6 +294,13 @@ class _LocalRunSession:
         rendered_path = _helpers.format_node_path(node_path)
         args, kwargs = _build_call_args(spec, ctx)
         node_cancel_event = threading.Event()
+        sink = self.event_sink
+        started_wall: float | None = None
+        started_ns = 0
+        if sink is not None:
+            started_wall = time.time()
+            started_ns = time.perf_counter_ns()
+        tracker = _CallTracker(attempt=1, started_at=started_wall)
         call = NodeCall(
             run_id=self.run_id,
             flow_name=self.flow_name,
@@ -200,17 +314,48 @@ class _LocalRunSession:
             structure_hash=self.structure_hash,
             cancel_event=node_cancel_event,
             state=self.run_state,
+            _tracker=tracker,
+            _event_sink=sink,
         )
+        if sink is not None and started_wall is not None:
+            await _emit_event(
+                sink,
+                FlowEvent(
+                    kind="node.started",
+                    run_id=self.run_id,
+                    flow_name=self.flow_name,
+                    timestamp=started_wall,
+                    node_path=rendered_path,
+                    node_name=spec.name,
+                    attempt=1,
+                ),
+            )
         try:
-            return await self.middleware_chain(call)
+            result = await self.middleware_chain(call)
         except anyio.get_cancelled_exc_class():
             node_cancel_event.set()
+            if sink is not None:
+                await _emit_event(
+                    sink,
+                    FlowEvent(
+                        kind="node.cancelled",
+                        run_id=self.run_id,
+                        flow_name=self.flow_name,
+                        timestamp=time.time(),
+                        node_path=rendered_path,
+                        node_name=spec.name,
+                        attempt=tracker.attempt,
+                        duration_ms=(time.perf_counter_ns() - started_ns) / 1_000_000.0,
+                        detail={"started_at": started_wall},
+                    ),
+                    shield=True,
+                )
             raise
         except Exception as exc:
             attempt = (
                 exc.attempts
                 if isinstance(exc, RetryExhaustedError) and exc.attempts is not None
-                else call.attempt
+                else tracker.attempt
             )
             _helpers.attach_streamlet_note(
                 exc,
@@ -219,7 +364,55 @@ class _LocalRunSession:
                 attempt=attempt,
                 run_id=self.run_id,
             )
+            if sink is not None:
+                err_record = _error_record_from_exception(
+                    ErrorRecord,
+                    exc,
+                    seen=frozenset(),
+                    default_origin=(spec.name, rendered_path),
+                    attempts=attempt,
+                    include_exception=False,
+                )
+                await _emit_event(
+                    sink,
+                    FlowEvent(
+                        kind="node.failed",
+                        run_id=self.run_id,
+                        flow_name=self.flow_name,
+                        timestamp=time.time(),
+                        node_path=rendered_path,
+                        node_name=spec.name,
+                        attempt=attempt,
+                        duration_ms=(time.perf_counter_ns() - started_ns) / 1_000_000.0,
+                        detail={
+                            "started_at": started_wall,
+                            "fallback_used": tracker.fallback_used,
+                        },
+                        error=err_record,
+                    ),
+                )
             raise
+        if sink is not None:
+            await _emit_event(
+                sink,
+                FlowEvent(
+                    kind="node.succeeded",
+                    run_id=self.run_id,
+                    flow_name=self.flow_name,
+                    timestamp=time.time(),
+                    node_path=rendered_path,
+                    node_name=spec.name,
+                    attempt=tracker.attempt,
+                    duration_ms=(time.perf_counter_ns() - started_ns) / 1_000_000.0,
+                    detail={
+                        "started_at": started_wall,
+                        "output": result,
+                        "fallback_used": tracker.fallback_used,
+                        "cached": tracker.cached,
+                    },
+                ),
+            )
+        return result
 
 
 # --- Internal Validation, Dispatch, and Call-Arity Helpers ---

@@ -12,7 +12,10 @@ from streamlet.nodes.base import (
     Flow as Flow,
 )
 from streamlet.nodes.base import (
-    _register_sequence_builder,
+    Sequence as Sequence,
+)
+from streamlet.nodes.base import (
+    flatten_sequence as flatten_sequence,
 )
 from streamlet.nodes.each import Each as Each
 from streamlet.nodes.loop import Loop as Loop
@@ -20,12 +23,6 @@ from streamlet.nodes.node import Node as Node
 from streamlet.nodes.parallel import Parallel as Parallel
 from streamlet.nodes.route import Route as Route
 from streamlet.nodes.route import RouteKey as RouteKey
-from streamlet.nodes.sequence import (
-    Sequence as Sequence,
-)
-from streamlet.nodes.sequence import (
-    flatten_sequence as flatten_sequence,
-)
 from streamlet.nodes.tree import (
     NODE_TYPES as NODE_TYPES,
 )
@@ -50,8 +47,6 @@ from streamlet.spec import (
 from streamlet.spec import (
     RetryPolicy as RetryPolicy,
 )
-
-_register_sequence_builder(flatten_sequence)
 
 __all__ = [
     "NODE_TYPES",

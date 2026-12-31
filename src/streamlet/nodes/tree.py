@@ -9,13 +9,12 @@ from typing import Any, Final, TypeAlias, cast
 
 from streamlet._helpers import NodePath
 from streamlet.exceptions import FlowDefinitionError
-from streamlet.nodes.base import Flow
+from streamlet.nodes.base import Flow, Sequence
 from streamlet.nodes.each import Each
 from streamlet.nodes.loop import Loop
 from streamlet.nodes.node import Node
 from streamlet.nodes.parallel import Parallel
 from streamlet.nodes.route import Route
-from streamlet.nodes.sequence import Sequence
 
 # --- Closed 6-Node Union & Canonical Registry ---
 

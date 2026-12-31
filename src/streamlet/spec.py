@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import importlib
 import inspect
 import secrets
@@ -83,32 +84,26 @@ class RetryPolicy:
     """
 
     max_attempts: int = 3
-    delay_seconds: float = 0.1
+    delay: float = 0.1
     backoff_factor: float = 2.0
-    max_delay_seconds: float = 30.0
-    max_total_seconds: float | None = None
+    max_delay: float = 30.0
+    max_total: float | None = None
     retry_on: tuple[type[Exception], ...] = (Exception,)
     jitter: float = 0.0
     retry_if: Callable[[BaseException], bool] | None = field(default=None, hash=False)
 
     def __post_init__(self) -> None:
         max_attempts = _helpers.validate_positive_int("max_attempts", self.max_attempts)
-        delay_seconds = _helpers.validate_non_negative_finite(
-            "delay_seconds", self.delay_seconds
-        )
+        delay = _helpers.validate_non_negative_finite("delay", self.delay)
         backoff_factor = _helpers.validate_positive_finite(
             "backoff_factor", self.backoff_factor
         )
         if backoff_factor < 1.0:
             raise ValueError(f"backoff_factor must be >= 1.0, got {backoff_factor!r}")
-        max_delay_seconds = _helpers.validate_non_negative_finite(
-            "max_delay_seconds", self.max_delay_seconds
-        )
-        max_total_seconds = (
-            _helpers.validate_positive_finite(
-                "max_total_seconds", self.max_total_seconds
-            )
-            if self.max_total_seconds is not None
+        max_delay = _helpers.validate_non_negative_finite("max_delay", self.max_delay)
+        max_total = (
+            _helpers.validate_positive_finite("max_total", self.max_total)
+            if self.max_total is not None
             else None
         )
         jitter = _helpers.validate_non_negative_finite("jitter", self.jitter)
@@ -120,10 +115,10 @@ class RetryPolicy:
         if self.retry_if is not None and not callable(self.retry_if):
             raise FlowDefinitionError("RetryPolicy retry_if must be callable")
         object.__setattr__(self, "max_attempts", max_attempts)
-        object.__setattr__(self, "delay_seconds", delay_seconds)
+        object.__setattr__(self, "delay", delay)
         object.__setattr__(self, "backoff_factor", backoff_factor)
-        object.__setattr__(self, "max_delay_seconds", max_delay_seconds)
-        object.__setattr__(self, "max_total_seconds", max_total_seconds)
+        object.__setattr__(self, "max_delay", max_delay)
+        object.__setattr__(self, "max_total", max_total)
         object.__setattr__(self, "jitter", jitter)
 
     def should_retry(self, exc: BaseException) -> bool:
@@ -147,19 +142,17 @@ class RetryPolicy:
     def compute_delay(self, attempt: int) -> float:
         """Compute bounded exponential backoff delay in seconds for ``attempt``."""
         attempt = _helpers.validate_positive_int("attempt", attempt)
-        if self.max_delay_seconds == 0.0 or self.delay_seconds == 0.0:
+        if self.max_delay == 0.0 or self.delay == 0.0:
             return 0.0
         try:
-            raw_delay = self.delay_seconds * (
-                self.backoff_factor ** max(0, attempt - 1)
-            )
+            raw_delay = self.delay * (self.backoff_factor ** max(0, attempt - 1))
         except OverflowError:
-            raw_delay = self.max_delay_seconds
-        base_delay = min(raw_delay, self.max_delay_seconds)
+            raw_delay = self.max_delay
+        base_delay = min(raw_delay, self.max_delay)
         if self.jitter > 0.0 and base_delay > 0.0:
             unit = secrets.randbelow(1_000_001) / 1_000_000.0
             scaled = base_delay * (1.0 + self.jitter * (2.0 * unit - 1.0))
-            return min(max(0.0, scaled), self.max_delay_seconds)
+            return min(max(0.0, scaled), self.max_delay)
         return base_delay
 
 
@@ -180,6 +173,12 @@ class NodeSpec:
 
     def __post_init__(self) -> None:
         _helpers.require_non_empty_str("NodeSpec name", self.name)
+        if isinstance(self.fn, functools.partial):
+            raise FlowDefinitionError(
+                "functools.partial is not supported; wrap it in a plain function or "
+                "pass shared values via ctx.state",
+                node_name=self.name,
+            )
         if not callable(self.fn):
             raise FlowDefinitionError(
                 f"NodeSpec fn must be callable, got {type(self.fn).__name__!r}",
@@ -209,9 +208,7 @@ class NodeSpec:
                 node_name=self.name,
             )
         object.__setattr__(self, "tags", normalized_tags)
-        object.__setattr__(
-            self, "metadata", _helpers.freeze_node_mapping(self.metadata)
-        )
+        object.__setattr__(self, "metadata", _helpers.freeze_mapping(self.metadata))
         object.__setattr__(
             self, "call_arity", _compute_call_arity(self.fn, node_name=self.name)
         )

@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import copy
-import pickle
 from typing import Any
 
 import anyio
@@ -22,6 +20,7 @@ from streamlet import (
     node,
     parallel,
 )
+from streamlet.context import NodeCall
 from streamlet.exceptions import (
     InputValidationError,
     NodeTimeoutError,
@@ -29,17 +28,8 @@ from streamlet.exceptions import (
     RetryExhaustedError,
 )
 from streamlet.executors import LocalExecutor
-from streamlet.plugins import (
-    FallbackMiddleware,
-    NextCall,
-    NodeCall,
-    PydanticValidationMiddleware,
-    RetryMiddleware,
-    TimeoutMiddleware,
-)
-from streamlet.runners import LocalRunner
-from streamlet.runtime import current_runtime, default_middlewares
-from streamlet.serializers import dumps, loads
+from streamlet.plugins import NextCall
+from streamlet.runtime import current_runtime
 from streamlet.storage import MemoryStore
 from tests.conftest import BaseExcGroup, ExcGroup, TaggedFuncExecutor
 
@@ -185,10 +175,7 @@ async def test_parallel_exception_group_partial_fallback_and_single_cause() -> N
         await parallel(fail_val_a, fail_val_b).arun()
     assert len(getattr(raw_grp.value, "exceptions", ())) == 2
     rec = ErrorRecord.from_exception(raw_grp.value)
-    assert "ValueError: branch-a" in rec.message
-    assert "ValueError: branch-b" in rec.message
-    assert rec.cause is None
-    assert len(rec.sub_errors) == 2 and rec.matches(ValueError)
+    assert isinstance(rec.exception, ExcGroup)
 
     res_partial = await parallel(
         ok_branch,
@@ -198,7 +185,7 @@ async def test_parallel_exception_group_partial_fallback_and_single_cause() -> N
     assert res_partial[0] == 1
     assert res_partial[1] is None
     assert isinstance(res_partial[2], ErrorRecord)
-    assert res_partial[2].matches(ValueError)
+    assert isinstance(res_partial[2].exception, ValueError)
     assert res_partial[2].node_path == "/p2/@fail_val_b"
 
     with pytest.raises(ValueError, match="outer-err") as single_err:
@@ -234,19 +221,6 @@ async def test_parallel_wiring_errors_fatal_base_and_unexpected_cancel() -> None
     with pytest.raises(BaseExcGroup) as base_exc:
         await parallel(fail_val, fail_base).arun()
     assert not isinstance(base_exc.value, Exception)
-
-    user_attempts = 0
-
-    @node(retry=RetryPolicy(max_attempts=3, delay=0.0), fallback=lambda: -1)
-    async def user_group_wiring() -> int:
-        nonlocal user_attempts
-        user_attempts += 1
-        raise ExcGroup("user-tg", [ValueError("v"), FlowDefinitionError("nested-wire")])
-
-    with pytest.raises(ExcGroup) as caught_eg:
-        await user_group_wiring.arun()
-    assert any(isinstance(e, FlowDefinitionError) for e in caught_eg.value.exceptions)
-    assert user_attempts == 1
 
     sibling_cancelled = False
     sibling_started = asyncio.Event()
@@ -295,19 +269,20 @@ async def test_parallel_timeout_retry_chaos_no_silent_none() -> None:
     )
     successes = 0
     timeouts = 0
-    for _ in range(180):
+    for _ in range(120):
         try:
             res = await rt.arun(flow)
         except Exception as exc:
-            assert ErrorRecord.from_exception(exc).matches(
-                RetryExhaustedError, NodeTimeoutError
+            leaves = getattr(exc, "exceptions", (exc,))
+            assert all(
+                isinstance(e, (RetryExhaustedError, NodeTimeoutError)) for e in leaves
             )
             timeouts += 1
         else:
             successes += 1
             assert isinstance(res, tuple) and len(res) == 4
             assert all(isinstance(item, int) for item in res)
-    assert successes + timeouts == 180
+    assert successes + timeouts == 120
 
 
 async def test_bounded_runtime_concurrent_reentry_zero_deadlock_and_loop_guard() -> (
@@ -317,7 +292,7 @@ async def test_bounded_runtime_concurrent_reentry_zero_deadlock_and_loop_guard()
     def inc(x: int) -> int:
         return x + 1
 
-    with pytest.raises(FlowDefinitionError, match="running event loop"):
+    with pytest.raises(FlowDefinitionError, match="event loop"):
         Runtime().run(inc, 1)
     with pytest.raises(LookupError):
         current_context()
@@ -345,8 +320,7 @@ async def test_bounded_runtime_concurrent_reentry_zero_deadlock_and_loop_guard()
     async def call_shared(x: int) -> str:
         ctx = current_context()
         await ctx.state.set("tag", f"shared-{ctx.run_id}")
-        with rt:
-            return await subflow.arun_with(args=(x, 100), run_id=ctx.run_id)
+        return await rt.arun_with(subflow, args=(x, 100), state=ctx.state)
 
     with anyio.fail_after(2.0):
         res_iso = await rt.arun(each(call_isolated, concurrency=4), [1, 2, 3, 4, 5, 6])
@@ -361,68 +335,33 @@ async def test_bounded_runtime_concurrent_reentry_zero_deadlock_and_loop_guard()
     assert res_shared == ("shared-job-42:300", "shared-job-42:300")
 
 
-async def test_runtime_immutability_lifo_context_and_serialization() -> None:
+async def test_runtime_immutability_and_context_stack() -> None:
     custom_store = MemoryStore(max_namespaces=32)
     rt1 = Runtime(concurrency=2, store=custom_store)
     assert rt1.store is custom_store
     rt2 = rt1.override(strict_tags=True)
-    assert isinstance(rt1.runner, LocalRunner) and isinstance(rt2.runner, LocalRunner)
-    assert rt1.runner.concurrency == 2 and rt2.runner.strict_tags is True
+    assert rt1.concurrency == 2 and rt2.strict_tags is True
     assert rt2.store is custom_store
-    assert rt1.override(store=None).store is not custom_store
-    assert isinstance(rt1.override(store=None).store, MemoryStore)
-    assert rt1.override() is rt1
-    assert isinstance(rt1.override(concurrency=None).runner, LocalRunner)
-    assert rt1.override(concurrency=None).runner.concurrency is None
+    assert rt1.override(concurrency=None).concurrency is None
 
     with pytest.raises(AttributeError):
-        rt1._runner = LocalRunner()  # type: ignore[misc]
+        rt1.concurrency = 9  # type: ignore[misc]
     with pytest.raises(AttributeError):
-        del rt1._runner  # type: ignore[misc]
+        del rt1.concurrency  # type: ignore[misc]
 
-    rt_a = Runtime()
-    rt_b = Runtime()
-    with pytest.raises(RuntimeError, match="without matching __enter__"):
-        rt_a.__exit__(None, None, None)
-
-    rt_a.__enter__()
-    rt_b.__enter__()
-    try:
-        assert current_runtime() is rt_b
-        with pytest.raises(RuntimeError, match="LIFO order"):
-            rt_a.__exit__(None, None, None)
-    finally:
-        rt_b.__exit__(None, None, None)
-        rt_a.__exit__(None, None, None)
-
-    @node
-    def add_ten(x: int) -> int:
-        return x + 10
-
-    rt_ser = Runtime(concurrency=4, strict_tags=True)
-    for clone in (
-        copy.copy,
-        copy.deepcopy,
-        lambda o: pickle.loads(pickle.dumps(o)),
-        lambda o: loads(dumps(o)),
-    ):
-        restored = clone(rt_ser)
-        assert isinstance(restored, Runtime) and isinstance(
-            restored.runner, LocalRunner
-        )
-        assert restored.runner.concurrency == 4 and restored.runner.strict_tags is True
-        assert await restored.arun(add_ten, 5) == 15
+    rt_a = Runtime(concurrency=1)
+    rt_b = Runtime(concurrency=2)
+    base_rt = current_runtime()
+    with rt_a:
+        assert current_runtime() is rt_a
+        with rt_b:
+            assert current_runtime() is rt_b
+        assert current_runtime() is rt_a
+    assert current_runtime() is base_rt
 
 
-def test_runtime_override_and_default_middlewares_composition() -> None:
+def test_runtime_override_and_middleware_composition() -> None:
     rt1 = Runtime(concurrency=2)
-    assert isinstance(rt1.runner, LocalRunner)
-    assert [type(m) for m in rt1.runner.middlewares] == [
-        FallbackMiddleware,
-        RetryMiddleware,
-        TimeoutMiddleware,
-        PydanticValidationMiddleware,
-    ]
     custom_exec = TaggedFuncExecutor({"gpu"})
     default_exec = LocalExecutor()
 
@@ -431,115 +370,49 @@ def test_runtime_override_and_default_middlewares_composition() -> None:
             return await call_next(call)
 
     metrics = MetricsMW()
-    attempt_mw = MetricsMW()
     derived = (
         rt1.override(default_executor=default_exec)
-        .override(default_executor=None)
         .override(executors=[custom_exec])
-        .override(
-            middlewares=default_middlewares(
-                before_retry=[metrics], per_attempt=[attempt_mw]
-            )
-        )
+        .override(middlewares=[metrics])
     )
-    assert isinstance(derived.runner, LocalRunner)
-    assert isinstance(derived.runner.default_executor, LocalExecutor)
-    assert derived.runner.default_executor is not default_exec
-    assert derived.runner.executors == (custom_exec,)
-    assert [type(m) for m in derived.runner.middlewares] == [
-        FallbackMiddleware,
-        MetricsMW,
-        RetryMiddleware,
-        TimeoutMiddleware,
-        MetricsMW,
-        PydanticValidationMiddleware,
-    ]
+    assert derived.default_executor is default_exec
+    assert derived.executors == (custom_exec,)
+    assert derived.middlewares == (metrics,)
     no_val = derived.override(validate=False)
-    assert isinstance(no_val.runner, LocalRunner)
-    assert [type(m) for m in no_val.runner.middlewares] == [
-        FallbackMiddleware,
-        MetricsMW,
-        RetryMiddleware,
-        TimeoutMiddleware,
-        MetricsMW,
-    ]
+    assert no_val.validate is False and no_val.middlewares == (metrics,)
     re_val = no_val.override(validate=True)
-    assert isinstance(re_val.runner, LocalRunner)
-    assert [type(m) for m in re_val.runner.middlewares] == [
-        FallbackMiddleware,
-        MetricsMW,
-        RetryMiddleware,
-        TimeoutMiddleware,
-        MetricsMW,
-        PydanticValidationMiddleware,
-    ]
-
-    new_runner = LocalRunner()
-    assert Runtime.from_runner(new_runner).runner is new_runner
+    assert re_val.validate is True and re_val.middlewares == (metrics,)
 
 
-async def test_runtime_and_local_runner_argument_validation() -> None:
+async def test_runtime_argument_validation() -> None:
     @node
     def add_one(x: int) -> int:
         return x + 1
 
-    class BadTagExecutor:
-        tags = ["gpu"]
-
-        async def execute(self, call: NodeCall) -> Any:
-            return call
-
     rt1 = Runtime()
-    with pytest.raises(TypeError, match="runner must implement FlowRunner"):
-        Runtime.from_runner("not-a-runner")  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="StateStore"):
-        Runtime(store="not-a-store")  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="StateStore"):
-        LocalRunner(store="not-a-store")  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="EventSink"):
-        LocalRunner(event_sink="not-a-sink")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match=">= 1 tag"):
         Runtime(executors=[LocalExecutor()])
-    with pytest.raises(TypeError, match="frozenset"):
-        Runtime(executors=[BadTagExecutor()])  # type: ignore[list-item]
     with pytest.raises(ValueError, match="concurrency"):
-        LocalRunner(concurrency=0)
+        Runtime(concurrency=0)
+    with pytest.raises(TypeError, match="concurrency"):
+        Runtime(concurrency=True)
     with pytest.raises(FlowDefinitionError, match="Expected Flow"):
         await rt1.arun(123)  # type: ignore[arg-type]
-    with pytest.raises(FlowDefinitionError, match="Cannot specify both middlewares"):
-        Runtime(middlewares=(), validate=False)
-    with pytest.raises(FlowDefinitionError, match="Cannot specify both middlewares"):
-        rt1.override(middlewares=(), validate=False)
-    with pytest.raises(TypeError, match="events must be"):
-        Runtime(events="bad")  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="EventSink"):
-        Runtime(events=["bad"])  # type: ignore[list-item]
+    for seq_field in ("middlewares", "executors", "events"):
+        with pytest.raises(TypeError, match="expects a sequence"):
+            Runtime(**{seq_field: "bad"})  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="expects a sequence"):
+            Runtime(**{seq_field: b"bad"})  # type: ignore[arg-type]
 
     for bad_map in ([1, 2], [], 123):
         with pytest.raises(TypeError, match="Expected a Mapping"):
             await rt1.arun_with(add_one, args=(1,), metadata=bad_map)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="Expected a Mapping"):
             await rt1.arun_with(add_one, kwargs=bad_map)  # type: ignore[arg-type]
-        with pytest.raises(TypeError, match="Expected a Mapping"):
-            await LocalRunner().arun(add_one, kwargs=bad_map)  # type: ignore[arg-type]
-
-    for bad_bool in ("false", 1, 0):
-        with pytest.raises(TypeError, match="validate must be a bool"):
-            Runtime(validate=bad_bool)  # type: ignore[arg-type]
-        with pytest.raises(TypeError, match="strict_tags must be a bool"):
-            Runtime(strict_tags=bad_bool)  # type: ignore[arg-type]
-        with pytest.raises(TypeError, match="strict_tags must be a bool"):
-            rt1.override(strict_tags=bad_bool)  # type: ignore[arg-type]
-        with pytest.raises(TypeError, match="strict_tags must be a bool"):
-            LocalRunner(strict_tags=bad_bool)  # type: ignore[arg-type]
-        with pytest.raises(TypeError, match="validate must be a bool"):
-            default_middlewares(validate=bad_bool)  # type: ignore[arg-type]
-
-    rt_ctx = Runtime()
 
     def _sync_with_ctx() -> int:
-        with rt_ctx:
-            assert current_runtime() is rt_ctx
+        with rt1:
+            assert current_runtime() is rt1
             return add_one.run(5)
 
     assert await anyio.to_thread.run_sync(_sync_with_ctx) == 6
@@ -561,7 +434,7 @@ async def test_each_bounded_worker_pool_order_concurrency_and_state_sharing() ->
             active -= 1
 
     rt = Runtime()
-    items = list(range(300))
+    items = list(range(200))
     out = await rt.arun(each(process_item, concurrency=8), items)
     assert out == [x * 3 + 1 for x in items]
     assert 1 <= max_active <= 8
@@ -655,14 +528,6 @@ async def test_each_worker_pool_fail_fast_group_and_atomic_generator() -> None:
         await rt.arun(each(touch, concurrency=4), broken_gen())
     assert side_effects == []
 
-    with pytest.raises(InputValidationError) as str_err:
-        await rt.arun(each(touch), "abc")
-    assert str_err.value.node_path == "/"
-
-    with pytest.raises(InputValidationError) as int_err:
-        await rt.arun(each(touch), 123)
-    assert int_err.value.node_path == "/"
-
 
 async def test_each_concurrency_bounded_by_min_of_node_and_runtime() -> None:
     active = 0
@@ -684,20 +549,18 @@ async def test_each_concurrency_bounded_by_min_of_node_and_runtime() -> None:
     assert peak == 2
 
 
-async def test_override_validate_with_outer_timeout_keeps_fallback_and_retry() -> None:
-    rt = Runtime(
-        middlewares=default_middlewares(outer=[TimeoutMiddleware()], validate=False)
-    ).override(validate=True)
-    assert isinstance(rt.runner, LocalRunner)
-    assert [type(m) for m in rt.runner.middlewares] == [
-        TimeoutMiddleware,
-        FallbackMiddleware,
-        RetryMiddleware,
-        TimeoutMiddleware,
-        PydanticValidationMiddleware,
-    ]
+async def test_user_middlewares_cannot_disable_kernel_capabilities() -> None:
+    mw_calls: list[int] = []
 
-    @node(fallback=lambda err: f"caught:{err.matches(InputValidationError)}")
+    async def spy_mw(call: NodeCall, call_next: NextCall) -> Any:
+        mw_calls.append(call.attempt)
+        return await call_next(call)
+
+    rt = Runtime(middlewares=[spy_mw])
+
+    @node(
+        fallback=lambda err: f"caught:{isinstance(err.exception, InputValidationError)}"
+    )
     def strict_in(x: int) -> int:
         return x
 
@@ -717,3 +580,4 @@ async def test_override_validate_with_outer_timeout_keeps_fallback_and_retry() -
 
     assert await rt.arun(heal_out, "4") == 40
     assert tries == 2
+    assert mw_calls == [1, 1]

@@ -48,7 +48,7 @@ jobs:
 
     - name: Verify core isolated runtime and acyclic DAG
       run: |
-        uv run --frozen --no-dev --isolated python -W error -c '
+        uv run --frozen --no-dev --isolated python -B -W error -c '
         import re
         from pathlib import Path
         import streamlet
@@ -69,8 +69,8 @@ jobs:
             parallel,
             route,
         )
-        from streamlet.plugins import FallbackMiddleware
-        from streamlet.serializers import dumps, loads
+        from streamlet.events import RunTracker
+        from streamlet.plugins import CheckpointMiddleware
 
         pyproject_text = Path("pyproject.toml").read_text(encoding="utf-8")
         match = re.search(r"(?m)^version\s*=\s*\"([^\"]+)\"", pyproject_text)
@@ -81,22 +81,16 @@ jobs:
         )
 
         assert len(streamlet.__all__) == 17
-        for mod in (
+        mods = (
             "streamlet",
             "streamlet.exceptions",
+            "streamlet._helpers",
+            "streamlet._concurrency",
             "streamlet.spec",
-            "streamlet.serializers",
-            "streamlet.serializers.protocol",
-            "streamlet.serializers.cloudpickle",
-            "streamlet.serializers.json",
             "streamlet.storage",
-            "streamlet.storage.protocol",
-            "streamlet.storage.memory",
+            "streamlet._validation",
+            "streamlet.context",
             "streamlet.events",
-            "streamlet.events.protocol",
-            "streamlet.events.memory",
-            "streamlet.events.tracker",
-            "streamlet.events.logging",
             "streamlet.nodes",
             "streamlet.nodes.base",
             "streamlet.nodes.node",
@@ -104,48 +98,43 @@ jobs:
             "streamlet.nodes.each",
             "streamlet.nodes.route",
             "streamlet.nodes.loop",
-            "streamlet.nodes.tree",
-            "streamlet.flow",
             "streamlet.executors",
-            "streamlet.executors.protocol",
-            "streamlet.executors.local",
             "streamlet.plugins",
-            "streamlet.plugins.protocol",
-            "streamlet.plugins.fallback",
-            "streamlet.plugins.validation",
-            "streamlet.plugins.timeout",
-            "streamlet.plugins.retry",
-            "streamlet.plugins.checkpoint",
-            "streamlet.runners",
-            "streamlet.runners.protocol",
-            "streamlet.runners.local",
             "streamlet.runtime",
-        ):
+            "streamlet.flow",
+        )
+        assert len(mods) == 20
+        for mod in mods:
             __import__(mod)
+
+        import streamlet.context as _context
         import streamlet.events as _events
         import streamlet.exceptions as _exceptions
         import streamlet.executors as _executors
+        import streamlet.flow as _flow
         import streamlet.nodes as _nodes
         import streamlet.plugins as _plugins
-        import streamlet.runners as _runners
-        import streamlet.serializers as _serializers
+        import streamlet.runtime as _runtime
+        import streamlet.spec as _spec
         import streamlet.storage as _storage
-        from streamlet.runtime import default_middlewares
-        assert len(_exceptions.__all__) == 10
-        assert len(_nodes.__all__) == 19
-        assert len(_nodes.NODE_TYPES) == 6
-        assert len(_serializers.__all__) == 5
-        assert len(_events.__all__) == 11
-        assert len(_executors.__all__) == 6
-        assert len(_storage.__all__) == 2
-        assert len(_plugins.__all__) == 15
-        assert len(_runners.__all__) == 2
-        mws = default_middlewares()
-        assert isinstance(mws[0], FallbackMiddleware)
-        assert not any(
-            isinstance(mw, _plugins.CheckpointMiddleware)
-            for mw in mws
-        )
+
+        expected_counts = {
+            _exceptions: 9,
+            _spec: 3,
+            _storage: 2,
+            _context: 4,
+            _events: 6,
+            _nodes: 8,
+            _executors: 3,
+            _plugins: 3,
+            _runtime: 2,
+            _flow: 5,
+        }
+        unique_exports = set()
+        for mod_obj, count in expected_counts.items():
+            assert len(mod_obj.__all__) == count, mod_obj.__name__
+            unique_exports.update(mod_obj.__all__)
+        assert len(unique_exports) == 45
 
         class Score(BaseModel):
             value: int
@@ -185,26 +174,34 @@ jobs:
         def recover_err(err: ErrorRecord) -> str:
             return f"{err.type_name}:{err.attempts}"
 
-        routed = score_it.with_name("score") >> extract >> route(
+        routed = score_it.with_options(name="score") >> extract >> route(
             {"high": fmt_high},
             key=lambda n: "high" if n >= 5 else "low",
             default=fmt_low,
         )
-        flow = parallel(routed, each(node(lambda v: int(v) * 2, name="smoke_dbl")))
-        h1 = _nodes.structure_hash(flow)
-        restored = loads(dumps(flow))
-        assert _nodes.structure_hash(restored) == h1
-
-        bus = _events.MemoryEventBus()
-        tracker = _events.RunTracker()
-        rt = Runtime(concurrency=2, events=[bus, tracker]).override(concurrency=4)
+        store = _storage.MemoryStore()
+        tracker = RunTracker(store)
+        rt = Runtime(
+            concurrency=2,
+            store=store,
+            middlewares=[CheckpointMiddleware()],
+            events=[tracker],
+        ).override(concurrency=4)
         assert rt.run_with(routed, args=("4",), run_id="smoke-1") == "H:5"
         assert attempts == 2
-        assert any(ev.kind == "route.decided" for ev in bus.get_events("smoke-1"))
+
+        import anyio
+
+        snap = anyio.run(tracker.get_run, "smoke-1")
+        assert snap is not None and snap.status == "succeeded"
+        assert "/s0/@score" in snap.nodes and "/s1/@extract" in snap.nodes
         assert rt.run(each(node(lambda v: int(v) * 2, name="smoke_dbl2")), [2, 3]) == [4, 6]
         assert rt.run(loop(node(lambda n: n + 1, name="smoke_inc"), max_steps=3), 1) == 4
+        assert rt.run(parallel(fmt_high, fmt_low), 7) == ("H:7", "L:7")
 
-        bad_in = extract.with_fallback(lambda err: err.matches(InputValidationError)).run("not-a-score")
+        bad_in = extract.with_fallback(
+            lambda err: isinstance(err.exception, InputValidationError)
+        ).run("not-a-score")
         assert bad_in is True
         fail_node = node(
             lambda: (_ for _ in ()).throw(ValueError("x")),

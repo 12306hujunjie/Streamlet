@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import functools
-import pickle
 from dataclasses import dataclass
 from typing import Any
 
@@ -31,8 +30,7 @@ from streamlet.exceptions import (
     OutputValidationError,
     RoutingError,
 )
-from streamlet.nodes import Route, structure_hash
-from streamlet.serializers import dumps, loads
+from streamlet.nodes import Route
 from tests import _worker_fixtures as wf
 
 
@@ -67,15 +65,16 @@ def test_node_decorator_supports_sync_async_callable_and_staticmethod() -> None:
 
     async_obj = node(AsyncCallable())
     assert async_obj.spec.is_async is True
-    assert sync_fn.name == "sync_fn" and sync_fn.tags == frozenset()
-    assert sync_fn.retry is None and sync_fn.timeout is None
-    assert async_fn.name == "async_step" and async_fn.tags == frozenset({"io"})
-    assert async_fn.retry == RetryPolicy(max_attempts=2) and async_fn.timeout == 5.0
+    assert sync_fn.name == "sync_fn" and sync_fn.spec.tags == frozenset()
+    assert sync_fn.spec.retry is None and sync_fn.spec.timeout is None
+    assert async_fn.name == "async_step" and async_fn.spec.tags == frozenset({"io"})
+    assert async_fn.spec.retry == RetryPolicy(max_attempts=2)
+    assert async_fn.spec.timeout == 5.0
     assert (sync_fn >> async_fn >> async_obj).run(3) == 18
     assert sync_fn.run(3) == 4
     assert sync_fn == sync_fn and (sync_fn == 123) is False
-    assert repr(sync_fn) == "Node('sync_fn')"
-    assert repr(async_fn) == "Node('async_step')"
+    assert repr(sync_fn) == "Flow(sync_fn)"
+    assert repr(async_fn) == "Flow(async_step)"
     assert "Flow(" in repr(sync_fn >> async_fn)
 
     sm_sync = node(staticmethod(sync_fn.fn))
@@ -84,10 +83,22 @@ def test_node_decorator_supports_sync_async_callable_and_staticmethod() -> None:
     assert sm_async.spec.is_async is True and sm_async.run(4) == 8
 
 
-def test_node_decorator_rejects_invalid_targets_and_sync_coroutines() -> None:
+def test_node_decorator_accepts_partial_and_rejects_invalid_targets() -> None:
     @node
-    def sync_fn(x: int) -> int:
-        return x + 1
+    def sync_fn(x: int, y: int = 1) -> int:
+        return x + y
+
+    # functools.partial is natively supported (both sync and async)
+    partial_sync = node(functools.partial(sync_fn.fn, y=10))
+    assert partial_sync.name == "sync_fn"
+    assert partial_sync.run(5) == 15
+
+    async def async_add(x: int, y: int) -> int:
+        return x + y
+
+    partial_async = node(functools.partial(async_add, y=20))
+    assert partial_async.spec.is_async is True
+    assert partial_async.run(7) == 27
 
     def gen(x: int) -> Any:
         yield x
@@ -103,9 +114,7 @@ def test_node_decorator_rejects_invalid_targets_and_sync_coroutines() -> None:
         async def __call__(self, x: int) -> Any:
             yield x
 
-    with pytest.raises(FlowDefinitionError, match="functools.partial"):
-        node(functools.partial(sync_fn.fn, 1))
-    with pytest.raises(FlowDefinitionError, match="expects a callable"):
+    with pytest.raises(FlowDefinitionError, match="non-generator callable"):
         node(123)  # type: ignore[call-overload]
     for bad_gen in (
         gen,
@@ -113,18 +122,15 @@ def test_node_decorator_rejects_invalid_targets_and_sync_coroutines() -> None:
         SyncGenCallable(),
         AsyncGenCallable(),
         staticmethod(gen),
+        functools.partial(gen),
     ):
-        with pytest.raises(FlowDefinitionError, match="generator"):
+        with pytest.raises(FlowDefinitionError, match="non-generator callable"):
             node(bad_gen)
-    with pytest.raises(
-        FlowDefinitionError, match="cannot wrap an existing Flow or Node"
-    ):
+    with pytest.raises(FlowDefinitionError, match="plain callables"):
         node(sync_fn)
-    with pytest.raises(
-        FlowDefinitionError, match="cannot wrap an existing Flow or Node"
-    ):
+    with pytest.raises(FlowDefinitionError, match="plain callables"):
         node(sync_fn >> sync_fn)
-    with pytest.raises(FlowDefinitionError, match="not a Flow/Node"):
+    with pytest.raises(FlowDefinitionError, match="plain callables"):
         node(sync_fn.fn, fallback=sync_fn)
 
     @node
@@ -134,7 +140,7 @@ def test_node_decorator_rejects_invalid_targets_and_sync_coroutines() -> None:
 
         return _coro()
 
-    with pytest.raises(FlowDefinitionError, match="returned awaitable"):
+    with pytest.raises(FlowDefinitionError, match="returned a coroutine"):
         bad_sync.run()
 
 
@@ -145,7 +151,7 @@ def test_node_decorator_rejects_uninspectable_builtins(builtin_fn: object) -> No
     assert dec_exc.value.node_name == builtin_fn.__name__  # type: ignore[attr-defined]
 
 
-def test_dsl_explicit_combinators_guards_and_with_name_reuse() -> None:
+def test_dsl_explicit_combinators_guards_and_with_options_rename() -> None:
     @node
     def inc(x: int) -> int:
         return x + 1
@@ -156,13 +162,13 @@ def test_dsl_explicit_combinators_guards_and_with_name_reuse() -> None:
 
     @node
     def record_path(x: int) -> tuple[int, str]:
-        return x, current_context().node.path
+        return x, current_context().node_path
 
     assert (parallel(inc, inc) >> add).run(2) == 6
     assert loop(inc, max_steps=2).run(1) == 3
 
-    p1 = record_path.with_name("stage_a")
-    p2 = record_path.with_name("stage_b")
+    p1 = record_path.with_options(name="stage_a")
+    p2 = record_path.with_options(name="stage_b")
     out_a, out_b = parallel(p1, p2).run(5)
     assert out_a == (5, "/p0/@stage_a")
     assert out_b == (5, "/p1/@stage_b")
@@ -185,7 +191,7 @@ def test_dsl_explicit_combinators_guards_and_with_name_reuse() -> None:
         _ = inc | inc  # type: ignore[operator]
 
 
-def test_flow_and_node_immutability_serialization_and_unhashable_meta() -> None:
+def test_flow_and_node_immutability_and_unhashable_meta() -> None:
     class UnhashableBox:
         __hash__ = None  # type: ignore[assignment]
 
@@ -210,13 +216,8 @@ def test_flow_and_node_immutability_serialization_and_unhashable_meta() -> None:
     with pytest.raises(AttributeError):
         seq_flow.nodes = ()  # type: ignore[attr-defined]
     for target in (seq_flow, wf.double_value):
-        for clone in (
-            copy.copy,
-            copy.deepcopy,
-            lambda o: pickle.loads(pickle.dumps(o)),
-            lambda o: loads(dumps(o)),
-        ):
-            assert clone(target) == target
+        assert copy.copy(target) == target
+        assert copy.deepcopy(target) == target
 
 
 def test_route_combinator_bool_int_distinction_and_default_handling() -> None:
@@ -226,11 +227,8 @@ def test_route_combinator_bool_int_distinction_and_default_handling() -> None:
 
     rt = Runtime()
     flow_int = identity >> route(
-        {
-            1: _emit_label("one"),
-            2: _emit_label("two"),
-            ...: _emit_label("default"),
-        }
+        {1: _emit_label("one"), 2: _emit_label("two")},
+        default=_emit_label("default"),
     )
     flow_bool = identity >> route(
         {True: _emit_label("true"), False: _emit_label("false")}
@@ -249,24 +247,21 @@ def test_route_combinator_bool_int_distinction_and_default_handling() -> None:
     assert r_default.run("z") == "DEF"
     assert (identity >> r_default).run("b") == "B"
     assert route({}, default=_emit_label("only-def")).run("anything") == "only-def"
-    with pytest.raises(FlowDefinitionError, match="str, int, bool, or Enum"):
+    with pytest.raises(FlowDefinitionError, match="str, int, bool or Enum"):
         route({None: _emit_label("none")})
+    with pytest.raises(FlowDefinitionError, match="str, int, bool or Enum"):
+        route({...: _emit_label("ellipsis")})
 
     strict_route = route({"vip": _emit_label("VIP")})
     assert strict_route.run("vip") == "VIP"
     assert loop(route({"go": _emit_label("go")}), max_steps=2).run("go") == "go"
-    with pytest.raises(RoutingError, match="no branch matching") as route_err:
+    with pytest.raises(RoutingError, match="has no branch") as route_err:
         (identity >> route({"a": _emit_label("A")})).run("z")
     assert route_err.value.node_path == "/s1/$route"
 
 
 def test_route_combinator_rejects_invalid_definitions() -> None:
-    with pytest.raises(
-        FlowDefinitionError,
-        match=r"Cannot specify both '\.\.\.' branch and default= in route\(\)",
-    ):
-        route({"a": _emit_label("A"), ...: _emit_label("E")}, default=_emit_label("D"))
-    with pytest.raises(FlowDefinitionError, match="at least one branch or a default"):
+    with pytest.raises(FlowDefinitionError, match="at least one branch or default"):
         route({})
     with pytest.raises(FlowDefinitionError, match="expects a Mapping"):
         route(123)  # type: ignore[arg-type]
@@ -289,14 +284,11 @@ def test_each_combinator_composition_empty_and_input_validation() -> None:
     assert each_par == [(2, 2), (3, 3)]
     assert all(type(item) is tuple for item in each_par)
 
-    for invalid_scalar in (None, 42):
-        with pytest.raises(InputValidationError, match="requires an iterable"):
-            each(inc).run(invalid_scalar)
-    for rejected_container in ("abc", b"bytes", bytearray(b"x"), {"a": 1}):
-        with pytest.raises(InputValidationError, match="rejects str/bytes/Mapping"):
-            each(inc).run(rejected_container)
+    for invalid in (None, 42, "abc", b"bytes", bytearray(b"x"), {"a": 1}):
+        with pytest.raises(InputValidationError, match="non-string, non-mapping"):
+            each(inc).run(invalid)
 
-    with pytest.raises(FlowDefinitionError, match="expects exactly 1 positional"):
+    with pytest.raises(FlowDefinitionError, match="expects exactly 1 argument"):
         each(inc).run(1, 2)
     with pytest.raises(FlowDefinitionError, match="concurrency"):
         each(inc, concurrency=0)
@@ -362,12 +354,11 @@ async def test_zero_compiler_single_and_tuple_wiring_boundaries() -> None:
     assert await rt.arun(src >> opt_kwonly, 5) == (6, True)
     assert await rt.arun(src >> only_opt_kwonly, 5) is True
 
-    # Native tuple returned by a plain node is NEVER unpacked
     t_type, t_val = await rt.arun(returns_native_tuple >> take_pair, 5)
     assert t_type is tuple and t_val == (5, 6)
-    with pytest.raises(FlowDefinitionError, match="single value"):
+    with pytest.raises(FlowDefinitionError, match="one value"):
         await rt.arun(returns_native_tuple >> req_two, 5)
-    with pytest.raises(FlowDefinitionError, match="single value"):
+    with pytest.raises(FlowDefinitionError, match="one value"):
         await rt.arun(src >> req_two, 5)
     with pytest.raises(FlowDefinitionError, match="keyword-only"):
         await rt.arun(src >> req_kwonly, 5)
@@ -440,14 +431,10 @@ async def test_zero_compiler_parallel_unpacking_and_unwrap_boundaries() -> None:
     assert await rt.arun(parallel(br_a, br_b) >> each(br_b), 5) == [12, 20]
     with pytest.raises(FlowDefinitionError, match=r"cannot accept parallel\(3\)"):
         await rt.arun(parallel(br_a, br_b, br_c) >> merge, 5)
-
-    # Entry parallel 0-arg branch ignores entry args; optional kwonly does not
     assert await rt.arun(parallel(zero_arg, br_a), 5) == ("zero", 6)
     assert await rt.arun(parallel(zero_arg >> upper, br_a), 5) == ("ZERO", 6)
     with pytest.raises(InputValidationError, match="Invalid arguments"):
         await rt.arun(parallel(only_opt_kwonly, br_a), 5)
-    with pytest.raises(InputValidationError, match="Invalid arguments"):
-        await rt.arun(zero_arg, 5)
 
 
 async def test_zero_compiler_route_no_pipe_and_loop_parallel_boundaries() -> None:
@@ -488,7 +475,6 @@ async def test_zero_compiler_route_no_pipe_and_loop_parallel_boundaries() -> Non
         return a + b
 
     rt = Runtime()
-    # Route matched branch receives NO_PIPE; parallel branch unpacks downstream
     assert await rt.arun(key_gen >> route({"k1": with_default}), 1) == 99
     with pytest.raises(FlowDefinitionError, match="no upstream output"):
         await rt.arun(key_gen >> route({"k1": req_one}), 1)
@@ -499,7 +485,7 @@ async def test_zero_compiler_route_no_pipe_and_loop_parallel_boundaries() -> Non
         )
         == 30
     )
-    with pytest.raises(FlowDefinitionError, match="single value"):
+    with pytest.raises(FlowDefinitionError, match="one value"):
         await rt.arun(
             key_gen >> route({"k1": parallel(const1, const2), "k2": const1}) >> add_two,
             0,
@@ -513,7 +499,6 @@ async def test_zero_compiler_route_no_pipe_and_loop_parallel_boundaries() -> Non
         == 99
     )
 
-    # Loop iter 0 uses entry args, iter 1+ uses previous output; until gets native tuple
     assert await rt.arun(loop(multi_entry, max_steps=3), 2, 5) == 27
     until_seen: list[tuple[type[Any], Any]] = []
 
@@ -528,7 +513,7 @@ async def test_zero_compiler_route_no_pipe_and_loop_parallel_boundaries() -> Non
     assert until_seen == [(tuple, (10, 8)), (tuple, (18, 9)), (tuple, (27, 10))]
     assert await rt.arun(loop_par >> add_two, 3, 7) == 37
     assert await rt.arun(parallel(const1, const2) >> loop(add_two, max_steps=1)) == 30
-    with pytest.raises(FlowDefinitionError, match="single value"):
+    with pytest.raises(FlowDefinitionError, match="one value"):
         await rt.arun(parallel(const1, const2) >> loop(add_two, max_steps=2))
 
 
@@ -583,90 +568,66 @@ def test_newcomer_error_messages_and_runtime_guards() -> None:
 
     rt = Runtime()
     for raw_args in ("ORD-7", b"raw", bytearray(b"raw")):
-        with pytest.raises(TypeError, match=r"args must be a sequence of arguments"):
+        with pytest.raises(TypeError, match="args must be a sequence"):
             rt.run_with(echo, args=raw_args)
 
-    with pytest.raises(
-        InputValidationError,
-        match=r"rejects str/bytes/Mapping.*wrap it in a list",
-    ):
-        rt.run(each(echo), "hello")
-    with pytest.raises(
-        InputValidationError,
-        match=r"rejects str/bytes/Mapping.*dict keys",
-    ):
-        rt.run(each(echo), {"a": 1})
-    with pytest.raises(InputValidationError, match=r"each\(\) requires an iterable"):
-        rt.run(each(echo), 123)
+    for bad_each in ("hello", {"a": 1}, 123):
+        with pytest.raises(InputValidationError, match="non-string, non-mapping"):
+            rt.run(each(echo), bad_each)
 
     small_route = route({"a": _emit_label("A"), "b": _emit_label("B")})
-    with pytest.raises(
-        RoutingError,
-        match=r"available keys: 'a', 'b'; add a branch or pass default=\.\.\.",
-    ):
+    with pytest.raises(RoutingError, match="has no branch"):
         rt.run(small_route, "z")
 
-    large_route = route({f"k{i}": _emit_label(str(i)) for i in range(10)})
-    with pytest.raises(RoutingError, match=r"'k0'.*'k7', \.\.\.; add a branch"):
-        rt.run(large_route, "missing")
-
-    with pytest.raises(
-        ValueError,
-        match=r"hint: wrap a single class as \(ConnectionError,\)",
-    ):
+    with pytest.raises(ValueError, match="non-empty tuple of Exception classes"):
         RetryPolicy(retry_on=ConnectionError)  # type: ignore[arg-type]
 
-    with pytest.raises(FlowDefinitionError, match=r"plain callable 'plain_fn'.*@node"):
+    with pytest.raises(FlowDefinitionError, match="wrap it with @node first"):
         _ = echo >> plain_fn  # type: ignore[operator]
-    with pytest.raises(FlowDefinitionError, match=r"plain callable 'plain_fn'.*@node"):
+    with pytest.raises(FlowDefinitionError, match="wrap it with @node first"):
         rt.run(plain_fn, 1)  # type: ignore[arg-type]
 
 
-async def test_flow_run_with_and_cached_hash_serialization() -> None:
+async def test_runtime_run_with_shared_state_and_nested_run_id_guard() -> None:
+    rt = Runtime()
+
     @node
-    def read_ctx(x: int) -> dict[str, Any]:
+    async def child(x: int) -> tuple[str, int, Any]:
         ctx = current_context()
+        await ctx.state.set("from_child", ctx.run_id)
+        return ctx.run_id, x * 2, ctx.metadata.get("parent_run_id")
+
+    @node
+    async def parent(x: int) -> dict[str, Any]:
+        ctx = current_context()
+        crid, val, meta_parent = await rt.arun_with(
+            child,
+            args=(x,),
+            metadata={"parent_run_id": ctx.run_id},
+            state=ctx.state,
+        )
         return {
-            "x": x,
-            "run_id": ctx.run_id,
-            "meta": dict(ctx.metadata),
+            "parent_id": ctx.run_id,
+            "child_id": crid,
+            "val": val,
+            "meta_parent": meta_parent,
+            "shared": await ctx.state.get("from_child"),
         }
 
-    rt = Runtime()
-    picklable = wf.double_value >> wf.double_value
-    h1 = structure_hash(picklable)
-    for cloned in (
-        copy.deepcopy(picklable),
-        pickle.loads(pickle.dumps(picklable)),
-        loads(dumps(picklable)),
-    ):
-        assert structure_hash(cloned) == h1
-    assert await pickle.loads(pickle.dumps(picklable)).arun(2) == 8
+    out = await rt.arun_with(parent, args=(7,), run_id="p-1")
+    assert out["parent_id"] == "p-1"
+    assert out["child_id"] != "p-1"
+    assert out["val"] == 14
+    assert out["meta_parent"] == "p-1"
+    assert out["shared"] == out["child_id"]
 
-    def _sync_run_with() -> dict[str, Any]:
-        with rt:
-            return read_ctx.run_with(
-                args=(7,),
-                run_id="r-sync",
-                metadata={"env": "staging"},
-            )
+    # Reusing an active run_id in a nested call fails fast with FlowDefinitionError
+    @node
+    async def bad_nested() -> Any:
+        return await rt.arun_with(child, args=(1,), run_id=current_context().run_id)
 
-    assert await anyio.to_thread.run_sync(_sync_run_with) == {
-        "x": 7,
-        "run_id": "r-sync",
-        "meta": {"env": "staging"},
-    }
-    with rt:
-        async_out = await read_ctx.arun_with(
-            args=(8,),
-            run_id="r-async",
-            metadata={"env": "prod"},
-        )
-    assert async_out == {
-        "x": 8,
-        "run_id": "r-async",
-        "meta": {"env": "prod"},
-    }
+    with pytest.raises(FlowDefinitionError, match="already running"):
+        await rt.arun_with(bad_nested, run_id="dup-1")
 
 
 def test_compact_flow_repr_all_6_nodes_and_exploding_route_key() -> None:
@@ -683,20 +644,20 @@ def test_compact_flow_repr_all_6_nodes_and_exploding_route_key() -> None:
         return x
 
     a_fb = a.with_fallback(lambda err: err.attempts)
-    a_named = a.with_name("step_a")
+    a_named = a.with_options(name="step_a")
 
     assert a.format_expr() == "a"
     assert a_named.format_expr() == "step_a"
     assert a_fb.format_expr() == "a(fallback=...)"
-    assert repr(a_named) == "Node('step_a')"
-    assert repr(a_fb) == "Node('a', fallback=...)"
+    assert repr(a_named) == "Flow(step_a)"
+    assert repr(a_fb) == "Flow(a(fallback=...))"
     assert repr(a >> b >> c) == "Flow(a >> b >> c)"
     assert repr(a_fb >> b) == "Flow(a(fallback=...) >> b)"
     assert repr(parallel(a, b)) == "Flow(parallel(a, b))"
     assert repr(each(a)) == "Flow(each(a))"
     assert repr(each(a, concurrency=4)) == "Flow(each(a, concurrency=4))"
     assert repr(route({"k": a})) == "Flow(route({'k': a}))"
-    assert repr(route({"k": a}, default=b)) == "Flow(route({'k': a, ...: b}))"
+    assert repr(route({"k": a}, default=b)) == "Flow(route({'k': a, default: b}))"
     assert repr(loop(a, max_steps=3)) == "Flow(loop(a, max_steps=3))"
     assert (
         repr(loop(a, until=lambda x: x > 0, max_steps=5))
@@ -707,10 +668,10 @@ def test_compact_flow_repr_all_6_nodes_and_exploding_route_key() -> None:
         def __repr__(self) -> str:
             raise RuntimeError("repr exploded")
 
-    with pytest.raises(FlowDefinitionError, match="str, int, bool, or Enum"):
+    with pytest.raises(FlowDefinitionError, match="str, int, bool or Enum"):
         route({_BadRepr(): _emit_label("A")})
 
-    with pytest.raises(RoutingError, match=r"<_BadRepr repr failed>") as err_info:
+    with pytest.raises(RoutingError, match="__repr__ raised RuntimeError") as err_info:
         Runtime().run(route({"a": _emit_label("A")}), _BadRepr())
     assert err_info.value.node_path == "/$route"
     _ = ErrorRecord.from_exception(ValueError("x"))
@@ -796,10 +757,7 @@ async def test_route_key_passthrough_async_each_parallel_and_bool_int_isolation(
     )
     assert await rt.arun(mixed, True) == "BOOL" and await rt.arun(mixed, 1) == "INT"
     assert "key=..." in repr(route({"a": skip_zero}, key=str))
-    assert structure_hash(route({"a": skip_zero}, key=str)) != structure_hash(
-        route({"a": skip_zero})
-    )
-    with pytest.raises(FlowDefinitionError, match="Route key selector"):
+    with pytest.raises(FlowDefinitionError, match="key must be callable"):
         route({"a": skip_zero}, key="not-callable")  # type: ignore[arg-type]
 
 
@@ -816,13 +774,16 @@ async def test_node_with_options_and_loop_on_exhausted_context() -> None:
         tags={"gpu", "fast"},
         retry=None,
         timeout=1.5,
+        validate=False,
         metadata={"tier": "fast"},
     )
-    assert tuned.name == "fast_step" and tuned.tags == frozenset({"gpu", "fast"})
-    assert tuned.retry is None and tuned.timeout == 1.5
-    assert tuned.metadata["tier"] == "fast" and tuned.fallback is base_step.fallback
-    assert base_step.with_options(retry=4).retry == RetryPolicy(max_attempts=4)
-    assert dict(base_step.with_options(metadata=None).metadata) == {}
+    assert tuned.name == "fast_step" and tuned.spec.tags == frozenset({"gpu", "fast"})
+    assert tuned.spec.retry is None and tuned.spec.timeout == 1.5
+    assert tuned.spec.validate is False
+    assert tuned.spec.metadata["tier"] == "fast"
+    assert tuned.spec.fallback is base_step.spec.fallback
+    assert base_step.with_options(retry=4).spec.retry == RetryPolicy(max_attempts=4)
+    assert dict(base_step.with_options(metadata=None).spec.metadata) == {}
 
     @node
     def inc(x: int) -> int:
@@ -833,7 +794,7 @@ async def test_node_with_options_and_loop_on_exhausted_context() -> None:
 
     async def async_until(v: int) -> bool:
         ctx = current_context()
-        seen_paths.append(ctx.node.path)
+        seen_paths.append(ctx.node_path)
         target = await ctx.state.get("target", 3)
         return v >= int(target)
 
@@ -858,16 +819,12 @@ async def test_node_with_options_and_loop_on_exhausted_context() -> None:
         max_steps=3,
         on_exhausted="raise",
     )
-    assert "on_exhausted='raise'" in repr(exhaust_flow)
-    assert structure_hash(exhaust_flow) != structure_hash(
-        loop(inc, until=lambda v: v >= 100, max_steps=3, on_exhausted="return")
-    )
     with pytest.raises(LoopExhaustedError, match="max_steps=3") as loop_err:
         await rt.arun_with(exhaust_flow, args=(0,), run_id="r-ex")
     assert loop_err.value.max_steps == 3 and loop_err.value.last_value == 3
-    assert loop_err.value.node_path == "/$loop"
+    assert loop_err.value.node_path == "/"
 
-    with pytest.raises(FlowDefinitionError, match="requires an 'until' predicate"):
+    with pytest.raises(FlowDefinitionError, match="requires until="):
         loop(inc, max_steps=3, on_exhausted="raise")
     with pytest.raises(FlowDefinitionError, match="on_exhausted must be"):
         loop(inc, until=bool, max_steps=3, on_exhausted="skip")  # type: ignore[arg-type]

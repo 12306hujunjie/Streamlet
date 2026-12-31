@@ -7,11 +7,9 @@ import importlib
 from collections.abc import Callable
 from typing import Any
 
-import pytest
 from pydantic import BaseModel
 
-from streamlet.plugins import NodeCall
-from streamlet.plugins.validation import _clear_validation_cache
+from streamlet.context import NodeCall
 
 
 def _load_exc_group(name: str) -> type[Any]:
@@ -58,8 +56,3 @@ class TaggedFuncExecutor:
         if self._on_call is not None:
             self._on_call(call)
         return call.spec.fn(*call.args, **call.kwargs)
-
-
-@pytest.fixture(autouse=True)
-def _reset_pydantic_cache() -> None:
-    _clear_validation_cache()

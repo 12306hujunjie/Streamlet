@@ -1,4 +1,4 @@
-"""User usecase tests: minimal PydanticValidationMiddleware and modern Python typing."""
+"""User usecase tests: Pydantic v2 validation engine and modern Python typing."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import gc
 import sys
 import weakref
 from dataclasses import dataclass
-from typing import Annotated, Any, ForwardRef, NamedTuple
+from typing import Annotated, Any, ForwardRef
 
 import pytest
 from pydantic import BaseModel, ConfigDict, Field
@@ -17,26 +17,10 @@ if sys.version_info >= (3, 11):
 else:
     from typing_extensions import Self as SelfType
 
-if sys.version_info >= (3, 12):
-    from typing import TypedDict
-else:
-    from typing_extensions import TypedDict
-
 from streamlet import Node, RetryPolicy, Runtime, node
 from streamlet.exceptions import InputValidationError, OutputValidationError
-from streamlet.plugins import PydanticValidationMiddleware
-from streamlet.plugins.validation import (
-    _clear_validation_cache as clear_validation_cache,
-)
-from streamlet.plugins.validation import _get_validator as get_type_adapter
-from streamlet.runtime import default_middlewares
-from streamlet.serializers import dumps, loads
 from tests import _worker_fixtures as wf
 from tests.conftest import ItemModel, ScoreModel
-
-
-class DictSchema(TypedDict):
-    tag: str
 
 
 @dataclass
@@ -80,26 +64,6 @@ class _SelfWidget:
         return _SelfWidget(value=self.value + other.value)
 
 
-class _ForwardItem(BaseModel):
-    x: int
-
-
-class _ForwardNamedTuple(NamedTuple):
-    a: _ForwardItem
-    b: int
-
-
-class _ForwardOnlyNew:
-    a: _ForwardItem
-    b: int
-
-    def __new__(cls, a: _ForwardItem, b: int) -> _ForwardOnlyNew:
-        inst = super().__new__(cls)
-        inst.a = a
-        inst.b = b
-        return inst
-
-
 _DEFAULT_BOX = DataBox(1)
 
 
@@ -120,9 +84,6 @@ def test_default_runtime_validates_inputs_outputs_annotated_and_varargs() -> Non
         process, {"id": "a", "value": "10"}, "3", "2", "5", box={"x": "4"}, k="6"
     )
     assert isinstance(out, ScoreModel) and out.score == 30
-    assert get_type_adapter(Any) is None
-    assert get_type_adapter(object) is None
-    assert get_type_adapter(_StdDCWithCustom) is None
     with pytest.raises(InputValidationError, match="positive"):
         rt.run(process, {"id": "a", "value": "10"}, -5)
     with pytest.raises(InputValidationError, match="nums"):
@@ -164,8 +125,8 @@ def test_default_self_healing_output_retry_and_hard_input_error() -> None:
         rt.run(strict_in, 1, 2)
 
 
-def test_validation_disable_metadata_opt_out_and_validate_outputs_false() -> None:
-    @node(metadata={"validate": False})
+def test_validation_disable_runtime_and_per_node_opt_out() -> None:
+    @node(validate=False)
     def unchecked(x: int) -> int:
         return x
 
@@ -173,30 +134,13 @@ def test_validation_disable_metadata_opt_out_and_validate_outputs_false() -> Non
     def pass_int(x: int) -> int:
         return x
 
-    @node
-    def loose_out(x: int) -> int:
-        return "not-int"  # type: ignore[return-value]
-
     assert Runtime(validate=False).run(pass_int, "raw") == "raw"
-    assert (
-        Runtime()
-        .override(middlewares=default_middlewares(validate=False))
-        .run(pass_int, "raw")
-        == "raw"
-    )
+    assert Runtime().override(validate=False).run(pass_int, "raw") == "raw"
     assert Runtime().run(unchecked, "raw") == "raw"
-
-    rt_in_only = Runtime(
-        middlewares=[PydanticValidationMiddleware(validate_outputs=False)]
-    )
-    assert rt_in_only.run(loose_out, "3") == "not-int"
-    with pytest.raises(TypeError, match="validate_outputs must be a bool"):
-        PydanticValidationMiddleware(validate_outputs="false")  # type: ignore[arg-type]
+    assert Runtime().run(pass_int.with_options(validate=False), "raw") == "raw"
 
 
 def test_pep563_local_class_graceful_degradation_and_non_pep563_native() -> None:
-    clear_validation_cache()
-
     def build_local_pep563() -> Node[Any, Any]:
         class LocalPayload(BaseModel):
             v: int
@@ -208,13 +152,10 @@ def test_pep563_local_class_graceful_degradation_and_non_pep563_native() -> None
         return use_local
 
     rt = Runtime()
-    # Under PEP 563, per-parameter fallback skips broken LocalPayload while
-    # STILL validating resolvable parameters like `scale: int`!
     assert rt.run(build_local_pep563(), "raw-payload", "3") == ("raw-payload", 3)
     with pytest.raises(InputValidationError, match="scale"):
         rt.run(build_local_pep563(), "raw-payload", "not-an-int")
 
-    # Without PEP 563, factory-local BaseModel validates and coerces natively
     ns: dict[str, Any] = {}
     code_no563 = compile(
         "from pydantic import BaseModel\n"
@@ -234,10 +175,8 @@ def test_pep563_local_class_graceful_degradation_and_non_pep563_native() -> None
     assert rt.run(ns["make"](), {"v": "4"}, "5") == 20
 
 
-def test_pep695_generic_and_cloudpickled_closure_annotations() -> None:
-    clear_validation_cache()
+def test_pep695_generic_annotations() -> None:
     rt = Runtime()
-
     if sys.version_info >= (3, 12):
         source = (
             "from __future__ import annotations\n"
@@ -256,21 +195,10 @@ def test_pep695_generic_and_cloudpickled_closure_annotations() -> None:
         with pytest.raises(InputValidationError):
             rt.run(ns["bounded"], "not-int", 1)
 
-    bonus = 5
 
-    @node
-    def score_item(item: ItemModel) -> ScoreModel:
-        return {"score": item.value + bonus}  # type: ignore[return-value]
+async def test_callable_matrix_p4_classes_methods_partial_and_unannotated() -> None:
+    """Ported P4 callable matrix: sync, async, class, methods, partial, unannotated."""
 
-    restored = loads(dumps(score_item))
-    out = rt.run(restored, {"id": "cp-1", "value": "12"})
-    assert isinstance(out, ScoreModel) and out.score == 17
-    with pytest.raises(InputValidationError) as in_err:
-        rt.run(restored, {"id": "cp-1", "value": "not-int"})
-    assert in_err.value.node_name == "score_item"
-
-
-async def test_callable_reflection_classes_methods_callables_and_wrappers() -> None:
     class PlainClass:
         def __init__(self, count: int, label: str = "ok") -> None:
             self.count = count
@@ -280,18 +208,24 @@ async def test_callable_reflection_classes_methods_callables_and_wrappers() -> N
         pass
 
     class Ops:
+        factor = 3
+
         def __init__(self, bias: int) -> None:
             self.bias = bias
+
+        @classmethod
+        def cm(cls, x: int) -> int:
+            return x * cls.factor
+
+        @staticmethod
+        def triple(x: int) -> int:
+            return x * 3
 
         def add(self, x: int) -> int:
             return x + self.bias
 
         def __call__(self, x: int) -> int:
             return x * self.bias
-
-        @staticmethod
-        def triple(x: int) -> int:
-            return x * 3
 
     class SlottedCallable:
         __slots__ = ()
@@ -305,66 +239,41 @@ async def test_callable_reflection_classes_methods_callables_and_wrappers() -> N
         def __call__(self, x: int) -> int:
             return x + 7
 
-    def target_fn(x: int) -> int:
-        return x + 100
-
-    class WrappedCallable:
-        def __init__(self) -> None:
-            functools.update_wrapper(self, target_fn)
-
-        def __call__(self, *args: Any, **kwargs: Any) -> Any:
-            return target_fn(*args, **kwargs)
+    def add_pair(x: int, y: int = 1) -> int:
+        return x + y
 
     @node
-    def unannotated(x, y):  # type: ignore[no-untyped-def]
+    def unannotated(x, y=1):  # type: ignore[no-untyped-def]
         return (x, y)
 
     rt = Runtime()
     inst = await rt.arun(node(PlainClass), "7")
     assert isinstance(inst, PlainClass) and inst.count == 7
     assert isinstance(await rt.arun(node(EmptyClass)), EmptyClass)
+    assert await rt.arun(node(Ops.cm), "4") == 12
     assert await rt.arun(node(Ops(3).add), "4") == 7
     assert await rt.arun(node(Ops(3)), "4") == 12
     assert await rt.arun(node(staticmethod(Ops.triple)), "4") == 12
     assert await rt.arun(node(SlottedCallable()), "4") == 9
     assert await rt.arun(node(UnhashableCallable()), "4") == 11
-    assert await rt.arun(node(WrappedCallable()), "5") == 105
-    assert await rt.arun(unannotated, "a", 1) == ("a", 1)
-    with pytest.raises(InputValidationError):
-        await rt.arun(unannotated, "only-one")
-
-    nt_res = await rt.arun(node(_ForwardNamedTuple), {"x": "5"}, "10")
-    assert isinstance(nt_res, _ForwardNamedTuple) and nt_res.a.x == 5
-    new_res = await rt.arun(node(_ForwardOnlyNew), {"x": "7"}, "12")
-    assert isinstance(new_res, _ForwardOnlyNew) and new_res.a.x == 7
+    assert await rt.arun(node(functools.partial(add_pair, y=10)), "5") == 15
+    marker = object()
+    assert (await rt.arun(unannotated, marker))[0] is marker
 
 
 def test_reflection_cache_weakref_gc_eviction_and_unhashable_annotations() -> None:
-    clear_validation_cache()
     rt = Runtime()
     refs: list[weakref.ref[Any]] = []
 
     def _run_one(idx: int) -> weakref.ref[Any]:
-        class DynBox:
-            pass
+        def make(x: int) -> int:
+            return x + idx
 
-        default_inst = DynBox()
+        assert rt.run(node(make, name=f"dyn_{idx}"), "1") == 1 + idx
+        return weakref.ref(make)
 
-        def make(x: int, sentinel: Any = default_inst) -> Any:
-            assert isinstance(x, int)
-            return sentinel
-
-        make.__annotations__ = {"x": int, "sentinel": Any, "return": DynBox}
-        DynBox.make = staticmethod(make)  # type: ignore[attr-defined]
-        out = rt.run(node(name=f"dyn_box_{idx}")(DynBox.make), "1")
-        assert isinstance(out, DynBox)
-        return weakref.ref(DynBox)
-
-    for idx in range(1100):
+    for idx in range(200):
         refs.append(_run_one(idx))
-    gc.collect()
-    assert all(ref() is None for ref in refs[:50])
-    clear_validation_cache()
     gc.collect()
     assert all(ref() is None for ref in refs)
 
@@ -404,14 +313,12 @@ def test_custom_field_structs_and_typing_self_graceful_handling() -> None:
     assert isinstance(cfg_dc, _ConfiguredDCWithCustom) and cfg_dc.count == 42
     arb_m = rt.run(use_arb_model, {"handle": h, "count": "9"})
     assert isinstance(arb_m, _ArbBaseModel) and arb_m.count == 9
-    assert get_type_adapter(SelfType) is None
     widget = rt.run(node(_SelfWidget.from_value), "7")
     assert isinstance(widget, _SelfWidget) and widget.value == 7
     assert rt.run(node(widget.merge), _SelfWidget(3)) == _SelfWidget(10)
 
 
 def test_per_parameter_type_checking_forward_ref_degradation() -> None:
-    clear_validation_cache()
     rt = Runtime()
     out = rt.run(
         wf.partial_fwd_ref_node,

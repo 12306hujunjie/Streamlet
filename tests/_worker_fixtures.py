@@ -6,9 +6,8 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
 
-from streamlet import ErrorRecord, Flow, Runtime, current_context, node
-from streamlet.executors import NodeCall, run_node_callable_sync
-from streamlet.serializers import dumps, loads
+from streamlet import ErrorRecord, Flow, current_context, node
+from streamlet.spec import resolve_node_ref
 
 if TYPE_CHECKING:
 
@@ -50,10 +49,14 @@ def add_numbers(a: int, b: int) -> int:
     return a + b
 
 
-@node
-def read_remaining_timeout(x: int) -> tuple[int, bool]:
-    rem = current_context().node.remaining_timeout()
-    return x, (rem is not None and 0.0 < rem <= 5.0)
+@node(tags="worker")
+def build_item(x: int) -> dict[str, Any]:
+    return {"id": f"i-{x}", "value": x + 1}
+
+
+@node(tags={"worker", "heavy"})
+def scale_item(item: dict[str, Any]) -> int:
+    return int(item["value"]) * 2
 
 
 @node
@@ -74,28 +77,6 @@ def fail_with_fallback(x: int) -> int:
 
 
 @node
-async def remote_process_item(item: JobItem, factor: int = 2) -> JobResult:
-    tag = str(await current_context().state.get("worker_tag", "none"))
-    return JobResult(
-        item_id=item.item_id,
-        doubled=item.value * factor,
-        was_model=isinstance(item, JobItem),
-        from_state=tag,
-    )
-
-
-@node
-def remote_process_item_sync(item: JobItem, factor: int = 2) -> JobResult:
-    tag = str(current_context().state.get_sync("worker_tag", "none"))
-    return JobResult(
-        item_id=item.item_id,
-        doubled=item.value * factor,
-        was_model=isinstance(item, JobItem),
-        from_state=tag,
-    )
-
-
-@node
 def partial_fwd_ref_node(
     item: JobItem,
     ghost: OnlyInTypeChecking,
@@ -106,19 +87,15 @@ def partial_fwd_ref_node(
 
 
 def build_state_flow() -> Flow[int]:
-    return save_and_double.with_name("first") >> combine_with_state
+    return save_and_double.with_options(name="first") >> combine_with_state
 
 
-def worker_run_serialized_call(payload: bytes) -> Any:
-    call: NodeCall = loads(payload)
-    return run_node_callable_sync(call)
-
-
-def worker_run_serialized_flow(payload: bytes, arg: int) -> Any:
-    flow = loads(payload)
-    return Runtime().run(flow, arg)
-
-
-def worker_roundtrip_bytes(payload: bytes) -> bytes:
-    obj = loads(payload)
-    return dumps(obj)
+def worker_invoke_by_ref(
+    module: str,
+    qualname: str,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> Any:
+    """Spawn-safe worker entry point: resolve ``(module, qualname)`` and invoke."""
+    fn = resolve_node_ref(module, qualname)
+    return fn(*args, **kwargs)

@@ -243,7 +243,7 @@ assert isinstance(res, Summary) and res.score == 95
 
 ### 5. 循环迭代与动态子流调用
 
-用 `loop(body, until=..., max_steps=..., on_exhausted="return" | "raise")` 做有上限的循环（`until` 谓词内可安全访问 `current_context()`）；如果下一步子流要在运行期动态决定，在 `async def` 节点内直接 `await subflow.arun(...)` 或 `await subflow.arun_with(args=(...), run_id=current_context().run_id)` 即可：
+用 `loop(body, until=..., max_steps=..., on_exhausted="return" | "raise")` 做有上限的循环（`until` 谓词内可安全访问 `current_context()`）；如果下一步子流要在运行期动态决定，在 `async def` 节点内直接 `await subflow.arun(...)` 或 `await subflow.arun_with(args=(...), run_id=current_context().run_id)` 即可。共享 `run_id` 的嵌套子流会自动获得隔离路径前缀（如 `/@dynamic_plan/sub0/@notify`）并标记嵌套生命周期事件，既与父流共享 `ctx.state`，又不会提前截断父流事件流、覆写父流快照或污染断点缓存：
 
 ```python
 from streamlet import current_context, loop, node
@@ -278,9 +278,9 @@ assert dynamic_plan.run(True, "done") == "ALERT:sent[SMS]:done"
 
 ### 6. 按 `run_id` 实时观测进度（`streamlet.events`）与运行时配置
 
-通过 `Runtime(events=[MemoryEventBus(), RunTracker(), LoggingEventSink()])` 按需接入实时事件流与持久化进度视图：
-- **`MemoryEventBus`**：支持 `async with bus.subscribe(run_id, replay=True)` 实时推送（适合 FastAPI SSE / WebSocket，迟到订阅自动回放转实时，遇到终态事件自动退出）；
-- **`RunTracker`**：自动绑定 `Runtime.store`（`rt.override(store=...)` 自动重绑），随时通过 `await tracker.get_run(run_id)` 查询包含 Flow/Node/Control 完整进度的 `RunSnapshot`。
+通过 `Runtime(events=[MemoryEventBus(), RunTracker(), LoggingEventSink()])` 按需接入 16 类 Flow/Node/Control 实时事件流与持久化进度视图（任意单个 `EventSink` 抛出业务异常会被框架隔离记告警，绝不影响主流程或其他接收器）：
+- **`MemoryEventBus`**：支持 `async with bus.subscribe(run_id, replay=True)` 实时推送（适合 FastAPI SSE / WebSocket，迟到订阅自动回放转实时；慢消费者在缓冲区满时仍保证收到终态事件不挂死；同 `run_id` 重跑自动重置历史桶）；
+- **`RunTracker`**：自动绑定 `Runtime.store`（`rt.override(store=...)` 自动重绑），随时通过 `await tracker.get_run(run_id)` 查询包含 Flow/Node/Control 完整进度的 `RunSnapshot`，同 `run_id` 崩溃/改分支重跑自动清理旧轮残留幽灵节点。
 
 ```python
 import anyio

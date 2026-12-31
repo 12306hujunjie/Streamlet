@@ -120,6 +120,7 @@ def node(
 | `.exception` | `BaseException \| None` | 进程内捕获的原始异常对象（跨进程序列化或事件发射时自动剥离为 `None`）。 |
 | `.sub_errors` | `tuple[ErrorRecord, ...]` | 当原异常是 `ExceptionGroup` 时展开的所有子异常记录；普通异常为空元组 `()`。 |
 | `.matches(*exc_types)` | `(*type[BaseException]) -> bool` | 判断错误本身、父类链或全部 `sub_errors` 是否匹配指定异常类型。 |
+| `.to_exception()` | `() -> RemoteNodeError` | 无损封装为可被调度侧 `RetryPolicy` 与 `FallbackMiddleware` 原生识别的 `RemoteNodeError`（跨进程 Worker 异常桥接）。 |
 | `.to_dict()` / `ErrorRecord.from_dict(data)` | `() -> dict[str, Any]` / `(Mapping) -> ErrorRecord` | 纯 JSON 基础类型双向编解码（惰性 Pydantic 严格校验，自动兼容 `MappingProxyType`/`immutables.Map` 并在遇到循环映射时抛 `ValueError`）。 |
 
 ```python
@@ -397,7 +398,7 @@ else:
 
 静态子流直接组合即可（`a >> subflow >> b`、`each(subflow)`、`route({"a": subflow}, key=...)`）。需要运行期动态决策并向子流传参时，在 `async def` 节点内直接调用：
 - `await subflow.arun(*args, **kwargs)`：直接强类型传参、开启独立 `run_id` 与隔离的 `ctx.state`；
-- `await subflow.arun_with(args=(...), run_id=current_context().run_id)`：直接强类型传参，并与父流程共享同一 `run_id` 和 `ctx.state`。
+- `await subflow.arun_with(args=(...), run_id=current_context().run_id)`：直接强类型传参，并与父流程共享同一 `run_id` 和 `ctx.state`；嵌套子流会自动获得 `(*parent_path, f"sub{n}")` 隔离路径前缀（例如 `/@planner/sub0/s0/@step_a`）并在子流 `flow.*` 事件中标注 `node_path` 与 `detail={"nested": True}`，既不提前截断父流 `MemoryEventBus` 订阅、不覆写 `RunTracker` 外层流状态，也不会在连续或并发多次调用同一子流时污染 `CheckpointMiddleware`。
 在有界并发 `Runtime(concurrency=N)` 下嵌套调用同样安全畅通、零死锁，且子流返回值照常享受主节点的 Pydantic 输出校验。
 
 ```python
@@ -468,15 +469,15 @@ class Runtime:
 |---|---|---|---|
 | `concurrency` | `int \| None` | `None` | 单次运行内的最大并发上限；`None` 表示不限流。 |
 | `validate` | `bool \| None` | `None`（默认开启） | 是否启用默认 Pydantic 校验；不能与 `middlewares` 同传。 |
-| `middlewares` | `Sequence[Middleware] \| None` | `None` | 自定义中间件列表；推荐用 `default_middlewares(before_retry=..., per_attempt=..., outer=..., validate=...)` 组合。 |
+| `middlewares` | `Sequence[Middleware] \| None` | `None` | 自定义中间件列表；推荐用 `default_middlewares(before_retry=..., per_attempt=..., outer=..., after_validation=..., validate=...)` 组合。 |
 | `executors` | `Sequence[NodeExecutor]` | `()` | 按 `@node(tags=...)` 路由的自定义执行器列表（支持 `"*"` 通配 tag）。 |
 | `default_executor` | `NodeExecutor \| None` | `LocalExecutor()` | 默认执行器。 |
 | `strict_tags` | `bool` | `False` | `True` 时未匹配到标签执行器直接抛 `FlowDefinitionError`。 |
-| `store` | `StateStore \| None` | `MemoryStore()` | 支撑 `ctx.state`、`RunTracker` 与 `CheckpointMiddleware` 的状态存储后端；默认注入有界 LRU `MemoryStore()`。 |
+| `store` | `StateStore \| None` | `MemoryStore()` | 支撑 `ctx.state`、`RunTracker` 与 `CheckpointMiddleware` 的状态存储后端；默认注入有界 LRU `MemoryStore()`，运行期间自动保护活跃 run 的 `state:{run_id}` 与 `trace:{run_id}` 不被并发短请求驱逐。 |
 | `events` | `EventSink \| Sequence[EventSink] \| None` | `None` | 按需挂载的事件接收器（`MemoryEventBus`、`RunTracker`、`LoggingEventSink` 或自定义 `EventSink`）；未传时热路径零分配。 |
 
 - **自定义整图运行器**：通过显式类方法 `Runtime.from_runner(runner)` 包装任意 `FlowRunner`（与本地选项彻底解耦，无互斥参数歧义）。
-- **轻量派生 `rt.override(...)`**：支持覆盖 `concurrency`、`validate`（保留已有自定义中间件，仅精准摘除或插入 `PydanticValidationMiddleware`）、`middlewares`、`executors`、`default_executor`、`strict_tags`、`store`（自动重绑 `RunTracker` 与 `CheckpointMiddleware` 到新存储）和 `events`。
+- **轻量派生 `rt.override(...)`**：支持覆盖 `concurrency`、`validate`（关闭时移除 `PydanticValidationMiddleware`，重新开启时追加至中间件栈最内侧，确保仍位于 `Fallback`/`Retry`/`Timeout`/`per_attempt` 内侧；若在 `after_validation` 中挂载了依赖位于校验内侧的语义缓存插件，重新开启校验请显式传入 `override(middlewares=default_middlewares(after_validation=[...], validate=True))`）、`middlewares`、`executors`、`default_executor`、`strict_tags`、`store`（自动重绑 `RunTracker` 与 `CheckpointMiddleware` 到新存储）和 `events`。
 - **只读属性**：`rt.runner` 与 `rt.store`。
 
 ### 3.3 `ctx.state`（`RunState`）与 `current_context()`
@@ -507,17 +508,19 @@ class Runtime:
 
 | 路径段 | 含义 | 示例 |
 |---|---|---|
-| `s{i}` / `p{i}` | 顺序第 `i` 项 / 并行第 `i` 分支 | `/s0/p1/@fetch` |
+| `s{i}` / `p{i}` / `$parallel` | 顺序第 `i` 项 / 并行第 `i` 分支 / 并行控制事件点 | `/s0/p1/@fetch`、`/$parallel` |
 | `e{i}` / `e*` / `$each` | `each()` 第 `i` 项 / 静态遍历段 / 控制事件点 | `/e0/@item`、`/$each` |
 | `i{i}` / `i*` / `$loop` | `loop()` 第 `i` 轮 / 静态遍历段 / 控制事件点 | `/i2/@node`、`/$loop` |
 | `r{i}` / `r*` / `$route` | `route()` 第 `i` 分支 / 默认分支 / 路由决策点 | `/r0/@vip`、`/$route` |
+| `sub{i}` | 共享 `run_id` 嵌套动态子流第 `i` 次调用前缀 | `/@planner/sub0/@step_a` |
 | `@{节点名}` | 叶子节点名（单次 URL 编码） | `/@fetch` |
 
-### 3.4 `streamlet.events`（13 个正交事件与 `run_id` 进度视图）
+### 3.4 `streamlet.events`（16 个正交事件与 `run_id` 进度视图）
 
-- **13 个 `EventKind`**：Flow 生命周期（`flow.started` / `flow.succeeded` / `flow.failed` / `flow.cancelled`）、控制流进度（`route.decided` / `each.started` / `loop.step`）、节点生命周期（`node.started` / `node.retrying` / `node.fallback` / `node.succeeded` / `node.failed` / `node.cancelled`）。
-- **`MemoryEventBus(max_runs=1000, max_buffer_size=1024)`**：提供 `get_events(run_id)`、`clear_run(run_id)` 与 `async with bus.subscribe(run_id=None, *, replay=True)` 实时流（指定 `run_id` 时迟到自动回放转实时，遇终态自动结束）。
-- **`RunTracker(store=None, *, namespace_prefix="trace", record_output=True)`**：按 `"$flow"` / `node_path` / `"$control:{path}"` 单 key 独立盲写零竞态，通过 `await tracker.get_run(run_id)` 返回 `RunSnapshot | None`（含 `status`、`output`、`error`、`nodes: Mapping[str, NodeState]` 与 `controls: Mapping[str, ControlState]`）。
+- **16 个 `EventKind`**：Flow 生命周期（`flow.started` / `flow.succeeded` / `flow.failed` / `flow.cancelled`）、控制流进度（`route.decided` / `parallel.started` / `parallel.finished` / `each.started` / `each.finished` / `loop.step`）、节点生命周期（`node.started` / `node.retrying` / `node.fallback` / `node.succeeded` / `node.failed` / `node.cancelled`，带 `tags` 的节点在 `node.started`/`succeeded`/`failed` 的 `detail["tags"]` 中附带排序标签列表）。
+- **尽力而为异常隔离**：框架派发给任意 `EventSink` 时均逐个捕获 `Exception` 并记录 `"streamlet.events"` warning，绝不因观测组件故障丢弃业务返回值、遮蔽业务异常或阻断其他 `EventSink`（`BaseException` 与取消信号照常传播）。
+- **`MemoryEventBus(max_runs=1000, max_buffer_size=1024)`**：提供 `get_events(run_id)`、`clear_run(run_id)` 与 `async with bus.subscribe(run_id=None, *, replay=True)` 实时流（指定 `run_id` 时迟到自动回放转实时，慢消费者缓冲区满时仍确保补发顶层终态事件不挂死；同 `run_id` 重跑自动重置历史桶）。
+- **`RunTracker(store=None, *, namespace_prefix="trace", record_output=True)`**：按 `"$flow"` / `node_path` / `"$control:{path}"` 单 key 独立盲写零竞态，通过 `await tracker.get_run(run_id)` 返回 `RunSnapshot | None`（含 `status`、`output`、`error`、`nodes: Mapping[str, NodeState]` 与 `controls: Mapping[str, ControlState]`）；同 `run_id` 崩溃或改分支重跑时自动切换 `execution_id` epoch 并清理旧轮残留幽灵节点。
 - **`LoggingEventSink(logger_name="streamlet", level=logging.INFO)`**：将所有流/控制/节点事件以紧凑结构化日志输出到标准库 `logging`。
 
 ```python
@@ -597,17 +600,17 @@ class RetryPolicy:
 
 ### 4.2 开箱 Pydantic 校验与默认中间件栈顺序
 
-默认行为中间件栈由 `default_middlewares(before_retry=(), per_attempt=(), *, outer=(), validate=True)` 构建，从外到内依次为：
+默认行为中间件栈由 `default_middlewares(before_retry=(), per_attempt=(), *, outer=(), after_validation=(), validate=True)` 构建，从外到内依次为：
 
-`(*outer, FallbackMiddleware(), *before_retry, RetryMiddleware(), *per_attempt, [PydanticValidationMiddleware()], TimeoutMiddleware())`
+`(*outer, FallbackMiddleware(), *before_retry, RetryMiddleware(), TimeoutMiddleware(), *per_attempt, [PydanticValidationMiddleware()], *after_validation)`
 
 | 内置组件（导入自 `streamlet.plugins` / `streamlet.runtime`） | 默认启用？ | 作用 |
 |---|---|---|
-| `FallbackMiddleware()` | 是 | 位于 `before_retry` 外侧、`outer` 内侧，使 `CheckpointMiddleware` 绝不缓存降级值；捕获 `Exception`（透传取消与 `FlowDefinitionError`），仅重置单步 `timeout=None` 并保留外层截止时钟，通过 `NodeContext.{name, args, kwargs}` 交付原始入参。 |
-| `RetryMiddleware()` | 是 | 执行 `RetryPolicy`，将 `max_total` 联动至 `TimeoutMiddleware`，按每次尝试分配全新原生 `threading.Event()` 并更新 per-leaf `call.latest_attempt`。 |
-| `PydanticValidationMiddleware(*, validate_outputs=True)` | 是（`validate=True`） | 按函数类型注解自动校验并转换入参（`InputValidationError`）与出参（`OutputValidationError`），支持单参数 `TYPE_CHECKING` 前向引用逐项降级；可用 `Runtime(validate=False)`、`rt.override(validate=False)` 或 `@node(metadata={"validate": False})` 关闭。 |
-| `TimeoutMiddleware()` | 是 | 基于 `anyio.CancelScope` + 全新原生 `threading.Event()` 强制单次尝试超时（`NodeTimeoutError`），不误吞业务 `TimeoutError`。 |
-| `CheckpointMiddleware(store=None, *, namespace_prefix="checkpoint", key_fn=None, version="", include_args=False)` | 否（按需挂载） | 挂载到 `before_retry=[checkpoint]`；仅缓存正常返回（绝不缓存 fallback 降级值），`Node.hash_tokens()` 剥离 `timeout`/`retry`/`tags` 使调优运维参数不导致断点失效，支持 `version=` 与 `include_args=True`。 |
+| `FallbackMiddleware()` | 是 | 位于 `before_retry` 外侧、`outer` 内侧，使 `CheckpointMiddleware` 绝不缓存降级值；捕获 `Exception`（透传取消及本地/远端 `FlowDefinitionError`），仅重置单步 `timeout=None` 并保留外层截止时钟，通过 `NodeContext.{name, args, kwargs}` 交付原始入参。 |
+| `RetryMiddleware()` | 是 | 执行 `RetryPolicy`（原生识别 `RemoteNodeError`），将 `max_total` 联动至 `TimeoutMiddleware`，按每次尝试分配全新原生 `threading.Event()` 并更新 per-leaf `call.latest_attempt`。 |
+| `TimeoutMiddleware()` | 是 | 位于 `per_attempt` 外侧，基于 `anyio.CancelScope` + 全新原生 `threading.Event()` 强制单次尝试超时（`NodeTimeoutError`），同步覆盖 `per_attempt` 限流/锁等待并使 `call.remaining_timeout()` 实时递减，不误吞业务 `TimeoutError`。 |
+| `PydanticValidationMiddleware(*, validate_outputs=True)` | 是（`validate=True`） | 按函数类型注解自动校验并转换入参（`InputValidationError`）与出参（`OutputValidationError`），支持单参数 `TYPE_CHECKING` 前向引用逐项降级并记 `DEBUG` 日志；可用 `Runtime(validate=False)`、`rt.override(validate=False)` 或 `@node(metadata={"validate": False})` 关闭。 |
+| `CheckpointMiddleware(store=None, *, namespace_prefix="checkpoint", key_fn=None, version="", include_args=False, validate_output=True)` | 否（按需挂载） | 挂载到 `before_retry=[checkpoint]`；仅缓存正常返回（绝不缓存 fallback 降级值），命中 JSON 后端缓存时自动按返回注解还原 `BaseModel`/`Enum`/`datetime`/`tuple`/`frozenset`（尊重 `metadata={"validate": False}`）并通过 `call.mark_cached()` 标记观测命中；`Node.hash_tokens()` 剥离 `timeout`/`retry`/`tags` 使调优运维参数不导致断点失效，支持 `version=` 与 `include_args=True`。 |
 
 ```python
 import logging
@@ -654,18 +657,19 @@ assert rt.override(validate=False).run(structured_call, "300") == {"code": "inva
 
 ## 5. 异常速查表
 
-全部 8 个框架异常与 `ErrorRecord` 均定义在 `streamlet.exceptions` 中（共 9 个导出；高频 5 个异常与 `ErrorRecord` 亦由顶层 `streamlet` 导出）。
+全部 9 个框架异常与 `ErrorRecord` 均定义在 `streamlet.exceptions` 中（共 10 个导出；高频 5 个异常与 `ErrorRecord` 亦由顶层 `streamlet` 导出，顶层严格维持 17 个符号）。
 
 | 异常 | 父类 | 什么时候触发 | `fallback` 能捕获？ | `RetryPolicy` 会重试？ |
 |---|---|---|---|---|
 | `StreamletError` | `Exception` | 所有框架异常基类（提供 `.node_name`、`.node_path`、`.retryable`） | 是 | 默认否 |
-| `FlowDefinitionError` | `StreamletError` | 流程定义、接线或运行配置出错（参数不匹配、非法 `fallback` / `functools.partial`、路由键非法、`on_exhausted="raise"` 缺 `until` 等） | **否（直接穿透）** | **绝对不重试** |
+| `FlowDefinitionError` | `StreamletError` | 流程定义、接线或运行配置出错（参数不匹配、非法 `fallback` / `functools.partial`、不可导入节点 `NodeCall.to_dict()`、路由键非法、`on_exhausted="raise"` 缺 `until` 等） | **否（直接穿透）** | **绝对不重试** |
 | `InputValidationError` | `StreamletError` | 入参绑定或 Pydantic 入参校验失败，或 `each()` 收到字符串/字典/非可迭代输入 | 是 | **绝对不重试** |
 | `OutputValidationError` | `StreamletError` | 节点返回值未通过 Pydantic 校验 | 是 | 仅当显式列入 `retry_on` |
 | `RoutingError` | `StreamletError` | `route()` 运行时未命中分支且无默认分支（含 `bool`/`int` 错配） | 是 | 仅当显式列入 `retry_on` |
 | `LoopExhaustedError` | `StreamletError` | `loop(..., on_exhausted="raise")` 跑满 `max_steps` 仍未满足 `until`（含 `.max_steps`、`.last_value`） | 是 | 仅当显式列入 `retry_on` |
 | `NodeTimeoutError` | `StreamletError, TimeoutError` | 单次节点尝试超出 `@node(timeout=...)` 或 `RetryPolicy.max_total` 剩余预算 | 是 | **是（默认 `retryable=True`）** |
 | `RetryExhaustedError` | `StreamletError` | 重试次数或 `max_total` 耗尽仍失败 | 是 | **绝对不重试** |
+| `RemoteNodeError` | `StreamletError` | 跨进程/远端 Worker 返回的 `ErrorRecord.to_exception()` 异常包装（携带无损 `.record`） | 按远端异常语义（远端 `FlowDefinitionError` 穿透） | 按远端异常语义（原生匹配 `retry_on` 与 `sub_errors` 递归阻断） |
 
 ```python
 import anyio
@@ -720,8 +724,8 @@ anyio.run(_with_outer_timeout)
 | `streamlet.serializers` | 5 导出：`Serializer`、`CloudPickleSerializer`、`JsonSerializer(..., default=None)`、`dumps`、`loads` | 可插拔字节序列化 |
 | `streamlet.storage` | 2 导出：`StateStore`、`MemoryStore` | 统一状态存储（支撑 `ctx.state`、`RunTracker`、`CheckpointMiddleware`） |
 | `streamlet.events` | 11 导出：`EventKind`、`FlowEvent`、`EventSink`、`MemoryEventBus`、`RunTracker`、`RunSnapshot`、`RunStatus`、`NodeState`、`NodeStatus`、`ControlState`、`LoggingEventSink` | 实时事件流（SSE/回放）、`run_id` 全景进度追踪与结构化事件日志 |
-| `streamlet.executors` | 6 导出：`NodeExecutor`、`LocalExecutor`、`NodeCall`（含 `to_dict`/`from_dict`/`latest_attempt`）、`run_node_callable(..., validate=False)`、`run_node_callable_sync(..., validate=False)`、`resolve_node_ref` | 按 `tags` 路由的节点执行器与 JSON/Pickle 远端 Worker 执行原语 |
-| `streamlet.plugins` | 15 导出：`Middleware`、`NextCall`、`FlowContext`、`NodeContext`、`RunState`、`current_context`、`use_flow_context`、`NodeCall`、`run_node_callable[_sync]` 与 5 个行为中间件（`FallbackMiddleware`、`RetryMiddleware`、`PydanticValidationMiddleware`、`TimeoutMiddleware`、`CheckpointMiddleware`） | 编写自定义行为中间件与按需启用断点续跑 |
+| `streamlet.executors` | 6 导出：`NodeExecutor`、`LocalExecutor`、`NodeCall`（含 `mark_cached`/`to_dict`/`from_dict`/`latest_attempt`）、`run_node_callable(..., validate=False, enforce_timeout=False)`、`run_node_callable_sync(..., validate=False, enforce_timeout=False)`、`resolve_node_ref` | 按 `tags` 路由的节点执行器与 JSON/Pickle 远端 Worker 执行原语 |
+| `streamlet.plugins` | 15 导出：`Middleware`、`NextCall`、`FlowContext`、`NodeContext`、`RunState`、`current_context`、`use_flow_context`、`NodeCall`、`run_node_callable[_sync]` 与 5 个行为中间件（`FallbackMiddleware`、`RetryMiddleware`、`PydanticValidationMiddleware`、`TimeoutMiddleware`、`CheckpointMiddleware(..., validate_output=True)`） | 编写自定义行为中间件与按需启用断点续跑 |
 | `streamlet.runners` | 2 导出：`FlowRunner`、`LocalRunner`（纯 DIP，直收 `Flow[Any]`） | 整图运行器与本地运行器包装 |
 | `streamlet.runtime` | 3 导出：`Runtime`、`current_runtime`、`default_middlewares` | 唯一装配总入口与当前运行时管理 |
-| `streamlet.exceptions` | 9 导出：全部 8 个框架异常（含 `LoopExhaustedError`）+ `ErrorRecord` | 精确异常捕获与错误快照 |
+| `streamlet.exceptions` | 10 导出：全部 9 个框架异常（含 `LoopExhaustedError`、`RemoteNodeError`）+ `ErrorRecord`（含 `.to_exception()`） | 精确异常捕获、错误快照与跨进程异常桥接 |

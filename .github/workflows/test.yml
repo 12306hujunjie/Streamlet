@@ -131,7 +131,7 @@ jobs:
         import streamlet.serializers as _serializers
         import streamlet.storage as _storage
         from streamlet.runtime import default_middlewares
-        assert len(_exceptions.__all__) == 9
+        assert len(_exceptions.__all__) == 10
         assert len(_nodes.__all__) == 19
         assert len(_nodes.NODE_TYPES) == 6
         assert len(_serializers.__all__) == 5

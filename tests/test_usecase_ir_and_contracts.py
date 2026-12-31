@@ -361,6 +361,7 @@ def test_public_api_purity_exact_all_counts() -> None:
         "NodeTimeoutError",
         "RetryExhaustedError",
         "LoopExhaustedError",
+        "RemoteNodeError",
     ]
     assert spec_mod.__all__ == [
         "EMPTY_MAPPING",

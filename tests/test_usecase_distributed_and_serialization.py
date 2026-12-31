@@ -499,8 +499,10 @@ async def test_node_call_json_roundtrip_remote_worker_and_json_default() -> None
 
     # Boundary guards
     local_node = node(lambda x: x)
-    with pytest.raises(ValueError, match="spec.ref is None"):
+    with pytest.raises(FlowDefinitionError, match="spec.ref is None") as ref_err:
         NodeCall("r", "f", "/@lam", local_node.spec, args=(1,)).to_dict()
+    assert ref_err.value.node_name == local_node.name
+    assert ref_err.value.node_path == "/@lam"
     with pytest.raises(TypeError, match="Mapping"):
         NodeCall.from_dict("bad")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="StateStore"):

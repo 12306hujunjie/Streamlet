@@ -145,8 +145,8 @@ async def test_middleware_onion_order_and_empty_stack_takeover(
     assert [type(m) for m in default_middlewares()] == [
         FallbackMiddleware,
         RetryMiddleware,
-        PydanticValidationMiddleware,
         TimeoutMiddleware,
+        PydanticValidationMiddleware,
     ]
     assert [type(m) for m in default_middlewares(validate=False)] == [
         FallbackMiddleware,

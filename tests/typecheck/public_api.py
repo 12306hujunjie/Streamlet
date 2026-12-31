@@ -42,6 +42,7 @@ from streamlet.events import (
 from streamlet.exceptions import (
     LoopExhaustedError,
     NodeTimeoutError,
+    RemoteNodeError,
     RetryExhaustedError,
 )
 from streamlet.executors import (
@@ -277,6 +278,8 @@ async def check_combinator_and_state_inference() -> None:
 
     err_rec = ErrorRecord.from_exception(ValueError("x"))
     assert_type(err_rec, ErrorRecord)
+    assert_type(err_rec.to_exception(), RemoteNodeError)
+    assert_type(err_rec.to_exception().record, ErrorRecord)
     assert_type(err_rec.to_dict(), dict[str, Any])
     assert_type(ErrorRecord.from_dict(err_rec.to_dict()), ErrorRecord)
     assert_type(err_rec.attempts, int)
@@ -333,6 +336,7 @@ class _MyMiddleware:
         assert_type(call.latest_attempt, int)
         assert_type(call.remaining_timeout(), float | None)
         assert_type(call.is_cancelled(), bool)
+        assert_type(call.mark_cached(), None)
         assert_type(call.last_error, ErrorRecord | None)
         assert_type(call.state, RunState | None)
         assert_type(call.to_dict(), dict[str, Any])
@@ -448,15 +452,21 @@ async def check_storage_serializers_events_and_plugins() -> None:
     await tracker.clear_run("r1")
     await tracker.clear_run("r1", store=custom_store)
 
-    checkpoint = CheckpointMiddleware(custom_store, version="v1", include_args=True)
+    checkpoint = CheckpointMiddleware(
+        custom_store, version="v1", include_args=True, validate_output=True
+    )
     mw_checkpoint: Middleware = checkpoint
     assert_type(checkpoint.store, StateStore | None)
     await checkpoint.clear_run("r1")
     await checkpoint.clear_run("r1", store=custom_store)
 
     sample_call = NodeCall("r1", "f", "/@inc", inc.spec, args=(1,))
-    assert_type(await run_node_callable(sample_call, validate=True), Any)
-    assert_type(run_node_callable_sync(sample_call, validate=True), Any)
+    assert_type(
+        await run_node_callable(sample_call, validate=True, enforce_timeout=True), Any
+    )
+    assert_type(
+        run_node_callable_sync(sample_call, validate=True, enforce_timeout=True), Any
+    )
     del sink_bus, sink_tracker, sink_log, mw_checkpoint
 
 
@@ -472,7 +482,12 @@ def check_plugin_conformance() -> None:
     local = LocalRunner(
         default_executor=LocalExecutor(),
         executors=(exec_, exec_gpu),
-        middlewares=default_middlewares(outer=[mw], before_retry=[mw]),
+        middlewares=default_middlewares(
+            outer=[mw],
+            before_retry=[mw],
+            per_attempt=[mw],
+            after_validation=[mw],
+        ),
         store=MemoryStore(),
         event_sink=MemoryEventBus(),
     )

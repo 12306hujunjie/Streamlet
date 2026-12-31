@@ -420,8 +420,8 @@ def test_runtime_override_and_default_middlewares_composition() -> None:
     assert [type(m) for m in rt1.runner.middlewares] == [
         FallbackMiddleware,
         RetryMiddleware,
-        PydanticValidationMiddleware,
         TimeoutMiddleware,
+        PydanticValidationMiddleware,
     ]
     custom_exec = TaggedFuncExecutor({"gpu"})
     default_exec = LocalExecutor()
@@ -450,9 +450,9 @@ def test_runtime_override_and_default_middlewares_composition() -> None:
         FallbackMiddleware,
         MetricsMW,
         RetryMiddleware,
+        TimeoutMiddleware,
         MetricsMW,
         PydanticValidationMiddleware,
-        TimeoutMiddleware,
     ]
     no_val = derived.override(validate=False)
     assert isinstance(no_val.runner, LocalRunner)
@@ -460,8 +460,8 @@ def test_runtime_override_and_default_middlewares_composition() -> None:
         FallbackMiddleware,
         MetricsMW,
         RetryMiddleware,
-        MetricsMW,
         TimeoutMiddleware,
+        MetricsMW,
     ]
     re_val = no_val.override(validate=True)
     assert isinstance(re_val.runner, LocalRunner)
@@ -469,9 +469,9 @@ def test_runtime_override_and_default_middlewares_composition() -> None:
         FallbackMiddleware,
         MetricsMW,
         RetryMiddleware,
+        TimeoutMiddleware,
         MetricsMW,
         PydanticValidationMiddleware,
-        TimeoutMiddleware,
     ]
 
     new_runner = LocalRunner()
@@ -693,8 +693,8 @@ async def test_override_validate_with_outer_timeout_keeps_fallback_and_retry() -
         TimeoutMiddleware,
         FallbackMiddleware,
         RetryMiddleware,
-        PydanticValidationMiddleware,
         TimeoutMiddleware,
+        PydanticValidationMiddleware,
     ]
 
     @node(fallback=lambda err: f"caught:{err.matches(InputValidationError)}")

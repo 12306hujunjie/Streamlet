@@ -39,6 +39,8 @@ from streamlet._context import (
     _CallTracker,
     _check_not_cancelled,
     _emit_event,
+    _enter_active_run,
+    _exit_active_run,
 )
 from streamlet._helpers import EMPTY_MAPPING, NodePath
 from streamlet._session import EvalContext, _ParallelOutput
@@ -53,7 +55,7 @@ from streamlet.executors import LocalExecutor, NodeExecutor
 from streamlet.nodes import Flow
 from streamlet.plugins.protocol import Middleware
 from streamlet.spec import NodeSpec
-from streamlet.storage.protocol import StateStore
+from streamlet.storage.protocol import StateStore, _NamespacePinnable
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,23 +121,39 @@ class LocalRunner:
         run_state = (
             RunState(self.store, effective_run_id) if self.store is not None else None
         )
-        session = _LocalRunSession(
-            run_id=effective_run_id,
-            flow_name=flow_name or nodes.default_flow_name(flow),
-            structure_hash=digest,
-            metadata=_helpers.freeze_mapping(metadata),
-            concurrency=self.concurrency,
-            middleware_chain=self._build_chain(limiter),
-            run_state=run_state,
-            event_sink=self.event_sink,
-        )
-        root_ctx = EvalContext(
-            node_path=(),
-            entry_args=tuple(args),
-            entry_kwargs=_helpers.freeze_mapping(kwargs, recursive=False),
-            is_entry=True,
-        )
-        return await session.eval_root(flow, root_ctx)
+        path_prefix, is_nested, run_token = _enter_active_run(effective_run_id)
+        pinned_store: _NamespacePinnable | None = None
+        pinned_ns = ""
+        store_obj: object = self.store
+        try:
+            if run_state is not None and isinstance(store_obj, _NamespacePinnable):
+                store_obj._pin_namespace(run_state.namespace)
+                pinned_store = store_obj
+                pinned_ns = run_state.namespace
+            session = _LocalRunSession(
+                run_id=effective_run_id,
+                flow_name=flow_name or nodes.default_flow_name(flow),
+                structure_hash=digest,
+                metadata=_helpers.freeze_mapping(metadata),
+                concurrency=self.concurrency,
+                middleware_chain=self._build_chain(limiter),
+                run_state=run_state,
+                event_sink=self.event_sink,
+                nested_prefix=(
+                    _helpers.format_node_path(path_prefix) if is_nested else None
+                ),
+            )
+            root_ctx = EvalContext(
+                node_path=path_prefix,
+                entry_args=tuple(args),
+                entry_kwargs=_helpers.freeze_mapping(kwargs, recursive=False),
+                is_entry=True,
+            )
+            return await session.eval_root(flow, root_ctx)
+        finally:
+            if pinned_store is not None:
+                pinned_store._unpin_namespace(pinned_ns)
+            _exit_active_run(run_token)
 
     def _select_executor(self, spec: NodeSpec) -> NodeExecutor:
         if not spec.tags:
@@ -189,6 +207,7 @@ class _LocalRunSession:
     middleware_chain: NextCall
     run_state: RunState | None = None
     event_sink: EventSink | None = None
+    nested_prefix: str | None = None
 
     @property
     def has_events(self) -> bool:
@@ -205,9 +224,19 @@ class _LocalRunSession:
 
     async def emit_control_event(
         self,
-        kind: Literal["route.decided", "each.started", "loop.step"],
+        kind: Literal[
+            "route.decided",
+            "parallel.started",
+            "parallel.finished",
+            "each.started",
+            "each.finished",
+            "loop.step",
+        ],
         node_path: str,
         detail: Mapping[str, Any],
+        *,
+        duration_ms: float | None = None,
+        shield: bool = False,
     ) -> None:
         if self.event_sink is None:
             return
@@ -219,8 +248,10 @@ class _LocalRunSession:
                 flow_name=self.flow_name,
                 timestamp=time.time(),
                 node_path=node_path,
+                duration_ms=duration_ms,
                 detail=detail,
             ),
+            shield=shield,
         )
 
     async def eval_root(self, root: Flow[Any], root_ctx: EvalContext) -> Any:
@@ -230,6 +261,7 @@ class _LocalRunSession:
             return _session.unwrap_pipe(await root._eval(self, root_ctx))
         started_wall = time.time()
         started_ns = time.perf_counter_ns()
+        nested = self.nested_prefix is not None
         await _emit_event(
             sink,
             FlowEvent(
@@ -237,6 +269,8 @@ class _LocalRunSession:
                 run_id=self.run_id,
                 flow_name=self.flow_name,
                 timestamp=started_wall,
+                node_path=self.nested_prefix,
+                detail={"nested": True} if nested else EMPTY_MAPPING,
             ),
         )
         try:
@@ -249,8 +283,9 @@ class _LocalRunSession:
                     run_id=self.run_id,
                     flow_name=self.flow_name,
                     timestamp=time.time(),
+                    node_path=self.nested_prefix,
                     duration_ms=(time.perf_counter_ns() - started_ns) / 1_000_000.0,
-                    detail={"started_at": started_wall},
+                    detail=_flow_detail({"started_at": started_wall}, nested),
                 ),
                 shield=True,
             )
@@ -266,8 +301,9 @@ class _LocalRunSession:
                     run_id=self.run_id,
                     flow_name=self.flow_name,
                     timestamp=time.time(),
+                    node_path=self.nested_prefix,
                     duration_ms=(time.perf_counter_ns() - started_ns) / 1_000_000.0,
-                    detail={"started_at": started_wall},
+                    detail=_flow_detail({"started_at": started_wall}, nested),
                     error=err_record,
                 ),
             )
@@ -279,8 +315,11 @@ class _LocalRunSession:
                 run_id=self.run_id,
                 flow_name=self.flow_name,
                 timestamp=time.time(),
+                node_path=self.nested_prefix,
                 duration_ms=(time.perf_counter_ns() - started_ns) / 1_000_000.0,
-                detail={"started_at": started_wall, "output": result},
+                detail=_flow_detail(
+                    {"started_at": started_wall, "output": result}, nested
+                ),
             ),
         )
         return result
@@ -297,9 +336,12 @@ class _LocalRunSession:
         sink = self.event_sink
         started_wall: float | None = None
         started_ns = 0
+        tags_list: list[str] | None = None
         if sink is not None:
             started_wall = time.time()
             started_ns = time.perf_counter_ns()
+            if spec.tags:
+                tags_list = sorted(spec.tags)
         tracker = _CallTracker(attempt=1, started_at=started_wall)
         call = NodeCall(
             run_id=self.run_id,
@@ -328,6 +370,9 @@ class _LocalRunSession:
                     node_path=rendered_path,
                     node_name=spec.name,
                     attempt=1,
+                    detail=(
+                        {"tags": tags_list} if tags_list is not None else EMPTY_MAPPING
+                    ),
                 ),
             )
         try:
@@ -384,10 +429,13 @@ class _LocalRunSession:
                         node_name=spec.name,
                         attempt=attempt,
                         duration_ms=(time.perf_counter_ns() - started_ns) / 1_000_000.0,
-                        detail={
-                            "started_at": started_wall,
-                            "fallback_used": tracker.fallback_used,
-                        },
+                        detail=_with_tags(
+                            {
+                                "started_at": started_wall,
+                                "fallback_used": tracker.fallback_used,
+                            },
+                            tags_list,
+                        ),
                         error=err_record,
                     ),
                 )
@@ -404,18 +452,33 @@ class _LocalRunSession:
                     node_name=spec.name,
                     attempt=tracker.attempt,
                     duration_ms=(time.perf_counter_ns() - started_ns) / 1_000_000.0,
-                    detail={
-                        "started_at": started_wall,
-                        "output": result,
-                        "fallback_used": tracker.fallback_used,
-                        "cached": tracker.cached,
-                    },
+                    detail=_with_tags(
+                        {
+                            "started_at": started_wall,
+                            "output": result,
+                            "fallback_used": tracker.fallback_used,
+                            "cached": tracker.cached,
+                        },
+                        tags_list,
+                    ),
                 ),
             )
         return result
 
 
 # --- Internal Validation, Dispatch, and Call-Arity Helpers ---
+
+
+def _flow_detail(detail: dict[str, Any], nested: bool) -> dict[str, Any]:
+    if nested:
+        detail["nested"] = True
+    return detail
+
+
+def _with_tags(detail: dict[str, Any], tags: list[str] | None) -> dict[str, Any]:
+    if tags is not None:
+        detail["tags"] = tags
+    return detail
 
 
 def _ensure_protocol(obj: Any, proto: type[Any], label: str) -> Any:

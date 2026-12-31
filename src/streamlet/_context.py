@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import inspect
+import itertools
+import logging
 import math
 import threading
 import time
@@ -18,13 +20,20 @@ import anyio.lowlevel
 import anyio.to_thread
 
 from streamlet import _helpers, _validation
-from streamlet._helpers import EMPTY_MAPPING
+from streamlet._helpers import EMPTY_MAPPING, NodePath
 from streamlet.events.protocol import EventSink, FlowEvent
-from streamlet.exceptions import ErrorRecord, FlowDefinitionError, StreamletError
+from streamlet.exceptions import (
+    ErrorRecord,
+    FlowDefinitionError,
+    NodeTimeoutError,
+    StreamletError,
+)
 from streamlet.spec import NodeSpec, RetryPolicy, resolve_node_ref
 from streamlet.storage.protocol import StateStore
 
 NextCall: TypeAlias = Callable[["NodeCall"], Awaitable[Any]]
+_EVENTS_LOGGER: Final[logging.Logger] = logging.getLogger("streamlet.events")
+_CANCEL_POLL_INTERVAL: Final[float] = 0.02
 
 
 class _NoPipeType:
@@ -283,14 +292,21 @@ class NodeCall:
         """Return ``True`` when cancellation or timeout has been signaled."""
         return self.cancel_event is not None and self.cancel_event.is_set()
 
+    def mark_cached(self) -> None:
+        """Mark this invocation as served from cache for observability events."""
+        if self._tracker is not None:
+            self._tracker.cached = True
+
     def to_dict(self) -> dict[str, Any]:
         """Serialize this invocation envelope into a JSON-friendly dictionary."""
         ref = self.spec.ref
         if ref is None:
-            raise ValueError(
+            raise FlowDefinitionError(
                 f"Cannot serialize NodeCall to dict: function for node "
                 f"{self.spec.name!r} is not an importable top-level symbol "
-                "(spec.ref is None)"
+                "(spec.ref is None)",
+                node_name=self.spec.name,
+                node_path=self.node_path,
             )
         return {
             "run_id": self.run_id,
@@ -379,6 +395,19 @@ class NodeCall:
 # --- Shared Event Emission, Invocation & Cancellation Helpers ---
 
 
+async def _safe_emit(sink: EventSink, event: FlowEvent) -> None:
+    try:
+        await sink.emit(event)
+    except Exception:
+        _EVENTS_LOGGER.warning(
+            "EventSink %s failed emitting %s (run_id=%s)",
+            type(sink).__name__,
+            event.kind,
+            event.run_id,
+            exc_info=True,
+        )
+
+
 async def _emit_event(
     sink: EventSink | None,
     event: FlowEvent,
@@ -387,14 +416,11 @@ async def _emit_event(
 ) -> None:
     if sink is None:
         return
-    if not shield:
-        await sink.emit(event)
+    if shield:
+        with anyio.CancelScope(shield=True):
+            await _safe_emit(sink, event)
         return
-    with anyio.CancelScope(shield=True):
-        try:
-            await sink.emit(event)
-        except Exception:
-            return
+    await _safe_emit(sink, event)
 
 
 def _is_current_task_cancelled() -> bool:
@@ -404,6 +430,24 @@ def _is_current_task_cancelled() -> bool:
         return False
 
 
+def _make_cancelled_error(call: NodeCall) -> StreamletError:
+    return StreamletError(
+        f"Task {call.node_path!r} cancelled",
+        node_name=call.spec.name,
+        node_path=call.node_path,
+        retryable=False,
+    )
+
+
+def _make_timeout_error(call: NodeCall, budget: float) -> NodeTimeoutError:
+    return NodeTimeoutError(
+        f"Node {call.spec.name!r} timed out ({budget}s, attempt {call.attempt})",
+        timeout=budget,
+        node_name=call.spec.name,
+        node_path=call.node_path,
+    )
+
+
 async def _check_not_cancelled(
     call: NodeCall,
     cancel_event: threading.Event | None = None,
@@ -411,12 +455,7 @@ async def _check_not_cancelled(
     await anyio.lowlevel.checkpoint()
     effective_event = call.cancel_event if cancel_event is None else cancel_event
     if effective_event is not None and effective_event.is_set():
-        raise StreamletError(
-            f"Task {call.node_path!r} cancelled",
-            node_name=call.spec.name,
-            node_path=call.node_path,
-            retryable=False,
-        )
+        raise _make_cancelled_error(call)
 
 
 def _invoke_sync_with_context(
@@ -474,15 +513,137 @@ async def _invoke_with_context(
         raise
 
 
-def run_node_callable_sync(call: NodeCall, *, validate: bool = False) -> Any:
-    """Invoke a synchronous ``NodeCall`` with :func:`current_context` mounted."""
+async def _run_local_node_call(call: NodeCall) -> Any:
+    return await _invoke_with_context(
+        call,
+        call.spec.fn,
+        call.args,
+        call.kwargs,
+        is_async=call.spec.is_async,
+    )
+
+
+async def _run_with_cancel_watcher(
+    call: NodeCall, cancel_event: threading.Event
+) -> Any:
+    if cancel_event.is_set():
+        raise _make_cancelled_error(call)
+    result: Any = None
+    body_exc: Exception | None = None
+    completed = False
+    cancelled_by_event = False
+
+    async def _watch(scope: anyio.CancelScope) -> None:
+        nonlocal cancelled_by_event
+        while True:
+            if cancel_event.is_set():
+                cancelled_by_event = True
+                scope.cancel()
+                return
+            await anyio.sleep(_CANCEL_POLL_INTERVAL)
+
+    async def _run_body(scope: anyio.CancelScope) -> None:
+        nonlocal result, body_exc, completed
+        try:
+            result = await _invoke_with_context(
+                call,
+                call.spec.fn,
+                call.args,
+                call.kwargs,
+                is_async=call.spec.is_async,
+            )
+            completed = True
+        except Exception as exc:
+            body_exc = exc
+        finally:
+            scope.cancel()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_watch, tg.cancel_scope)
+        tg.start_soon(_run_body, tg.cancel_scope)
+
+    if body_exc is not None:
+        raise body_exc
+    if cancelled_by_event and not completed:
+        raise _make_cancelled_error(call)
+    return result
+
+
+async def _run_worker_body(call: NodeCall) -> Any:
+    if call.cancel_event is not None:
+        return await _run_with_cancel_watcher(call, call.cancel_event)
+    return await _invoke_with_context(
+        call,
+        call.spec.fn,
+        call.args,
+        call.kwargs,
+        is_async=call.spec.is_async,
+    )
+
+
+async def _run_with_optional_timeout(call: NodeCall, *, enforce_timeout: bool) -> Any:
+    if not enforce_timeout:
+        return await _run_worker_body(call)
+    rem = call.remaining_timeout()
+    if rem is None:
+        return await _run_worker_body(call)
+    if rem <= 0.0:
+        if call.cancel_event is not None:
+            call.cancel_event.set()
+        reported = call.timeout if call.timeout is not None else 0.0
+        raise _make_timeout_error(call, reported)
+    effective_call = (
+        replace(call, _deadline_mono=time.monotonic() + rem)
+        if call._deadline_mono is None
+        else call
+    )
+    result: Any = None
+    with anyio.CancelScope(deadline=anyio.current_time() + rem) as scope:
+        try:
+            result = await _run_worker_body(effective_call)
+        finally:
+            if scope.cancel_called and effective_call.cancel_event is not None:
+                effective_call.cancel_event.set()
+    if scope.cancelled_caught or scope.cancel_called:
+        raise _make_timeout_error(effective_call, rem)
+    return result
+
+
+def run_node_callable_sync(
+    call: NodeCall,
+    *,
+    validate: bool = False,
+    enforce_timeout: bool = False,
+) -> Any:
+    """Invoke a synchronous ``NodeCall`` with :func:`current_context` mounted.
+
+    Checks ``cancel_event`` and (when ``enforce_timeout=True``) remaining
+    timeout before entering the callable, and attaches a monotonic deadline so
+    ``ctx.node.remaining_timeout()`` counts down inside the node. Because
+    Python threads cannot be forcibly terminated mid-call, use
+    ``await run_node_callable(call, validate=..., enforce_timeout=True)`` for
+    hard timeout abandonment via ``abandon_on_cancel=True``.
+    """
     _helpers.validate_bool("validate", validate)
+    _helpers.validate_bool("enforce_timeout", enforce_timeout)
     if call.spec.is_async:
         raise TypeError(
             f"Async node {call.spec.name!r} cannot run via run_node_callable_sync(); "
             "use run_node_callable() instead"
         )
-    plan, effective_call = _prepare_validated_call(call, validate=validate)
+    if call.cancel_event is not None and call.cancel_event.is_set():
+        raise _make_cancelled_error(call)
+    effective_call = call
+    if enforce_timeout:
+        rem = call.remaining_timeout()
+        if rem is not None and rem <= 0.0:
+            if call.cancel_event is not None:
+                call.cancel_event.set()
+            reported = call.timeout if call.timeout is not None else 0.0
+            raise _make_timeout_error(call, reported)
+        if rem is not None and call._deadline_mono is None:
+            effective_call = replace(call, _deadline_mono=time.monotonic() + rem)
+    plan, effective_call = _prepare_validated_call(effective_call, validate=validate)
     result = _invoke_sync_with_context(
         effective_call,
         effective_call.spec.fn,
@@ -499,23 +660,39 @@ def run_node_callable_sync(call: NodeCall, *, validate: bool = False) -> Any:
     )
 
 
-async def run_node_callable(call: NodeCall, *, validate: bool = False) -> Any:
+async def run_node_callable(
+    call: NodeCall,
+    *,
+    validate: bool = False,
+    enforce_timeout: bool = False,
+) -> Any:
     """Invoke a sync or async ``NodeCall`` with :func:`current_context` mounted.
 
     Async nodes execute directly on the active event loop; synchronous nodes
-    are offloaded to an AnyIO worker thread so they do not block the loop and
-    can safely call ``ctx.state.*_sync()``. Pass ``validate=True`` on remote
-    JSON workers to coerce plain dictionaries back into Pydantic models and
-    validate outputs.
+    are offloaded to an AnyIO worker thread (with ``abandon_on_cancel=True``)
+    so they do not block the loop and can safely call ``ctx.state.*_sync()``.
+    Pass ``validate=True`` on remote JSON workers to coerce plain dictionaries
+    back into Pydantic models and validate outputs. Pass
+    ``enforce_timeout=True`` to enforce ``call.remaining_timeout()`` with an
+    AnyIO ``CancelScope`` (raising :class:`~streamlet.exceptions.NodeTimeoutError`
+    and setting ``call.cancel_event`` on expiry). When ``call.cancel_event`` is
+    provided, a lightweight 20 ms watcher cancels in-flight execution on signal
+    and raises a non-retryable :class:`~streamlet.exceptions.StreamletError`.
     """
     _helpers.validate_bool("validate", validate)
+    _helpers.validate_bool("enforce_timeout", enforce_timeout)
+    if call.cancel_event is not None and call.cancel_event.is_set():
+        raise _make_cancelled_error(call)
+    if enforce_timeout:
+        rem = call.remaining_timeout()
+        if rem is not None and rem <= 0.0:
+            if call.cancel_event is not None:
+                call.cancel_event.set()
+            reported = call.timeout if call.timeout is not None else 0.0
+            raise _make_timeout_error(call, reported)
     plan, effective_call = _prepare_validated_call(call, validate=validate)
-    result = await _invoke_with_context(
-        effective_call,
-        effective_call.spec.fn,
-        effective_call.args,
-        effective_call.kwargs,
-        is_async=effective_call.spec.is_async,
+    result = await _run_with_optional_timeout(
+        effective_call, enforce_timeout=enforce_timeout
     )
     if plan is None:
         return result
@@ -530,18 +707,68 @@ async def run_node_callable(call: NodeCall, *, validate: bool = False) -> Any:
 # --- Private Context Scope, Validation, Serialization & Timeout Helpers ---
 
 
+@dataclass(frozen=True, slots=True)
+class _ActiveRunFrame:
+    run_id: str
+    path_prefix: NodePath
+    sub_counter: itertools.count[int]
+
+
+_ACTIVE_RUN_FRAMES: ContextVar[tuple[_ActiveRunFrame, ...]] = ContextVar(
+    "streamlet_active_run_frames", default=()
+)
+
+
+def _enter_active_run(
+    run_id: str,
+) -> tuple[NodePath, bool, Token[tuple[_ActiveRunFrame, ...]]]:
+    frames = _ACTIVE_RUN_FRAMES.get()
+    parent = next((f for f in reversed(frames) if f.run_id == run_id), None)
+    if parent is not None:
+        prefix: NodePath = (
+            *parent.path_prefix,
+            _helpers.subflow_segment(next(parent.sub_counter)),
+        )
+        is_nested = True
+    else:
+        prefix = ()
+        is_nested = False
+    frame = _ActiveRunFrame(
+        run_id=run_id,
+        path_prefix=prefix,
+        sub_counter=itertools.count(),
+    )
+    token = _ACTIVE_RUN_FRAMES.set((*frames, frame))
+    return prefix, is_nested, token
+
+
+def _exit_active_run(token: Token[tuple[_ActiveRunFrame, ...]]) -> None:
+    _ACTIVE_RUN_FRAMES.reset(token)
+
+
 class _FlowContextScope(AbstractContextManager[FlowContext]):
-    __slots__ = ("_ctx", "_token")
+    __slots__ = ("_ctx", "_token", "_frame_token")
 
     def __init__(self, ctx: FlowContext) -> None:
         self._ctx = ctx
         self._token: Token[FlowContext | None] | None = None
+        self._frame_token: Token[tuple[_ActiveRunFrame, ...]] | None = None
 
     def __enter__(self) -> FlowContext:
         self._token = _CURRENT_CONTEXT.set(self._ctx)
+        frames = _ACTIVE_RUN_FRAMES.get()
+        if any(f.run_id == self._ctx.run_id for f in frames):
+            leaf_frame = _ActiveRunFrame(
+                run_id=self._ctx.run_id,
+                path_prefix=_helpers.parse_node_path(self._ctx.node.path),
+                sub_counter=itertools.count(),
+            )
+            self._frame_token = _ACTIVE_RUN_FRAMES.set((*frames, leaf_frame))
         return self._ctx
 
     def __exit__(self, *_: object) -> None:
+        if self._frame_token is not None:
+            _ACTIVE_RUN_FRAMES.reset(self._frame_token)
         if self._token is not None:
             _CURRENT_CONTEXT.reset(self._token)
 

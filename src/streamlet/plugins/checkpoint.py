@@ -8,7 +8,7 @@ import threading
 from collections.abc import Callable
 from typing import Any
 
-from streamlet import _helpers
+from streamlet import _helpers, _validation
 from streamlet._context import NextCall, NodeCall
 from streamlet.storage.protocol import StateStore
 
@@ -22,6 +22,7 @@ class _BoundCheckpointMiddleware:
         "_key_fn",
         "_version",
         "_include_args",
+        "_validate_output",
     )
 
     def __init__(
@@ -31,12 +32,14 @@ class _BoundCheckpointMiddleware:
         key_fn: Callable[[NodeCall], str] | None,
         version: str,
         include_args: bool,
+        validate_output: bool,
     ) -> None:
         self._store = store
         self._namespace_prefix = namespace_prefix
         self._key_fn = key_fn
         self._version = version
         self._include_args = include_args
+        self._validate_output = validate_output
 
     async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
         namespace = f"{self._namespace_prefix}:{call.run_id}"
@@ -48,8 +51,18 @@ class _BoundCheckpointMiddleware:
         )
         found, cached = await self._store.get(namespace, key)
         if found:
-            if call._tracker is not None:
-                call._tracker.cached = True
+            if (
+                self._validate_output
+                and call.spec.metadata.get("validate") is not False
+            ):
+                plan = _validation._get_plan(call.spec.fn, node_name=call.spec.name)
+                cached = _validation._validate_output(
+                    plan,
+                    cached,
+                    node_name=call.spec.name,
+                    node_path=call.node_path,
+                )
+            call.mark_cached()
             return cached
         result = await call_next(call)
         await self._store.set(namespace, key, result)
@@ -79,6 +92,7 @@ class CheckpointMiddleware:
         key_fn: Callable[[NodeCall], str] | None = None,
         version: str = "",
         include_args: bool = False,
+        validate_output: bool = True,
     ) -> None:
         if store is not None and not isinstance(store, StateStore):
             raise TypeError(
@@ -92,6 +106,9 @@ class CheckpointMiddleware:
         if not isinstance(version, str):
             raise TypeError(f"version must be a str, got {type(version).__name__}")
         self._include_args = _helpers.validate_bool("include_args", include_args)
+        self._validate_output = _helpers.validate_bool(
+            "validate_output", validate_output
+        )
         self._store: StateStore | None = store
         self._bound_stores: list[StateStore] = []
         self._lock = threading.Lock()
@@ -120,6 +137,7 @@ class CheckpointMiddleware:
             self._key_fn,
             self._version,
             self._include_args,
+            self._validate_output,
         )
 
     async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
@@ -131,6 +149,7 @@ class CheckpointMiddleware:
             self._key_fn,
             self._version,
             self._include_args,
+            self._validate_output,
         )
         return await bound(call, call_next)
 

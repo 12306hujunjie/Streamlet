@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import functools
+import time
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, TypeVar
+
+import anyio
 
 from streamlet import _concurrency, _helpers, _session
 from streamlet._helpers import NodePath
@@ -50,19 +53,17 @@ class Each(Flow[OutT_co]):
         return f"each({rendered_body}{suffix})"
 
     async def _eval(self, session: RunSession, ctx: EvalContext) -> Any:
-        each_path = _helpers.format_node_path(
-            (*ctx.node_path, _helpers.PATH_EACH_CONTROL)
-        )
         items = _validate_each_items(
             _session.extract_single_input(ctx, "each()"),
             node_path=_helpers.format_node_path(ctx.node_path),
         )
-        if session.has_events:
-            await session.emit_control_event(
-                "each.started",
-                each_path,
-                {"total": len(items)},
-            )
+        if not session.has_events:
+            return await self._run_items(session, ctx, items)
+        return await self._eval_with_events(session, ctx, items)
+
+    async def _run_items(
+        self, session: RunSession, ctx: EvalContext, items: list[Any]
+    ) -> list[Any]:
         if not items:
             return []
         limit = _effective_concurrency(self.concurrency, session.concurrency)
@@ -82,6 +83,43 @@ class Each(Flow[OutT_co]):
             ]
             results = await _concurrency._run_parallel(item_tasks, concurrency=None)
         return [_session.unwrap_pipe(result) for result in results]
+
+    async def _eval_with_events(
+        self, session: RunSession, ctx: EvalContext, items: list[Any]
+    ) -> list[Any]:
+        each_path = _helpers.format_node_path(
+            (*ctx.node_path, _helpers.PATH_EACH_CONTROL)
+        )
+        total = len(items)
+        await session.emit_control_event("each.started", each_path, {"total": total})
+        if not items:
+            await session.emit_control_event(
+                "each.finished",
+                each_path,
+                {"total": 0, "status": "succeeded"},
+                duration_ms=0.0,
+            )
+            return []
+        started_ns = time.perf_counter_ns()
+        status = "failed"
+        is_cancel = False
+        try:
+            out = await self._run_items(session, ctx, items)
+            status = "succeeded"
+            return out
+        except anyio.get_cancelled_exc_class():
+            status = "cancelled"
+            is_cancel = True
+            raise
+        finally:
+            elapsed_ms = (time.perf_counter_ns() - started_ns) / 1_000_000.0
+            await session.emit_control_event(
+                "each.finished",
+                each_path,
+                {"total": total, "status": status},
+                duration_ms=elapsed_ms,
+                shield=is_cancel,
+            )
 
 
 def _effective_concurrency(

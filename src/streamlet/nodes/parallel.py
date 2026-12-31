@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import functools
-from collections.abc import Iterator
+import time
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any, TypeVar
+
+import anyio
 
 from streamlet import _concurrency, _helpers, _session
 from streamlet._helpers import NodePath
@@ -54,9 +57,51 @@ class Parallel(Flow[OutT_co]):
             )
             for index, branch in enumerate(self.branches)
         ]
-        results = await _concurrency._run_parallel(
-            branch_tasks, concurrency=session.concurrency
+        if not session.has_events:
+            results = await _concurrency._run_parallel(
+                branch_tasks, concurrency=session.concurrency
+            )
+            return _ParallelOutput(
+                tuple(_session.unwrap_pipe(result) for result in results)
+            )
+        return await self._eval_with_events(session, ctx, branch_tasks)
+
+    async def _eval_with_events(
+        self,
+        session: RunSession,
+        ctx: EvalContext,
+        branch_tasks: Sequence[Callable[[], Awaitable[Any]]],
+    ) -> Any:
+        parallel_path = _helpers.format_node_path(
+            (*ctx.node_path, _helpers.PATH_PARALLEL_CONTROL)
         )
+        branch_count = len(self.branches)
+        await session.emit_control_event(
+            "parallel.started",
+            parallel_path,
+            {"branches": branch_count},
+        )
+        started_ns = time.perf_counter_ns()
+        status = "failed"
+        is_cancel = False
+        try:
+            results = await _concurrency._run_parallel(
+                branch_tasks, concurrency=session.concurrency
+            )
+            status = "succeeded"
+        except anyio.get_cancelled_exc_class():
+            status = "cancelled"
+            is_cancel = True
+            raise
+        finally:
+            elapsed_ms = (time.perf_counter_ns() - started_ns) / 1_000_000.0
+            await session.emit_control_event(
+                "parallel.finished",
+                parallel_path,
+                {"branches": branch_count, "status": status},
+                duration_ms=elapsed_ms,
+                shield=is_cancel,
+            )
         return _ParallelOutput(
             tuple(_session.unwrap_pipe(result) for result in results)
         )

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import threading
+import uuid
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -12,14 +14,22 @@ from streamlet import _helpers
 from streamlet._helpers import EMPTY_MAPPING
 from streamlet.events.protocol import EventSink, FlowEvent, _to_json_value
 from streamlet.exceptions import ErrorRecord
-from streamlet.storage.protocol import StateStore
+from streamlet.storage.protocol import StateStore, _NamespacePinnable
 
 RunStatus: TypeAlias = Literal["running", "succeeded", "failed", "cancelled"]
 NodeStatus: TypeAlias = Literal["running", "succeeded", "failed", "cancelled"]
-_ControlKind: TypeAlias = Literal["route.decided", "each.started", "loop.step"]
+_ControlKind: TypeAlias = Literal[
+    "route.decided",
+    "parallel.started",
+    "parallel.finished",
+    "each.started",
+    "each.finished",
+    "loop.step",
+]
 
 _FLOW_KEY: Final[str] = "$flow"
 _CONTROL_PREFIX: Final[str] = "$control:"
+_MAX_TRACKED_EXECUTIONS: Final[int] = 10_000
 
 _FLOW_KIND_TO_STATUS: Final[dict[str, RunStatus]] = {
     "flow.started": "running",
@@ -36,7 +46,10 @@ _NODE_TERMINAL_STATUS: Final[dict[str, NodeStatus]] = {
 
 _CONTROL_KINDS: Final[dict[str, _ControlKind]] = {
     "route.decided": "route.decided",
+    "parallel.started": "parallel.started",
+    "parallel.finished": "parallel.finished",
     "each.started": "each.started",
+    "each.finished": "each.finished",
     "loop.step": "loop.step",
 }
 
@@ -205,44 +218,45 @@ class RunSnapshot:
 class _BoundRunTracker:
     """Per-Runtime immutable EventSink bound to one concrete StateStore."""
 
-    __slots__ = ("_store", "_namespace_prefix", "_record_output")
+    __slots__ = (
+        "_store",
+        "_namespace_prefix",
+        "_record_output",
+        "_exec_ids",
+        "_owned_runs",
+        "_pinned",
+        "_lock",
+    )
 
     def __init__(
         self,
         store: StateStore,
         namespace_prefix: str,
         record_output: bool,
+        exec_ids: OrderedDict[str, str],
+        owned_runs: set[str],
+        pinned: set[tuple[int, str]],
+        lock: threading.Lock,
     ) -> None:
         self._store = store
         self._namespace_prefix = namespace_prefix
         self._record_output = record_output
+        self._exec_ids = exec_ids
+        self._owned_runs = owned_runs
+        self._pinned = pinned
+        self._lock = lock
 
     async def emit(self, event: FlowEvent) -> None:
         namespace = f"{self._namespace_prefix}:{event.run_id}"
-        kind = event.kind
-        flow_status = _FLOW_KIND_TO_STATUS.get(kind)
+        flow_status = _FLOW_KIND_TO_STATUS.get(event.kind)
         if flow_status is not None:
-            is_running = flow_status == "running"
-            record = {
-                "run_id": event.run_id,
-                "flow_name": event.flow_name,
-                "status": flow_status,
-                "started_at": (
-                    event.timestamp if is_running else event.detail.get("started_at")
-                ),
-                "finished_at": None if is_running else event.timestamp,
-                "duration_ms": event.duration_ms,
-                "output": (
-                    _to_json_value(event.detail.get("output"))
-                    if self._record_output and flow_status == "succeeded"
-                    else None
-                ),
-                "error": event.error.to_dict() if event.error is not None else None,
-            }
-            await self._store.set(namespace, _FLOW_KEY, record)
+            await self._handle_flow_event(namespace, event, flow_status)
             return
 
-        ctrl_kind = _CONTROL_KINDS.get(kind)
+        with self._lock:
+            exec_id = self._exec_ids.get(event.run_id)
+
+        ctrl_kind = _CONTROL_KINDS.get(event.kind)
         if ctrl_kind is not None and event.node_path is not None:
             ctrl = ControlState(
                 kind=ctrl_kind,
@@ -250,8 +264,11 @@ class _BoundRunTracker:
                 timestamp=event.timestamp,
                 detail=event.detail,
             )
+            payload = ctrl.to_dict()
+            if exec_id is not None:
+                payload["execution_id"] = exec_id
             await self._store.set(
-                namespace, f"{_CONTROL_PREFIX}{event.node_path}", ctrl.to_dict()
+                namespace, f"{_CONTROL_PREFIX}{event.node_path}", payload
             )
             return
 
@@ -259,7 +276,98 @@ class _BoundRunTracker:
             return
         state = _build_node_state(event, record_output=self._record_output)
         if state is not None:
-            await self._store.set(namespace, event.node_path, state.to_dict())
+            payload = state.to_dict()
+            if exec_id is not None:
+                payload["execution_id"] = exec_id
+            await self._store.set(namespace, event.node_path, payload)
+
+    async def _handle_flow_event(
+        self,
+        namespace: str,
+        event: FlowEvent,
+        flow_status: RunStatus,
+    ) -> None:
+        if event.detail.get("nested"):
+            if flow_status == "running":
+                await self._sync_nested_exec_id(namespace, event.run_id)
+            return
+
+        if flow_status == "running":
+            exec_id = uuid.uuid4().hex
+            with self._lock:
+                self._exec_ids[event.run_id] = exec_id
+                self._exec_ids.move_to_end(event.run_id)
+                self._owned_runs.add(event.run_id)
+                while len(self._exec_ids) > _MAX_TRACKED_EXECUTIONS:
+                    evicted_id, _ = self._exec_ids.popitem(last=False)
+                    self._owned_runs.discard(evicted_id)
+            _pin_if_pinnable(self._store, namespace, self._pinned, self._lock)
+            record: dict[str, Any] = {
+                "run_id": event.run_id,
+                "flow_name": event.flow_name,
+                "status": flow_status,
+                "started_at": event.timestamp,
+                "finished_at": None,
+                "duration_ms": event.duration_ms,
+                "output": None,
+                "error": None,
+                "execution_id": exec_id,
+            }
+            await self._store.set(namespace, _FLOW_KEY, record)
+            await self._cleanup_stale_keys(namespace, exec_id)
+            return
+
+        with self._lock:
+            exec_id_opt = self._exec_ids.pop(event.run_id, None)
+            self._owned_runs.discard(event.run_id)
+        term_record: dict[str, Any] = {
+            "run_id": event.run_id,
+            "flow_name": event.flow_name,
+            "status": flow_status,
+            "started_at": event.detail.get("started_at"),
+            "finished_at": event.timestamp,
+            "duration_ms": event.duration_ms,
+            "output": (
+                _to_json_value(event.detail.get("output"))
+                if self._record_output and flow_status == "succeeded"
+                else None
+            ),
+            "error": event.error.to_dict() if event.error is not None else None,
+        }
+        if exec_id_opt is not None:
+            term_record["execution_id"] = exec_id_opt
+        try:
+            await self._store.set(namespace, _FLOW_KEY, term_record)
+        finally:
+            _unpin_if_pinned(self._store, namespace, self._pinned, self._lock)
+
+    async def _sync_nested_exec_id(self, namespace: str, run_id: str) -> None:
+        with self._lock:
+            if run_id in self._owned_runs and run_id in self._exec_ids:
+                return
+        found, flow_raw = await self._store.get(namespace, _FLOW_KEY)
+        if not found or not isinstance(flow_raw, Mapping):
+            return
+        parent_exec_id = flow_raw.get("execution_id")
+        if isinstance(parent_exec_id, str) and parent_exec_id:
+            with self._lock:
+                if run_id not in self._owned_runs:
+                    self._exec_ids[run_id] = parent_exec_id
+                    self._exec_ids.move_to_end(run_id)
+                    while len(self._exec_ids) > _MAX_TRACKED_EXECUTIONS:
+                        evicted_id, _ = self._exec_ids.popitem(last=False)
+                        self._owned_runs.discard(evicted_id)
+
+    async def _cleanup_stale_keys(self, namespace: str, exec_id: str) -> None:
+        existing = await self._store.list_items(namespace)
+        for old_key, old_val in existing.items():
+            if old_key == _FLOW_KEY:
+                continue
+            if (
+                not isinstance(old_val, Mapping)
+                or old_val.get("execution_id") != exec_id
+            ):
+                await self._store.delete(namespace, old_key)
 
 
 class RunTracker:
@@ -289,6 +397,9 @@ class RunTracker:
         )
         self._record_output = _helpers.validate_bool("record_output", record_output)
         self._bound_stores: list[StateStore] = []
+        self._exec_ids: OrderedDict[str, str] = OrderedDict()
+        self._owned_runs: set[str] = set()
+        self._pinned: set[tuple[int, str]] = set()
         self._lock = threading.Lock()
 
     @property
@@ -307,13 +418,27 @@ class RunTracker:
             with self._lock:
                 if not any(existing is store for existing in self._bound_stores):
                     self._bound_stores.append(store)
-        return _BoundRunTracker(effective, self._namespace_prefix, self._record_output)
+        return _BoundRunTracker(
+            effective,
+            self._namespace_prefix,
+            self._record_output,
+            self._exec_ids,
+            self._owned_runs,
+            self._pinned,
+            self._lock,
+        )
 
     async def emit(self, event: FlowEvent) -> None:
         """Project ``event`` into the configured or bound :class:`StateStore`."""
         target = self._resolve_query_store(None, action="emit")
         await _BoundRunTracker(
-            target, self._namespace_prefix, self._record_output
+            target,
+            self._namespace_prefix,
+            self._record_output,
+            self._exec_ids,
+            self._owned_runs,
+            self._pinned,
+            self._lock,
         ).emit(event)
 
     async def get_run(
@@ -337,7 +462,14 @@ class RunTracker:
     ) -> None:
         """Delete all tracked records for ``run_id``."""
         target = self._resolve_query_store(store, action="clear_run")
-        await target.clear_namespace(f"{self._namespace_prefix}:{run_id}")
+        namespace = f"{self._namespace_prefix}:{run_id}"
+        try:
+            await target.clear_namespace(namespace)
+        finally:
+            with self._lock:
+                self._exec_ids.pop(run_id, None)
+                self._owned_runs.discard(run_id)
+            _unpin_if_pinned(target, namespace, self._pinned, self._lock)
 
     def _resolve_query_store(
         self,
@@ -439,12 +571,60 @@ def _as_optional_float(value: Any) -> float | None:
     return None
 
 
+def _pin_if_pinnable(
+    store: StateStore,
+    namespace: str,
+    pinned: set[tuple[int, str]],
+    lock: threading.Lock,
+) -> None:
+    if not isinstance(store, _NamespacePinnable):
+        return
+    key = (id(store), namespace)
+    should_pin = False
+    with lock:
+        if key not in pinned:
+            pinned.add(key)
+            should_pin = True
+    if should_pin:
+        store._pin_namespace(namespace)
+
+
+def _unpin_if_pinned(
+    store: StateStore,
+    namespace: str,
+    pinned: set[tuple[int, str]],
+    lock: threading.Lock,
+) -> None:
+    if not isinstance(store, _NamespacePinnable):
+        return
+    key = (id(store), namespace)
+    should_unpin = False
+    with lock:
+        if key in pinned:
+            pinned.remove(key)
+            should_unpin = True
+    if should_unpin:
+        store._unpin_namespace(namespace)
+
+
 def _assemble_snapshot(run_id: str, raw: Mapping[str, Any]) -> RunSnapshot:
     flow_raw = raw.get(_FLOW_KEY)
+    current_exec_id: str | None = (
+        flow_raw.get("execution_id")
+        if isinstance(flow_raw, Mapping)
+        and isinstance(flow_raw.get("execution_id"), str)
+        else None
+    )
     nodes_map: dict[str, NodeState] = {}
     controls_map: dict[str, ControlState] = {}
     for key, val in raw.items():
         if key == _FLOW_KEY:
+            continue
+        if (
+            current_exec_id is not None
+            and isinstance(val, Mapping)
+            and val.get("execution_id") != current_exec_id
+        ):
             continue
         if key.startswith(_CONTROL_PREFIX):
             if isinstance(val, ControlState):

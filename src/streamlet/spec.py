@@ -15,12 +15,16 @@ from typing import Any, Final, cast
 from streamlet import _helpers
 from streamlet._helpers import EMPTY_MAPPING, NodePath
 from streamlet.exceptions import (
+    ErrorRecord,
     FlowDefinitionError,
     InputValidationError,
+    NodeTimeoutError,
+    RemoteNodeError,
     RetryExhaustedError,
     StreamletError,
     _exception_group_children,
     _flatten_exception_group,
+    _record_contains_any,
 )
 
 _POS_KINDS: Final[tuple[object, ...]] = (
@@ -128,14 +132,15 @@ class RetryPolicy:
         if _exception_group_children(exc) is not None:
             leaves = _flatten_exception_group(exc)
             matches_type = isinstance(exc, self.retry_on) or (
-                bool(leaves) and all(isinstance(leaf, self.retry_on) for leaf in leaves)
+                bool(leaves)
+                and all(_matches_retry_on(leaf, self.retry_on) for leaf in leaves)
             )
             if not matches_type:
                 return False
             if self.retry_if is None:
                 return True
             return bool(leaves) and all(bool(self.retry_if(leaf)) for leaf in leaves)
-        if not isinstance(exc, self.retry_on):
+        if not _matches_retry_on(exc, self.retry_on):
             return False
         return self.retry_if is None or bool(self.retry_if(exc))
 
@@ -261,6 +266,45 @@ class NodeSpec:
 # --- Private Retryability Helpers ---
 
 
+def _matches_retry_on(
+    exc: BaseException, retry_on: tuple[type[Exception], ...]
+) -> bool:
+    if isinstance(exc, RemoteNodeError):
+        return exc.record.matches(*retry_on) or any(
+            issubclass(exc_type, RemoteNodeError) for exc_type in retry_on
+        )
+    return isinstance(exc, retry_on)
+
+
+def _is_remote_explicitly_opted_in(
+    record: ErrorRecord, retry_on: tuple[type[Exception], ...]
+) -> bool:
+    return any(
+        exc_type is not StreamletError
+        and issubclass(exc_type, StreamletError)
+        and record.matches(exc_type)
+        for exc_type in retry_on
+    )
+
+
+def _is_remote_record_non_retryable(
+    record: ErrorRecord, retry_on: tuple[type[Exception], ...]
+) -> bool:
+    if not record.matches(Exception):
+        return True
+    if _record_contains_any(record, _NEVER_RETRYABLE_ERRORS):
+        return True
+    if record.sub_errors:
+        return any(
+            _is_remote_record_non_retryable(sub, retry_on) for sub in record.sub_errors
+        )
+    if record.matches(NodeTimeoutError):
+        return False
+    if record.matches(StreamletError):
+        return not _is_remote_explicitly_opted_in(record, retry_on)
+    return False
+
+
 def _is_explicitly_opted_in(
     exc: StreamletError, retry_on: tuple[type[Exception], ...]
 ) -> bool:
@@ -275,6 +319,12 @@ def _is_explicitly_opted_in(
 def _is_exception_non_retryable(
     exc: BaseException, retry_on: tuple[type[Exception], ...]
 ) -> bool:
+    if isinstance(exc, RemoteNodeError):
+        if _is_remote_record_non_retryable(exc.record, retry_on):
+            return True
+        return not exc.retryable and not _is_remote_explicitly_opted_in(
+            exc.record, retry_on
+        )
     if not isinstance(exc, Exception) or isinstance(exc, _NEVER_RETRYABLE_ERRORS):
         return True
     if isinstance(exc, StreamletError) and not exc.retryable:

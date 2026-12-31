@@ -20,6 +20,7 @@ from streamlet._context import (
 from streamlet.events.protocol import FlowEvent
 from streamlet.exceptions import (
     ErrorRecord,
+    RemoteNodeError,
     RetryExhaustedError,
     _error_record_from_exception,
     _safe_str,
@@ -127,7 +128,15 @@ def _handle_retry_exception(
     try:
         if not policy.should_retry(exc):
             raise exc
-        summaries.append(f"#{attempt} {type(exc).__name__}: {_safe_str(exc)}")
+        exc_label = (
+            exc.record.type_name.rsplit(".", 1)[-1]
+            if isinstance(exc, RemoteNodeError)
+            else type(exc).__name__
+        )
+        exc_msg = (
+            exc.record.message if isinstance(exc, RemoteNodeError) else _safe_str(exc)
+        )
+        summaries.append(f"#{attempt} {exc_label}: {exc_msg}")
         return _check_retry_budgets(call, policy, attempt, started_at, exc, summaries)
     except Exception as escaping:
         _helpers.attach_streamlet_note(

@@ -14,6 +14,29 @@ from streamlet import _helpers
 from streamlet.events.protocol import _TERMINAL_FLOW_EVENTS, FlowEvent
 
 
+def _is_top_level_terminal(event: FlowEvent) -> bool:
+    return event.kind in _TERMINAL_FLOW_EVENTS and not bool(
+        event.detail.get("nested", False)
+    )
+
+
+def _is_top_level_start(event: FlowEvent) -> bool:
+    return event.kind == "flow.started" and not bool(event.detail.get("nested", False))
+
+
+class _Subscriber:
+    __slots__ = ("run_id", "send_stream", "pending_terminal")
+
+    def __init__(
+        self,
+        run_id: str | None,
+        send_stream: anyio.streams.memory.MemoryObjectSendStream[FlowEvent],
+    ) -> None:
+        self.run_id = run_id
+        self.send_stream = send_stream
+        self.pending_terminal: FlowEvent | None = None
+
+
 class MemoryEventBus:
     """In-memory :class:`~streamlet.events.EventSink` with bounded LRU history.
 
@@ -37,35 +60,45 @@ class MemoryEventBus:
             "max_buffer_size", max_buffer_size
         )
         self._history: OrderedDict[str, list[FlowEvent]] = OrderedDict()
-        self._subscribers: list[
-            tuple[str | None, anyio.streams.memory.MemoryObjectSendStream[FlowEvent]]
-        ] = []
+        self._subscribers: list[_Subscriber] = []
         self._lock = threading.Lock()
 
     async def emit(self, event: FlowEvent) -> None:
         """Record ``event`` into bounded history and broadcast to subscribers."""
+        is_terminal = _is_top_level_terminal(event)
+        is_start = _is_top_level_start(event)
         with self._lock:
-            bucket = self._history.get(event.run_id)
-            if bucket is None:
-                bucket = []
-                self._history[event.run_id] = bucket
-            else:
+            if is_start:
+                self._history[event.run_id] = [event]
                 self._history.move_to_end(event.run_id)
-            bucket.append(event)
+            else:
+                existing = self._history.get(event.run_id)
+                if existing is None:
+                    self._history[event.run_id] = [event]
+                else:
+                    self._history.move_to_end(event.run_id)
+                    existing.append(event)
             while len(self._history) > self._max_runs:
                 self._history.popitem(last=False)
             targets = [
-                stream
-                for sub_run_id, stream in self._subscribers
-                if sub_run_id is None or sub_run_id == event.run_id
+                sub
+                for sub in self._subscribers
+                if sub.run_id is None or sub.run_id == event.run_id
             ]
-        for stream in targets:
-            with suppress(
-                anyio.WouldBlock,
-                anyio.ClosedResourceError,
-                anyio.BrokenResourceError,
-            ):
-                stream.send_nowait(event)
+        for sub in targets:
+            try:
+                sub.send_stream.send_nowait(event)
+            except anyio.WouldBlock:
+                if is_terminal and sub.run_id == event.run_id:
+                    if sub.pending_terminal is None:
+                        sub.pending_terminal = event
+                    with suppress(
+                        anyio.ClosedResourceError,
+                        anyio.BrokenResourceError,
+                    ):
+                        sub.send_stream.close()
+            except (anyio.ClosedResourceError, anyio.BrokenResourceError):
+                pass
 
     def get_events(self, run_id: str) -> tuple[FlowEvent, ...]:
         """Return all buffered events currently stored for ``run_id``."""
@@ -93,7 +126,7 @@ class MemoryEventBus:
         send_stream, recv_stream = anyio.create_memory_object_stream[FlowEvent](
             max_buffer_size=self._max_buffer_size
         )
-        entry = (run_id, send_stream)
+        sub = _Subscriber(run_id, send_stream)
         with self._lock:
             if replay and run_id is not None:
                 snapshot = tuple(self._history.get(run_id, ()))
@@ -104,27 +137,35 @@ class MemoryEventBus:
             else:
                 snapshot = ()
             already_done = run_id is not None and any(
-                ev.kind in _TERMINAL_FLOW_EVENTS for ev in snapshot
+                _is_top_level_terminal(ev) for ev in snapshot
             )
             if not already_done:
-                self._subscribers.append(entry)
+                self._subscribers.append(sub)
 
         async def _iter_events() -> AsyncIterator[FlowEvent]:
             for ev in snapshot:
                 yield ev
-                if run_id is not None and ev.kind in _TERMINAL_FLOW_EVENTS:
+                if run_id is not None and _is_top_level_terminal(ev):
                     return
+            yielded_terminal = False
             async for ev in recv_stream:
                 yield ev
-                if run_id is not None and ev.kind in _TERMINAL_FLOW_EVENTS:
+                if run_id is not None and _is_top_level_terminal(ev):
+                    yielded_terminal = True
                     return
+            if (
+                run_id is not None
+                and not yielded_terminal
+                and sub.pending_terminal is not None
+            ):
+                yield sub.pending_terminal
 
         try:
             yield _iter_events()
         finally:
             with self._lock:
-                if entry in self._subscribers:
-                    self._subscribers.remove(entry)
+                if sub in self._subscribers:
+                    self._subscribers.remove(sub)
             send_stream.close()
             recv_stream.close()
 

@@ -65,9 +65,19 @@ class RunSession(Protocol):
 
     async def emit_control_event(
         self,
-        kind: Literal["route.decided", "each.started", "loop.step"],
+        kind: Literal[
+            "route.decided",
+            "parallel.started",
+            "parallel.finished",
+            "each.started",
+            "each.finished",
+            "loop.step",
+        ],
         node_path: str,
         detail: Mapping[str, Any],
+        *,
+        duration_ms: float | None = None,
+        shield: bool = False,
     ) -> None:
         """Emit a control-flow progress event when an event sink is active."""
 

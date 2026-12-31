@@ -19,14 +19,45 @@ class MemoryStore:
     recently accessed namespace is evicted to prevent unbounded memory growth.
     """
 
-    __slots__ = ("_max_namespaces", "_buckets", "_lock")
+    __slots__ = ("_max_namespaces", "_buckets", "_pins", "_lock")
 
     def __init__(self, *, max_namespaces: int = 1000) -> None:
         self._max_namespaces = _helpers.validate_positive_int(
             "max_namespaces", max_namespaces
         )
         self._buckets: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._pins: dict[str, int] = {}
         self._lock = threading.Lock()
+
+    def _pin_namespace(self, namespace: str) -> None:
+        with self._lock:
+            self._pins[namespace] = self._pins.get(namespace, 0) + 1
+
+    def _unpin_namespace(self, namespace: str) -> None:
+        with self._lock:
+            count = self._pins.get(namespace, 0)
+            if count <= 1:
+                self._pins.pop(namespace, None)
+            else:
+                self._pins[namespace] = count - 1
+            self._evict_locked()
+
+    def _evict_locked(self) -> None:
+        overflow = len(self._buckets) - self._max_namespaces
+        if overflow <= 0:
+            return
+        if not self._pins:
+            for _ in range(overflow):
+                self._buckets.popitem(last=False)
+            return
+        evictable: list[str] = []
+        for ns in self._buckets:
+            if self._pins.get(ns, 0) == 0:
+                evictable.append(ns)
+                if len(evictable) >= overflow:
+                    break
+        for ns in evictable:
+            self._buckets.pop(ns, None)
 
     async def get(self, namespace: str, key: str) -> tuple[bool, Any]:
         """Return ``(True, value)`` on hit or ``(False, None)`` on miss."""
@@ -47,8 +78,7 @@ class MemoryStore:
             else:
                 self._buckets.move_to_end(namespace)
             bucket[key] = value
-            while len(self._buckets) > self._max_namespaces:
-                self._buckets.popitem(last=False)
+            self._evict_locked()
 
     async def delete(self, namespace: str, key: str) -> None:
         """Delete ``key`` from ``namespace`` and drop the bucket if it becomes empty."""
@@ -87,6 +117,7 @@ class MemoryStore:
         self._buckets = OrderedDict(
             (ns, dict(bucket)) for ns, bucket in state["buckets"]
         )
+        self._pins = {}
         self._lock = threading.Lock()
 
 

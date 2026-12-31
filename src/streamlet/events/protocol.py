@@ -1,4 +1,4 @@
-"""Layer 2a: Structural EventSink protocol, 13 EventKinds, and FlowEvent envelope."""
+"""Layer 2a: Structural EventSink protocol, 16 EventKinds, and FlowEvent envelope."""
 
 from __future__ import annotations
 
@@ -25,7 +25,10 @@ EventKind: TypeAlias = Literal[
     "flow.failed",
     "flow.cancelled",
     "route.decided",
+    "parallel.started",
+    "parallel.finished",
     "each.started",
+    "each.finished",
     "loop.step",
     "node.started",
     "node.retrying",

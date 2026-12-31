@@ -24,6 +24,7 @@ from typing import Any, TypeVar, cast
 import anyio
 
 from streamlet import _helpers, _session, nodes
+from streamlet._context import _safe_emit
 from streamlet.events.protocol import EventSink, FlowEvent
 from streamlet.events.tracker import RunTracker
 from streamlet.exceptions import FlowDefinitionError
@@ -48,29 +49,36 @@ def default_middlewares(
     per_attempt: Sequence[Middleware] = (),
     *,
     outer: Sequence[Middleware] = (),
+    after_validation: Sequence[Middleware] = (),
     validate: bool = True,
 ) -> tuple[Middleware, ...]:
     """Build the default explicit layered middleware stack in outer-to-inner order.
 
     Default order:
     ``(*outer, FallbackMiddleware(), *before_retry, RetryMiddleware(),
-    *per_attempt, [PydanticValidationMiddleware()], TimeoutMiddleware())``.
+    TimeoutMiddleware(), *per_attempt, [PydanticValidationMiddleware()],
+    *after_validation)``.
 
     Mounting :class:`FallbackMiddleware` outside ``before_retry`` ensures
     opt-in :class:`CheckpointMiddleware` in ``before_retry`` never caches
-    degraded fallback values. Place custom outermost observers (e.g. tracing
-    spans wrapping fallback) in ``outer``.
+    degraded fallback values. Placing :class:`TimeoutMiddleware` outside
+    ``per_attempt`` ensures per-attempt rate limits and locks respect
+    ``@node(timeout=...)`` and observe a live decreasing
+    ``call.remaining_timeout()``. Place custom outermost observers (e.g.
+    tracing spans wrapping fallback) in ``outer``, and semantic caches needing
+    validated/coerced inputs inside ``after_validation``.
     """
     stack: list[Middleware] = [
         *outer,
         FallbackMiddleware(),
         *before_retry,
         RetryMiddleware(),
+        TimeoutMiddleware(),
         *per_attempt,
     ]
     if _helpers.validate_bool("validate", validate):
         stack.append(PydanticValidationMiddleware())
-    stack.append(TimeoutMiddleware())
+    stack.extend(after_validation)
     return tuple(stack)
 
 
@@ -336,7 +344,7 @@ class _CompositeEventSink:
 
     async def emit(self, event: FlowEvent) -> None:
         for sink in self._sinks:
-            await sink.emit(event)
+            await _safe_emit(sink, event)
 
 
 _CURRENT_RUNTIME: ContextVar[Runtime | None] = ContextVar(
@@ -411,15 +419,7 @@ def _toggle_validation_middleware(
             mw for mw in items if not isinstance(mw, PydanticValidationMiddleware)
         )
     if want_validate and not has_validation:
-        insert_idx = next(
-            (
-                i
-                for i in range(len(items) - 1, -1, -1)
-                if isinstance(items[i], TimeoutMiddleware)
-            ),
-            len(items),
-        )
-        items.insert(insert_idx, PydanticValidationMiddleware())
+        items.append(PydanticValidationMiddleware())
         return tuple(items)
     return raw_middlewares
 

@@ -6,7 +6,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from streamlet import _helpers
-from streamlet._context import NodeCall, run_node_callable
+from streamlet._context import NodeCall, _run_local_node_call
 
 
 class LocalExecutor:
@@ -22,7 +22,7 @@ class LocalExecutor:
 
     async def execute(self, call: NodeCall) -> Any:
         """Execute ``call`` locally with :func:`current_context` mounted."""
-        return await run_node_callable(call)
+        return await _run_local_node_call(call)
 
 
 __all__ = ["LocalExecutor"]

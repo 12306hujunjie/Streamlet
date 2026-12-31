@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import logging
 import sys
 import threading
 import weakref
@@ -18,6 +19,7 @@ from streamlet import _helpers
 from streamlet.exceptions import InputValidationError, OutputValidationError
 
 _CACHE_SIZE: Final[int] = 1024
+_VALIDATION_LOGGER: Final[logging.Logger] = logging.getLogger("streamlet.validation")
 _DEFAULT_ADAPTER_CONFIG: Final[ConfigDict] = ConfigDict(arbitrary_types_allowed=True)
 _PlanEntry: TypeAlias = tuple[weakref.ref[Any], "_ValidationPlan"]
 _PLAN_CACHE: OrderedDict[int, _PlanEntry] = OrderedDict()
@@ -259,6 +261,7 @@ def _resolve_single_hint(
     key: str,
     raw_ann: Any,
     *,
+    target_label: str,
     globalns: dict[str, Any] | None,
     localns: dict[str, Any] | None,
 ) -> tuple[bool, Any]:
@@ -270,7 +273,14 @@ def _resolve_single_hint(
         single = get_type_hints(
             _stub, globalns=globalns, localns=localns, include_extras=True
         )
-    except Exception:
+    except Exception as exc:
+        _VALIDATION_LOGGER.debug(
+            "Skipping unresolvable annotation %r for %s.%s: %s",
+            raw_ann,
+            target_label,
+            key,
+            exc,
+        )
         return False, None
     if key in single:
         return True, single[key]
@@ -286,10 +296,15 @@ def _resolve_hints_per_entry(
     raw_annotations = getattr(target, "__annotations__", None)
     if not isinstance(raw_annotations, Mapping) or not raw_annotations:
         return {}
+    target_label = getattr(target, "__qualname__", repr(target))
     resolved: dict[str, Any] = {}
     for key, raw_ann in raw_annotations.items():
         ok, hint = _resolve_single_hint(
-            key, raw_ann, globalns=globalns, localns=localns
+            key,
+            raw_ann,
+            target_label=target_label,
+            globalns=globalns,
+            localns=localns,
         )
         if ok:
             resolved[key] = hint

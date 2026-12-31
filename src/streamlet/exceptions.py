@@ -132,6 +132,56 @@ def _reconstruct_loop_exhausted_error(
     )
 
 
+class RemoteNodeError(StreamletError):
+    """Exception wrapping a remote :class:`ErrorRecord` without information loss."""
+
+    def __init__(
+        self,
+        record: ErrorRecord,
+        message: str | None = None,
+        *,
+        retryable: bool | None = None,
+    ) -> None:
+        if not isinstance(record, ErrorRecord):
+            raise TypeError(
+                f"RemoteNodeError expects an ErrorRecord, got {type(record).__name__}"
+            )
+        self.record = record
+        resolved_retryable = (
+            _infer_remote_retryable(record) if retryable is None else retryable
+        )
+        resolved_msg = (
+            message
+            if message is not None
+            else (
+                f"[{record.type_name}] {record.message}"
+                if record.message
+                else f"[{record.type_name}]"
+            )
+        )
+        super().__init__(
+            resolved_msg,
+            node_name=record.node_name,
+            node_path=record.node_path,
+            retryable=resolved_retryable,
+        )
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        msg = self.args[0] if self.args else None
+        return (
+            _reconstruct_remote_node_error,
+            (self.record, msg, self.retryable),
+        )
+
+
+def _reconstruct_remote_node_error(
+    record: ErrorRecord,
+    message: str | None,
+    retryable: bool,
+) -> RemoteNodeError:
+    return RemoteNodeError(record, message, retryable=retryable)
+
+
 @dataclass(frozen=True, slots=True)
 class ErrorRecord:
     """Immutable, serializable error snapshot shared across fallbacks and plugins."""
@@ -184,6 +234,10 @@ class ErrorRecord:
             attempts=attempts,
             include_exception=True,
         )
+
+    def to_exception(self) -> RemoteNodeError:
+        """Convert this snapshot into a coordinator-ready :class:`RemoteNodeError`."""
+        return RemoteNodeError(self)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this error record into a pure JSON-compatible dictionary."""
@@ -355,6 +409,29 @@ def _resolve_attempts(exc: BaseException, attempts: int | None) -> int:
     return 1
 
 
+def _record_contains_any(
+    record: ErrorRecord, exc_types: tuple[type[BaseException], ...]
+) -> bool:
+    if record.matches(*exc_types):
+        return True
+    return any(_record_contains_any(sub, exc_types) for sub in record.sub_errors)
+
+
+def _infer_remote_retryable(record: ErrorRecord) -> bool:
+    if not record.matches(Exception):
+        return False
+    if _record_contains_any(
+        record,
+        (FlowDefinitionError, InputValidationError, RetryExhaustedError),
+    ):
+        return False
+    if record.sub_errors:
+        return all(_infer_remote_retryable(sub) for sub in record.sub_errors)
+    if record.matches(NodeTimeoutError):
+        return True
+    return not record.matches(StreamletError)
+
+
 def _error_record_from_exception(
     cls: type[ErrorRecord],
     exc: BaseException,
@@ -364,6 +441,30 @@ def _error_record_from_exception(
     attempts: int | None = None,
     include_exception: bool = True,
 ) -> ErrorRecord:
+    if isinstance(exc, RemoteNodeError):
+        rec = exc.record
+        resolved_name = (
+            rec.node_name
+            if rec.node_name is not None
+            else (default_origin[0] if default_origin is not None else None)
+        )
+        resolved_path = (
+            rec.node_path
+            if rec.node_path is not None
+            else (default_origin[1] if default_origin is not None else None)
+        )
+        resolved_attempts = attempts if attempts is not None else rec.attempts
+        return cls(
+            type_name=rec.type_name,
+            type_mro=rec.type_mro,
+            message=rec.message,
+            cause=rec.cause,
+            node_name=resolved_name,
+            node_path=resolved_path,
+            sub_errors=rec.sub_errors,
+            attempts=resolved_attempts,
+            exception=exc if include_exception else None,
+        )
     exc_type = type(exc)
     mro = tuple(
         _full_exception_type_name(base)
@@ -448,4 +549,5 @@ __all__ = [
     "NodeTimeoutError",
     "RetryExhaustedError",
     "LoopExhaustedError",
+    "RemoteNodeError",
 ]

@@ -20,6 +20,7 @@ EMPTY_MAPPING: Final[FrozenMap[Any, Any]] = FrozenMap()
 UNCATCHABLE_ERRORS: Final[tuple[type[Exception], ...]] = (FlowDefinitionError,)
 
 PATH_ROUTE_DECISION: Final[str] = "$route"
+PATH_PARALLEL_CONTROL: Final[str] = "$parallel"
 PATH_EACH_CONTROL: Final[str] = "$each"
 PATH_LOOP_CONTROL: Final[str] = "$loop"
 PATH_ROUTE_DEFAULT: Final[str] = "r*"
@@ -79,6 +80,18 @@ def loop_segment(index: int) -> str:
 def route_branch_segment(index: int) -> str:
     """Return canonical ``Route`` branch segment ``r{index}``."""
     return f"r{index}"
+
+
+def subflow_segment(index: int) -> str:
+    """Return canonical nested subflow segment ``sub{index}``."""
+    return f"sub{index}"
+
+
+def parse_node_path(rendered: str) -> NodePath:
+    """Parse a rendered ``/``-prefixed node path back into canonical segments."""
+    if not rendered or rendered == "/":
+        return ()
+    return tuple(segment for segment in rendered.split("/") if segment)
 
 
 def node_segment(name: str) -> str:

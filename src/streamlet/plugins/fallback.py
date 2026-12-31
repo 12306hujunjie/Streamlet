@@ -20,9 +20,11 @@ from streamlet._helpers import EMPTY_MAPPING
 from streamlet.events.protocol import FlowEvent
 from streamlet.exceptions import (
     ErrorRecord,
+    RemoteNodeError,
     RetryExhaustedError,
     _error_record_from_exception,
     _flatten_exception_group,
+    _record_contains_any,
 )
 
 
@@ -45,10 +47,7 @@ class FallbackMiddleware:
         try:
             return await call_next(call)
         except Exception as exc:
-            if any(
-                isinstance(leaf, _helpers.UNCATCHABLE_ERRORS)
-                for leaf in _flatten_exception_group(exc)
-            ):
+            if any(_is_uncatchable(leaf) for leaf in _flatten_exception_group(exc)):
                 raise
             attempts = (
                 exc.attempts
@@ -96,6 +95,14 @@ class FallbackMiddleware:
                 )
         await anyio.lowlevel.checkpoint()
         return await _invoke_fallback(call, fallback, error_record)
+
+
+def _is_uncatchable(leaf: BaseException) -> bool:
+    if isinstance(leaf, _helpers.UNCATCHABLE_ERRORS):
+        return True
+    return isinstance(leaf, RemoteNodeError) and _record_contains_any(
+        leaf.record, _helpers.UNCATCHABLE_ERRORS
+    )
 
 
 async def _invoke_fallback(

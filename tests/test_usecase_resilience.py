@@ -13,6 +13,7 @@ import time
 import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Any
 
 import anyio
@@ -33,7 +34,7 @@ from streamlet import (
     parallel,
     route,
 )
-from streamlet.events import FlowEvent
+from streamlet.events import FlowEvent, RunTracker
 from streamlet.exceptions import (
     InputValidationError,
     LoopExhaustedError,
@@ -42,6 +43,7 @@ from streamlet.exceptions import (
     RetryExhaustedError,
     RoutingError,
 )
+from streamlet.storage import MemoryStore
 
 
 def test_exception_hierarchy_retryable_defaults_and_pickle() -> None:
@@ -1078,3 +1080,68 @@ async def test_max_total_catches_swallowed_cancellation_and_no_dup_history() -> 
         return 42
 
     assert await rt.arun(succeeds_within_total) == 42
+
+
+async def test_third_party_exception_non_str_node_attrs_preserve_pipeline() -> None:
+    """H1: non-str node_name/node_path or bool attempts never raise ValidationError."""
+
+    class _WeirdThirdPartyError(RuntimeError):
+        def __init__(self, msg: str) -> None:
+            super().__init__(msg)
+            self.node_path = PurePosixPath("/tmp/x")
+            self.node_name = 42
+            self.attempts = True
+
+    @node
+    def weird_fail() -> int:
+        raise _WeirdThirdPartyError("third-party")
+
+    # 1. Default run propagates original exception intact
+    with pytest.raises(_WeirdThirdPartyError, match="third-party"):
+        await Runtime().arun(weird_fail)
+
+    # 2. Retry exhausts normally with RetryExhaustedError wrapping original exception
+    with pytest.raises(RetryExhaustedError) as retry_exc:
+        await Runtime().arun(
+            weird_fail.with_options(retry=RetryPolicy(max_attempts=2, delay=0.0))
+        )
+    assert isinstance(retry_exc.value.last_exception, _WeirdThirdPartyError)
+    assert retry_exc.value.attempts == 2
+
+    # 3. Fallback runs normally and receives valid ErrorRecord attributed to node
+    fb_rec = await Runtime().arun(weird_fail.with_fallback(lambda err: err))
+    assert isinstance(fb_rec, ErrorRecord)
+    assert fb_rec.node_name == "weird_fail" and fb_rec.node_path == "/@weird_fail"
+    assert fb_rec.attempts == 1
+    assert isinstance(fb_rec.exception, _WeirdThirdPartyError)
+
+    # 4. RunTracker records node.failed + flow.failed cleanly (never stuck in running)
+    store = MemoryStore()
+    tracker = RunTracker(store)
+    events: list[str] = []
+
+    class Capture:
+        async def emit(self, ev: FlowEvent) -> None:
+            events.append(ev.kind)
+
+    rt = Runtime(store=store, events=[tracker, Capture()])
+    with pytest.raises(_WeirdThirdPartyError, match="third-party"):
+        await rt.arun_with(weird_fail, run_id="weird-1")
+    assert events == ["flow.started", "node.started", "node.failed", "flow.failed"]
+    snap = await tracker.get_run("weird-1")
+    assert snap is not None and snap.status == "failed"
+    assert snap.nodes["/@weird_fail"].status == "failed"
+    assert snap.nodes["/@weird_fail"].error is not None
+    assert snap.nodes["/@weird_fail"].error.node_name == "weird_fail"
+
+    # Direct from_exception with bogus bool/str attempts and non-str defaults
+    direct = ErrorRecord.from_exception(
+        _WeirdThirdPartyError("raw"),
+        attempts=True,
+        node_name=99,  # type: ignore[arg-type]
+        node_path=PurePosixPath("/y"),  # type: ignore[arg-type]
+    )
+    assert (
+        direct.attempts == 1 and direct.node_name is None and direct.node_path is None
+    )
+    assert direct.to_dict() == TypeAdapter(ErrorRecord).dump_python(direct, mode="json")

@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import field
-from typing import Annotated, Any
+from typing import Annotated, Any, Final, cast
 
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, TypeAdapter
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 
@@ -125,28 +125,37 @@ class ErrorRecord:
         node_name: str | None = None,
         node_path: str | None = None,
     ) -> ErrorRecord:
-        """Capture ``exc`` (node attribution on the exception wins)."""
+        """Capture ``exc`` (valid string node attribution on the exception wins)."""
         exc_type = type(exc)
-        if attempts is None:
-            attempts = exc.attempts if isinstance(exc, RetryExhaustedError) else 1
+        raw_attempts: object = (
+            exc.attempts
+            if attempts is None and isinstance(exc, RetryExhaustedError)
+            else attempts
+        )
+        resolved_attempts = (
+            raw_attempts
+            if isinstance(raw_attempts, int) and not isinstance(raw_attempts, bool)
+            else 1
+        )
         return cls(
             type_name=f"{exc_type.__module__}.{exc_type.__qualname__}",
             message=_safe_str(exc),
-            node_name=getattr(exc, "node_name", None) or node_name,
-            node_path=getattr(exc, "node_path", None) or node_path,
-            attempts=attempts,
+            node_name=_opt_str(getattr(exc, "node_name", None)) or _opt_str(node_name),
+            node_path=_opt_str(getattr(exc, "node_path", None)) or _opt_str(node_path),
+            attempts=resolved_attempts,
             exception=exc,
         )
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-compatible dict (``exception`` is never serialized)."""
-        return {
-            "type_name": self.type_name,
-            "message": self.message,
-            "node_name": self.node_name,
-            "node_path": self.node_path,
-            "attempts": self.attempts,
-        }
+        return cast(dict[str, Any], _ERROR_ADAPTER.dump_python(self, mode="json"))
+
+
+_ERROR_ADAPTER: Final = TypeAdapter(ErrorRecord)
+
+
+def _opt_str(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
 
 
 def _safe_str(obj: object) -> str:

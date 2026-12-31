@@ -131,9 +131,9 @@ class RunTracker:
             )
             await self._store.set(namespace, _FLOW_KEY, _dump(_RUN_ADAPTER, run))
             return
-        node_status = _NODE_STATUS.get(event.kind)
-        if node_status is None or event.node_path is None:
+        if event.node_path is None:
             return
+        node_status = _NODE_STATUS[event.kind]
         state = NodeState(
             node_path=event.node_path,
             node_name=event.node_name or "",

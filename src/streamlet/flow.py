@@ -4,17 +4,15 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Callable, Coroutine, Iterable, Mapping
-from typing import Any, Generic, Literal, ParamSpec, Protocol, TypeVar, overload
+from typing import Any, Generic, Literal, ParamSpec, Protocol, TypeVar, cast, overload
 
 from streamlet._helpers import (
     is_async_callable,
     is_generator_callable,
-    normalize_tags,
     unwrap_callable,
 )
 from streamlet.exceptions import ErrorRecord, FlowDefinitionError
 from streamlet.nodes import Each, Flow, Loop, Node, Parallel, Route
-from streamlet.nodes.base import require_flow
 from streamlet.nodes.node import as_retry_policy
 from streamlet.spec import NodeSpec, RetryPolicy
 
@@ -62,12 +60,12 @@ def parallel(
 def parallel(b1: Flow[Any], /, *branches: Flow[Any]) -> Flow[tuple[Any, ...]]: ...
 def parallel(*branches: Flow[Any]) -> Flow[tuple[Any, ...]]:
     """Run branches concurrently and collect their outputs as a tuple."""
-    return Parallel(branches=tuple(require_flow(b) for b in branches))
+    return Parallel(branches=branches)
 
 
 def each(body: Flow[OutT], *, concurrency: int | None = None) -> Flow[list[OutT]]:
     """Apply ``body`` concurrently to each element of the upstream iterable."""
-    return Each(body=require_flow(body), concurrency=concurrency)
+    return Each(body=body, concurrency=concurrency)
 
 
 @overload
@@ -93,11 +91,7 @@ def route(
     """Branch on the upstream value (or on ``key(upstream)``, forwarding upstream)."""
     if not isinstance(branches, Mapping):
         raise FlowDefinitionError("route() expects a Mapping of branches")
-    return Route(
-        branches=tuple((k, require_flow(b)) for k, b in branches.items()),
-        default=None if default is None else require_flow(default),
-        key=key,
-    )
+    return Route(branches=tuple(branches.items()), default=default, key=key)
 
 
 def loop(
@@ -109,7 +103,7 @@ def loop(
 ) -> Flow[OutT]:
     """Repeat ``body`` up to ``max_steps`` times, stopping when ``until`` holds."""
     return Loop(
-        body=require_flow(body),
+        body=body,
         max_steps=max_steps,
         until=until,
         on_exhausted=on_exhausted,
@@ -276,7 +270,7 @@ def node(
             name=name if name is not None else _default_name(target),
             fn=target,
             is_async=is_async_callable(target),
-            tags=normalize_tags(tags),
+            tags=cast(frozenset[str], tags),
             retry=as_retry_policy(retry),
             timeout=timeout,
             validate=validate,

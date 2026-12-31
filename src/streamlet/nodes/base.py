@@ -35,11 +35,7 @@ class ParallelOutput:
 
 def unwrap_pipe(value: Any) -> Any:
     """Turn internal pipe markers into user-visible values."""
-    if value is NO_PIPE:
-        return None
-    if isinstance(value, ParallelOutput):
-        return value.values
-    return value
+    return value.values if isinstance(value, ParallelOutput) else value
 
 
 @dataclass(frozen=True, slots=True)

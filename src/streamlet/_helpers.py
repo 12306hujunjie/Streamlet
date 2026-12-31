@@ -196,3 +196,11 @@ def attach_note(
         )
     except Exception:
         return
+
+
+def safe_str(obj: object) -> str:
+    """Convert ``obj`` to ``str``, guarding against broken ``__str__``."""
+    try:
+        return str(obj)
+    except Exception as exc:
+        return f"<{type(obj).__name__}: __str__ raised {type(exc).__name__}>"

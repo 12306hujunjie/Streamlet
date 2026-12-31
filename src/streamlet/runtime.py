@@ -28,6 +28,7 @@ from streamlet._helpers import (
     attach_note,
     freeze_mapping,
     is_async_callable,
+    safe_str,
     unwrap_callable,
     validate_positive_int,
 )
@@ -48,6 +49,7 @@ from streamlet.storage import MemoryStore, StateStore
 
 OutT = TypeVar("OutT")
 _LOGGER: Final = logging.getLogger("streamlet.events")
+_CANCEL_EMIT_TIMEOUT: Final[float] = 5.0
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -481,7 +483,9 @@ class _Run(EvalSession):
             detail=dict(detail or {}),
             error=error,
         )
-        with anyio.CancelScope(shield=shield):
+        with anyio.move_on_after(
+            _CANCEL_EMIT_TIMEOUT if shield else None, shield=shield
+        ):
             for sink in self._rt.events:
                 await _safe_emit(sink, event)
 
@@ -521,9 +525,8 @@ def _exhausted(
     last: Exception,
     history: Sequence[str],
 ) -> RetryExhaustedError:
-    msg = ErrorRecord.from_exception(last).message
     err = RetryExhaustedError(
-        f"Node {call.spec.name!r} {reason}: {type(last).__name__}: {msg}",
+        f"Node {call.spec.name!r} {reason}: {type(last).__name__}: {safe_str(last)}",
         attempts=attempt,
         last_exception=last,
         attempt_errors=tuple(history),

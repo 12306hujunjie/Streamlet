@@ -622,3 +622,45 @@ async def test_error_record_output_excludes_exception_and_started_at_stable() ->
     )
     ev_wire = TypeAdapter(FlowEvent).dump_python(ev_out, mode="json", fallback=repr)
     assert '"exception"' not in json.dumps(ev_wire)
+
+
+async def test_hanging_event_sink_does_not_starve_run_tracker_on_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Per-sink cancel budget ensures a hung sink never starves RunTracker."""
+    real_move_on_after = anyio.move_on_after
+    seen_delays: list[float | None] = []
+
+    def _fast_move_on_after(
+        delay: float | None, shield: bool = False
+    ) -> anyio.CancelScope:
+        seen_delays.append(delay)
+        capped = 0.05 if delay is not None and delay > 0.05 else delay
+        return real_move_on_after(capped, shield=shield)
+
+    monkeypatch.setattr(anyio, "move_on_after", _fast_move_on_after)
+
+    class HangingSink:
+        async def emit(self, event: FlowEvent) -> None:
+            if event.kind.endswith(".cancelled"):
+                await anyio.sleep(10.0)
+
+    @node
+    async def slow_step() -> int:
+        await anyio.sleep(10.0)
+        return 1
+
+    store = MemoryStore()
+    tracker = RunTracker(store)
+    rt = Runtime(store=store, events=[HangingSink(), tracker])
+
+    with pytest.raises(TimeoutError):
+        with anyio.fail_after(0.02):
+            await rt.arun_with(slow_step, run_id="r-hang-cancel")
+
+    snap = await tracker.get_run("r-hang-cancel")
+    assert snap is not None
+    assert snap.status == "cancelled"
+    assert snap.nodes["/@slow_step"].status == "cancelled"
+    assert len(seen_delays) == 4
+    assert all(d is not None and d > 0.05 for d in seen_delays)

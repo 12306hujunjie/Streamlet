@@ -1,6 +1,6 @@
 # Streamlet
 
-[![Tests](https://github.com/12306hujunjie/Streamlet/actions/workflows/test.yml/badge.svg)](https://github.com/12306hujunjie/Streamlet/actions/workflows/test.yml) [![codecov](https://codecov.io/gh/12306hujunjie/Streamlet/branch/main/graph/badge.svg)](https://codecov.io/gh/12306hujunjie/Streamlet) [![PyPI](https://img.shields.io/pypi/v/streamlet-py.svg)](https://pypi.org/project/streamlet-py/) [![Python](https://img.shields.io/pypi/pyversions/streamlet-py.svg)](https://pypi.org/project/streamlet-py/) [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Tests](https://github.com/12306hujunjie/Streamlet/actions/workflows/test.yml/badge.svg)](https://github.com/12306hujunjie/Streamlet/actions/workflows/test.yml) [![codecov](https://codecov.io/gh/12306hujunjie/Streamlet/branch/main/graph/badge.svg)](https://codecov.io/gh/12306hujunjie/Streamlet) [![PyPI](https://img.shields.io/pypi/v/streamlet-py.svg)](https://pypi.org/project/streamlet-py/) [![Python](https://img.shields.io/pypi/pyversions/streamlet-py.svg)](https://pypi.org/project/streamlet-py/) [![License](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/12306hujunjie/Streamlet/blob/main/LICENSE)
 
 **通用 Python 并发韧性流水线**——把普通 `def` / `async def` 函数拼成流程，自动接管同步/异步混排、并发限流、原生 AnyIO 超时与重试、节点兜底、Pydantic 输入输出校验、运行期状态共享与基于 `run_id` 的进度观测。
 
@@ -324,7 +324,7 @@ async def main() -> None:
 anyio.run(main)
 ```
 
-需要实时 SSE 推送（约 20 行）、结构化日志（约 10 行）、远程 Worker 执行器或无侵入单元测试 `MockExecutor` 时，可直接复用 **[插件开发指南](docs/插件开发指南.md)** 中的即拷贝配方。
+需要实时 SSE 推送（约 20 行）、结构化日志（约 10 行）、远程 Worker 执行器或无侵入单元测试 `MockExecutor` 时，可直接复用 **[插件开发指南](https://github.com/12306hujunjie/Streamlet/blob/main/docs/%E6%8F%92%E4%BB%B6%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97.md)** 中的即拷贝配方。
 
 ## 完整示例：订单风控、透传路由与进度快照
 
@@ -453,9 +453,9 @@ anyio.run(main)
 
 ## 文档导航
 
-- **[API 参考手册](docs/API参考.md)**：全部 17 个顶层导出与 45 个子模块公开符号速查——`@node(validate=...)`、`with_options`、`with_fallback`、6 节点编排、扁平 `FlowContext`、`Runtime.run_with(..., state=...)`、超时语义表、`RunTracker`、`CheckpointMiddleware` 与完整异常表。
-- **[插件开发指南](docs/插件开发指南.md)**：4 个零继承协议接缝（`EventSink`、`Middleware`、`StateStore`、`NodeExecutor`）与即拷贝配方——20 行实时 SSE Sink、10 行 Logging Sink、断点续跑与 JSON 存储、基于 `spec.ref` + `resolve_node_ref` 的远程执行器，以及 `MockExecutor` 测试配方。
-- **[核心架构设计文档](docs/核心架构设计文档.md)**：20 文件零环微内核分层、固定内核流水线、PEP 562 惰性门面与 8 线程并发冷导入死锁根因、4 条导入规则与 2 个友元私有符号白名单（供维护者与深度定制者查阅）。
+- **[API 参考手册](https://github.com/12306hujunjie/Streamlet/blob/main/docs/API%E5%8F%82%E8%80%83.md)**：全部 17 个顶层导出与 45 个子模块公开符号速查——`@node(validate=...)`、`with_options`、`with_fallback`、6 节点编排、扁平 `FlowContext`、`Runtime.run_with(..., state=...)`、超时语义表、`RunTracker`、`CheckpointMiddleware` 与完整异常表。
+- **[插件开发指南](https://github.com/12306hujunjie/Streamlet/blob/main/docs/%E6%8F%92%E4%BB%B6%E5%BC%80%E5%8F%91%E6%8C%87%E5%8D%97.md)**：4 个零继承协议接缝（`EventSink`、`Middleware`、`StateStore`、`NodeExecutor`）与即拷贝配方——20 行实时 SSE Sink、10 行 Logging Sink、断点续跑与 JSON 存储、基于 `spec.ref` + `resolve_node_ref` 的远程执行器，以及 `MockExecutor` 测试配方。
+- **[核心架构设计文档](https://github.com/12306hujunjie/Streamlet/blob/main/docs/%E6%A0%B8%E5%BF%83%E6%9E%B6%E6%9E%84%E8%AE%BE%E8%AE%A1%E6%96%87%E6%A1%A3.md)**：20 文件零环微内核分层、固定内核流水线、PEP 562 惰性门面与 8 线程并发冷导入死锁根因、4 条导入规则与 2 个友元私有符号白名单（供维护者与深度定制者查阅）。
 
 ## 本地开发与测试
 
@@ -467,4 +467,4 @@ uv run --frozen ruff check src/ tests/ && uv run --frozen mypy --strict src/ tes
 
 ## 许可证
 
-MIT — 详见 [LICENSE](LICENSE)。
+MIT — 详见 [LICENSE](https://github.com/12306hujunjie/Streamlet/blob/main/LICENSE)。

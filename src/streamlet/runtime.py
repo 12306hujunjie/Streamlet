@@ -483,11 +483,14 @@ class _Run(EvalSession):
             detail=dict(detail or {}),
             error=error,
         )
-        with anyio.move_on_after(
-            _CANCEL_EMIT_TIMEOUT if shield else None, shield=shield
-        ):
+        if not shield:
             for sink in self._rt.events:
                 await _safe_emit(sink, event)
+            return
+        with anyio.CancelScope(shield=True):
+            for sink in self._rt.events:
+                with anyio.move_on_after(_CANCEL_EMIT_TIMEOUT):
+                    await _safe_emit(sink, event)
 
 
 def _bind(middleware: Middleware, call_next: NextCall) -> NextCall:

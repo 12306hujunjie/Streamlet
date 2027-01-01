@@ -20,7 +20,6 @@ jobs:
     environment: release
     needs: test
     permissions:
-      actions: write
       contents: read
 
     steps:
@@ -32,51 +31,54 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.12"
 
-      - name: Install PDM
-        run: |
-          curl -sSL https://pdm-project.org/install-pdm.py | python3 -
-          echo "$HOME/.local/bin" >> $GITHUB_PATH
-
-      - name: Install dependencies
-        run: |
-          pdm install -G dev
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
 
       - name: Validate tag version
         run: |
           TAG_VERSION="${GITHUB_REF_NAME#v}"
-          PROJECT_VERSION="$(pdm run python - <<'PY'
+          uv run --frozen python - "$TAG_VERSION" <<'PY'
+          import sys
+          import tomllib
           from pathlib import Path
 
-          in_project = False
-          for line in Path("pyproject.toml").read_text(encoding="utf-8").splitlines():
-              stripped = line.strip()
-              if stripped == "[project]":
-                  in_project = True
-                  continue
-              if stripped.startswith("[") and stripped.endswith("]"):
-                  in_project = False
-              if in_project and stripped.startswith("version = "):
-                  print(stripped.split("=", 1)[1].strip().strip('"'))
-                  break
-          else:
-              raise SystemExit("project.version not found in pyproject.toml")
-          PY
-          )"
+          import streamlet
 
-          if [ "$TAG_VERSION" != "$PROJECT_VERSION" ]; then
-            echo "Tag version ${TAG_VERSION} does not match pyproject.toml version ${PROJECT_VERSION}."
-            exit 1
-          fi
+          tag_version = sys.argv[1]
+          data = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          project_version = data["project"]["version"]
+          package_version = streamlet.__version__
+
+          if tag_version != project_version:
+              raise SystemExit(
+                  f"Tag version {tag_version} does not match pyproject.toml version {project_version}."
+              )
+          if tag_version != package_version:
+              raise SystemExit(
+                  f"Tag version {tag_version} does not match streamlet.__version__ {package_version}."
+              )
+          PY
 
       - name: Build package
+        run: uv build
+
+      - name: Smoke-test built wheel
         run: |
-          pdm build
+          WHEEL=$(ls dist/*.whl)
+          uv run --no-project --isolated --with "$WHEEL" python -W error -c '
+          import streamlet
+          from streamlet import ErrorRecord, RunState, Runtime, current_context, each, loop, node, parallel, route
+          assert len(streamlet.__all__) == 17
+          assert Runtime().run(node(lambda x: x + 1, name="wheel_inc"), 41) == 42
+          print(streamlet.__version__)
+          '
 
       - name: Publish package to PyPI
-        run: |
-          pdm publish --username __token__ --password "${{ secrets.PYPI_API_TOKEN }}"
+        run: uv publish --token "${{ secrets.PYPI_API_TOKEN }}"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

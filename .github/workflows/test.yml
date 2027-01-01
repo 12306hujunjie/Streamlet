@@ -34,41 +34,210 @@ jobs:
       with:
         python-version: ${{ matrix.python-version }}
 
-    - name: Install PDM
-      run: |
-        python -m pip install --upgrade pip
-        pip install pdm
-
-    - name: Cache PDM dependencies
-      uses: actions/cache@v4
+    - name: Set up uv
+      uses: astral-sh/setup-uv@v5
       with:
-        path: |
-          ~/.cache/pdm
-          .venv
-        key: ${{ runner.os }}-pdm-${{ matrix.python-version }}-${{ hashFiles('pdm.lock') }}
-        restore-keys: |
-          ${{ runner.os }}-pdm-${{ matrix.python-version }}-
+        enable-cache: true
+        cache-dependency-glob: "uv.lock"
 
     - name: Check lockfile
-      run: pdm lock --check
+      run: uv lock --check
 
-    - name: Install dependencies
+    - name: Sync dependencies
+      run: uv sync --frozen --group dev
+
+    - name: Verify core isolated runtime and acyclic DAG
       run: |
-        pdm sync -G dev --clean
+        uv run --frozen --no-dev --isolated python -B -W error -c '
+        import re
+        from pathlib import Path
+        import streamlet
+        from pydantic import BaseModel
+        from streamlet import (
+            ErrorRecord,
+            FlowDefinitionError,
+            InputValidationError,
+            OutputValidationError,
+            RetryPolicy,
+            RoutingError,
+            RunState,
+            Runtime,
+            current_context,
+            each,
+            loop,
+            node,
+            parallel,
+            route,
+        )
+        from streamlet.events import RunTracker
+        from streamlet.plugins import CheckpointMiddleware
+
+        pyproject_text = Path("pyproject.toml").read_text(encoding="utf-8")
+        match = re.search(r"(?m)^version\s*=\s*\"([^\"]+)\"", pyproject_text)
+        assert match is not None, "Could not find version in pyproject.toml"
+        assert match.group(1) == streamlet.__version__, (
+            f"Version mismatch: pyproject.toml={match.group(1)!r} != "
+            f"streamlet.__version__={streamlet.__version__!r}"
+        )
+
+        assert len(streamlet.__all__) == 17
+        mods = (
+            "streamlet",
+            "streamlet.exceptions",
+            "streamlet._helpers",
+            "streamlet._concurrency",
+            "streamlet.spec",
+            "streamlet.storage",
+            "streamlet._validation",
+            "streamlet.context",
+            "streamlet.events",
+            "streamlet.nodes",
+            "streamlet.nodes.base",
+            "streamlet.nodes.node",
+            "streamlet.nodes.parallel",
+            "streamlet.nodes.each",
+            "streamlet.nodes.route",
+            "streamlet.nodes.loop",
+            "streamlet.executors",
+            "streamlet.plugins",
+            "streamlet.runtime",
+            "streamlet.flow",
+        )
+        assert len(mods) == 20
+        for mod in mods:
+            __import__(mod)
+
+        import streamlet.context as _context
+        import streamlet.events as _events
+        import streamlet.exceptions as _exceptions
+        import streamlet.executors as _executors
+        import streamlet.flow as _flow
+        import streamlet.nodes as _nodes
+        import streamlet.plugins as _plugins
+        import streamlet.runtime as _runtime
+        import streamlet.spec as _spec
+        import streamlet.storage as _storage
+
+        expected_counts = {
+            _exceptions: 9,
+            _spec: 3,
+            _storage: 2,
+            _context: 4,
+            _events: 6,
+            _nodes: 8,
+            _executors: 3,
+            _plugins: 3,
+            _runtime: 2,
+            _flow: 5,
+        }
+        unique_exports = set()
+        for mod_obj, count in expected_counts.items():
+            assert len(mod_obj.__all__) == count, mod_obj.__name__
+            unique_exports.update(mod_obj.__all__)
+        assert len(unique_exports) == 45
+
+        class Score(BaseModel):
+            value: int
+
+        attempts = 0
+        bias = 1
+
+        @node(
+            retry=RetryPolicy(
+                max_attempts=2,
+                delay=0.0,
+                retry_on=(OutputValidationError,),
+            )
+        )
+        def score_it(x: int) -> Score:
+            global attempts
+            attempts += 1
+            if attempts == 1:
+                return {"value": "bad"}
+            return {"value": x + bias}
+
+        @node
+        def extract(s: Score) -> int:
+            ctx = current_context()
+            assert isinstance(ctx.state, RunState)
+            ctx.state.set_sync("score", s.value)
+            return s.value
+
+        @node
+        def fmt_high(n: int) -> str:
+            return f"H:{n}"
+
+        @node
+        def fmt_low(n: int) -> str:
+            return f"L:{n}"
+
+        def recover_err(err: ErrorRecord) -> str:
+            return f"{err.type_name}:{err.attempts}"
+
+        routed = score_it.with_options(name="score") >> extract >> route(
+            {"high": fmt_high},
+            key=lambda n: "high" if n >= 5 else "low",
+            default=fmt_low,
+        )
+        store = _storage.MemoryStore()
+        tracker = RunTracker(store)
+        rt = Runtime(
+            concurrency=2,
+            store=store,
+            middlewares=[CheckpointMiddleware()],
+            events=[tracker],
+        ).override(concurrency=4)
+        assert rt.run_with(routed, args=("4",), run_id="smoke-1") == "H:5"
+        assert attempts == 2
+
+        import anyio
+
+        snap = anyio.run(tracker.get_run, "smoke-1")
+        assert snap is not None and snap.status == "succeeded"
+        assert "/s0/@score" in snap.nodes and "/s1/@extract" in snap.nodes
+        assert rt.run(each(node(lambda v: int(v) * 2, name="smoke_dbl2")), [2, 3]) == [4, 6]
+        assert rt.run(loop(node(lambda n: n + 1, name="smoke_inc"), max_steps=3), 1) == 4
+        assert rt.run(parallel(fmt_high, fmt_low), 7) == ("H:7", "L:7")
+
+        bad_in = extract.with_fallback(
+            lambda err: isinstance(err.exception, InputValidationError)
+        ).run("not-a-score")
+        assert bad_in is True
+        fail_node = node(
+            lambda: (_ for _ in ()).throw(ValueError("x")),
+            name="smoke_fail",
+            fallback=recover_err,
+        )
+        assert fail_node.run() == "builtins.ValueError:1"
+        try:
+            route({"only": node(lambda: "ok", name="smoke_ok")}).run("other")
+        except RoutingError:
+            pass
+        else:
+            raise AssertionError("route() must raise RoutingError")
+        try:
+            parallel()
+        except FlowDefinitionError:
+            pass
+        else:
+            raise AssertionError("parallel() must raise FlowDefinitionError")
+        '
 
     - name: Run quality gates
       run: |
-        pdm run ruff check src/ tests/
-        pdm run ruff format --check src/ tests/
-        pdm run mypy src/streamlet/ tests/typecheck/
-        pdm run bandit -r src/
+        uv run --frozen ruff check src/ tests/
+        uv run --frozen ruff format --check src/ tests/
+        uv run --frozen mypy --strict src/streamlet/ tests/typecheck/
+        uv run --frozen mypy --strict --python-version 3.10 src/streamlet/ tests/typecheck/
+        uv run --frozen bandit -r src/ -q
 
     - name: Run tests with pytest
       run: |
         mkdir -p reports
-        pdm run pytest tests/ \
+        uv run --frozen pytest tests/ \
           --verbose \
-          --cov=src/streamlet \
+          --cov=streamlet \
+          --cov-branch \
           --cov-report=xml \
           --cov-report=html \
           --cov-report=term-missing \
@@ -89,7 +258,9 @@ jobs:
 
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@v5
-      if: matrix.python-version == '3.10'
+      if: >-
+        matrix.python-version == '3.10'
+        && (github.event_name != 'pull_request' || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
       with:
         files: ./coverage.xml
         flags: unittests
@@ -112,6 +283,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: test
     if: always()
+    permissions: {}
 
     steps:
     - name: Check test results

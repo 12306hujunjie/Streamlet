@@ -1,360 +1,383 @@
-"""Static mypy --strict contracts for Streamlet's 15 + 21 public exports."""
+"""Strict mypy type-inference verification for Streamlet 3.0 public API (45 exports)."""
 
 from __future__ import annotations
 
-import inspect
-from collections.abc import Callable
-from typing import Annotated, Any
+from collections.abc import Mapping
+from typing import Any
 
 from typing_extensions import assert_type
 
-import streamlet
-import streamlet.plugins
 from streamlet import (
-    Depends,
-    Engine,
+    ErrorRecord,
     Flow,
-    MaxStepsError,
+    FlowDefinitionError,
+    InputValidationError,
     Node,
-    NodeTimeoutError,
-    NodeValidationError,
-    Result,
-    RetryExhaustedError,
+    OutputValidationError,
     RetryPolicy,
+    RoutingError,
+    RunState,
+    Runtime,
     StreamletError,
-    WiringError,
+    current_context,
+    each,
     loop,
     node,
-    safe,
+    parallel,
+    route,
+)
+from streamlet.context import FlowContext, NodeCall
+from streamlet.events import (
+    EventKind,
+    EventSink,
+    FlowEvent,
+    NodeState,
+    RunSnapshot,
+    RunTracker,
+)
+from streamlet.exceptions import (
+    LoopExhaustedError,
+    NodeTimeoutError,
+    RetryExhaustedError,
+)
+from streamlet.executors import (
+    LocalExecutor,
+    NodeExecutor,
+    run_node_callable,
+)
+from streamlet.nodes import (
+    Each,
+    Loop,
+    Parallel,
+    Route,
+    RouteKey,
+    Sequence,
 )
 from streamlet.plugins import (
-    ArtifactRef,
-    ArtifactStore,
-    FlowGraph,
-    GraphEdge,
-    GraphNode,
-    InMemoryStore,
-    LocalWorker,
-    LoggingPlugin,
-    NextTaskCall,
-    Observer,
-    RetryMiddleware,
-    StreamletPlugin,
-    TaskContext,
-    TaskEvent,
-    TaskMiddleware,
-    TaskSpec,
-    TaskStatus,
-    TimeoutMiddleware,
-    ValidationMiddleware,
-    Worker,
-    render_mermaid,
+    CheckpointMiddleware,
+    Middleware,
+    NextCall,
 )
-
-# Verify modules are referenced and exports exist
-assert_type(streamlet.__all__, list[str])
-assert_type(streamlet.plugins.__all__, list[str])
-
-
-def raw_sync(value: int, /) -> int:
-    return value + 1
+from streamlet.runtime import current_runtime
+from streamlet.spec import NodeSpec, resolve_node_ref
+from streamlet.storage import MemoryStore, StateStore
 
 
-# All 4 @node overloads: async subflow, async, sync subflow, sync
-@node
-def identity_str(s: str) -> str:
-    return s
+def _sync_fb_zero() -> int:
+    return 0
 
 
-@node
-def identity_float(f: float) -> float:
-    return f
+def _sync_fb_err(err: ErrorRecord) -> str:
+    return err.message
 
 
-@node
-async def async_subflow_node(x: int, /) -> Flow[str]:
-    return make_str(x=x) >> identity_str
+async def _async_fb_zero() -> None:
+    return None
+
+
+async def _async_fb_err(err: ErrorRecord) -> ErrorRecord:
+    return err
 
 
 @node
-async def async_node(x: int, /) -> str:
-    return str(x)
-
-
-@node
-def sync_subflow_node(x: int, /) -> Flow[float]:
-    return make_float(x=x) >> identity_float
-
-
-@node
-def sync_node(x: int, /) -> int:
+def inc(x: int) -> int:
     return x + 1
 
 
 @node
-def named_node(x: int) -> int:
-    return x + 1
-
-
-@node
-def make_str(x: int) -> str:
+async def to_str(x: int) -> str:
     return str(x)
 
 
 @node
-def make_float(x: int) -> float:
-    return float(x)
+def log_none(x: int) -> None:
+    del x
 
 
-@node
-def consume_pair(a: int, b: str) -> tuple[int, str]:
-    return (a, b)
+@node(fallback=_sync_fb_err)
+def inc_with_str_fb(x: int) -> int:
+    return x + 1
 
 
-@node()
-def factory_bare(x: int, /) -> int:
-    return x
+@node(fallback=_async_fb_err)
+async def async_with_err_fb(x: int) -> int:
+    return x + 1
 
 
-@node(name="cfg", tags=("cpu", "fp16"), retry=2, timeout=1.5)
-def factory_configured(x: int, /) -> int:
-    return x
+async def check_flow_inference() -> None:
+    assert_type(inc.run(1), int)
+    assert_type(await inc.arun(1), int)
+    assert_type(to_str.run(1), str)
+    assert_type(await to_str.arun(1), str)
+    assert_type(log_none.run(1), None)
+    n_fb_dec_str: Node[[int], int | str] = inc_with_str_fb
+    assert_type(n_fb_dec_str.run(1), int | str)
+    n_fb_dec_err: Node[[int], int | ErrorRecord] = async_with_err_fb
+    assert_type(await n_fb_dec_err.arun(1), int | ErrorRecord)
 
-
-@node(tags="gpu", retry=RetryPolicy(max_attempts=2))
-def factory_policy(x: int, /) -> int:
-    return x
-
-
-assert_type(async_subflow_node, Node[[int], str])
-assert_type(async_node, Node[[int], str])
-assert_type(sync_subflow_node, Node[[int], float])
-assert_type(sync_node, Node[[int], int])
-assert_type(factory_bare, Node[[int], int])
-assert_type(factory_configured, Node[[int], int])
-assert_type(factory_policy, Node[[int], int])
-assert_type(node(raw_sync), Node[[int], int])
-assert_type(node(raw_sync, name="direct", tags=["cpu"]), Node[[int], int])
-
-bare_decorator = node()
-configured_decorator = node(name="dec", tags={"cpu"})
-assert_type(bare_decorator(raw_sync), Node[[int], int])
-assert_type(configured_decorator(raw_sync), Node[[int], int])
-
-# TYPE_CHECKING kwarg-only __call__ binding on Node and Flow
-bound_node = named_node(x=1)
-assert_type(bound_node, Node[Any, int])
-assert_type(bound_node.run(), int)
-
-# Composable DSL & heterogeneous [a, b] >> c (Sequence[object])
-seq_flow = sync_node >> make_str
-assert_type(seq_flow, Flow[str])
-assert_type(seq_flow.graph, FlowGraph)
-assert_type(seq_flow.to_mermaid(), str)
-assert_type(seq_flow(x=3), Flow[str])
-assert_type(seq_flow >> make_float, Flow[float])
-assert_type(seq_flow >> seq_flow, Flow[str])
-
-# Negative checks: positional args rejected by TYPE_CHECKING kwarg-only __call__
-named_node(1)  # type: ignore[call-arg]
-seq_flow(1)  # type: ignore[call-arg]
-
-hetero_parallel = [sync_node, make_str] >> consume_pair
-assert_type(hetero_parallel, Flow[tuple[int, str]])
-
-mapped_flow = sync_node >> [make_str, ...]
-assert_type(mapped_flow, Flow[Any])
-
-routed_flow = sync_node >> {1: make_str, ...: make_float}
-assert_type(routed_flow, Flow[Any])
-
-fallback_flow = sync_node | factory_bare
-assert_type(fallback_flow, Flow[int])
-mixed_fallback_flow = sync_node | make_str
-assert_type(mixed_fallback_flow, Flow[int | str])
-seq_fallback_flow = sync_node | [make_str]
-assert_type(seq_fallback_flow, Flow[Any])
-
-repeated_flow = sync_node * 3
-assert_type(repeated_flow, Flow[int])
-
-r_repeated_flow = 3 * sync_node
-assert_type(r_repeated_flow, Flow[int])
-
-looped_flow = loop(sync_node, until=lambda v: v > 3, max_steps=5)
-assert_type(looped_flow, Flow[int])
-looped_flow_input = loop(seq_flow, max_steps=2)
-assert_type(looped_flow_input, Flow[str])
-looped_seq = loop([sync_node, make_str], max_steps=2)
-assert_type(looped_seq, Flow[Any])
-
-# safe() overloads
-safe_node = safe(sync_node)
-assert_type(safe_node, Flow[Result[int]])
-typed_flow: Flow[str] = seq_flow
-safe_flow = safe(typed_flow)
-assert_type(safe_flow, Flow[Result[str]])
-safe_seq = safe([sync_node, make_str])
-assert_type(safe_seq, Flow[Result[Any]])
-
-# Depends
-dep_marker = Depends(sync_node)
-assert_type(dep_marker, Depends)
-
-
-@node
-def uses_depends(val: Annotated[int, Depends(sync_node)]) -> int:
-    return val
-
-
-# Exceptions
-def check_exceptions() -> None:
-    base = StreamletError("base", node_name="n", context={"k": 1})
-    wiring = WiringError("wire")
-    val_err = NodeValidationError("val", phase="output", node_name="n")
-    timeout_err = NodeTimeoutError("timeout", timeout_seconds=1.0)
-    exhausted = RetryExhaustedError("retry", attempts=3, last_exception=ValueError())
-    max_err = MaxStepsError("steps", steps=5, max_steps=4)
-    assert_type(base, StreamletError)
-    assert_type(wiring, WiringError)
-    assert_type(val_err, NodeValidationError)
-    assert_type(timeout_err, NodeTimeoutError)
-    assert_type(exhausted, RetryExhaustedError)
-    assert_type(max_err, MaxStepsError)
-
-
-# Engine & SPI plugins
-class MyPlugin:
-    def init_engine(self, engine: Engine) -> None:
-        engine.extensions["flag"] = True
-        engine.add_worker(LocalWorker(tags={"gpu"}))
-        engine.set_store(InMemoryStore())
-        engine.add_middleware(ValidationMiddleware())
-        engine.add_middleware(TimeoutMiddleware())
-        engine.add_observer(LoggingPlugin())
-
-
-class CustomWorker:
-    @property
-    def tags(self) -> frozenset[str]:
-        return frozenset({"custom"})
-
-    async def execute(
-        self,
-        task: TaskSpec,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-        ctx: TaskContext,
-    ) -> Any:
-        del ctx
-        return task.fn(*args, **kwargs)
-
-
-class CustomStore:
-    async def put(
-        self,
-        value: Any,
-        *,
-        run_id: str,
-        key: str,
-        type_hint: Any = Any,
-    ) -> Any:
-        del run_id, key, type_hint
-        return value
-
-    async def get(self, ref_or_value: Any, *, type_hint: Any = Any) -> Any:
-        del type_hint
-        return ref_or_value
-
-
-class CustomMiddleware:
-    async def __call__(
-        self,
-        call_next: NextTaskCall,
-        task: TaskSpec,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-        ctx: TaskContext,
-    ) -> Any:
-        return await call_next(task, args, kwargs, ctx)
-
-
-class CustomObserver(Observer):
-    def on_task_event(self, event: TaskEvent) -> None:
-        del event
-
-
-def check_plugins_spi() -> None:
-    plugin: StreamletPlugin = MyPlugin()
-    worker: Worker = CustomWorker()
-    store: ArtifactStore = CustomStore()
-    mw: TaskMiddleware = CustomMiddleware()
-    obs: Observer = CustomObserver()
-    eng = Engine(
-        workers=[worker, LocalWorker(tags={"cpu"})],
-        default_worker=LocalWorker(),
-        store=store,
-        middlewares=[mw, ValidationMiddleware()],
-        observers=[obs, LoggingPlugin()],
-        plugins=[plugin],
-        use_defaults=False,
-        strict_tags=True,
-        max_steps=50,
+    n_opts: Node[[int], int] = inc.with_options(
+        name="inc_fast",
+        tags="cpu",
+        retry=2,
+        timeout=1.5,
+        validate=False,
+        metadata={"k": 1},
     )
-    eng.add_middleware(RetryMiddleware())
-    assert_type(eng.workers, tuple[Worker, ...])
-    assert_type(eng.default_worker, Worker)
-    assert_type(eng.store, ArtifactStore)
-    assert_type(eng.middlewares, tuple[TaskMiddleware, ...])
-    assert_type(eng.observers, tuple[Observer, ...])
-    assert_type(eng.plugins, tuple[StreamletPlugin, ...])
-    assert_type(eng.extensions, dict[str, Any])
-    assert_type(eng.strict_tags, bool)
-    assert_type(eng.max_steps, int)
+    assert_type(n_opts.run(1), int)
 
-    g_node = GraphNode(id="v1", name="a", kind="task")
-    g_edge = GraphEdge(source="v1", target="v2", kind="next")
-    f_graph = FlowGraph(
-        name="demo",
-        entry_id="v1",
-        output_ids=("v1",),
-        nodes=(g_node,),
-        edges=(g_edge,),
+    n_fb_zero: Node[[int], int] = inc.with_fallback(_sync_fb_zero)
+    assert_type(n_fb_zero.run(1), int)
+    n_fb_str: Node[[int], int | str] = inc.with_fallback(_sync_fb_err)
+    assert_type(n_fb_str.run(1), int | str)
+    n_fb_none: Node[[int], int | None] = inc.with_fallback(_async_fb_zero)
+    assert_type(n_fb_none.run(1), int | None)
+    n_fb_err: Node[[int], int | ErrorRecord] = inc.with_fallback(_async_fb_err)
+    assert_type(n_fb_err.run(1), int | ErrorRecord)
+    n_fb_lambda: Node[[int], int | str] = inc.with_fallback(lambda err: err.message)
+    assert_type(n_fb_lambda.run(1), int | str)
+    n_fb_clear: Node[[int], int] = inc.with_fallback(None)
+    assert_type(n_fb_clear.run(1), int)
+
+    def raw_sync(x: int) -> int:
+        return x + 1
+
+    async def raw_async(x: int) -> str:
+        return str(x)
+
+    n_call_sync: Node[[int], int] = node(raw_sync, name="s", validate=False)
+    assert_type(n_call_sync.spec.tags, frozenset[str])
+    assert_type(n_call_sync.spec.retry, RetryPolicy | None)
+    assert_type(n_call_sync.spec.timeout, float | None)
+    assert_type(n_call_sync.spec.validate, bool)
+    assert_type(n_call_sync.spec.ref, tuple[str, str] | None)
+    n_call_async: Node[[int], str] = node(raw_async, name="a")
+    n_call_fb: Node[[int], int | str] = node(raw_sync, fallback=_sync_fb_err)
+    n_call_afb: Node[[int], str | ErrorRecord] = node(raw_async, fallback=_async_fb_err)
+    assert_type(n_call_sync.run(1), int)
+    assert_type(n_call_async.run(1), str)
+    assert_type(n_call_fb.run(1), int | str)
+    assert_type(await n_call_afb.arun(1), str | ErrorRecord)
+
+    f_seq = inc >> to_str
+    assert_type(f_seq, Flow[str])
+    assert_type(f_seq.run(1), str)
+    assert_type(await f_seq.arun(1), str)
+
+    store = MemoryStore()
+    tracker = RunTracker(store)
+    rt = Runtime(validate=True, store=store, events=[tracker])
+    assert_type(rt.store, StateStore)
+    assert_type(rt.run(inc, 1), int)
+    assert_type(await rt.arun(inc, 1), int)
+    assert_type(rt.run(f_seq, 1), str)
+    assert_type(await rt.arun(f_seq, 1), str)
+    shared = RunState(store, "r1")
+    assert_type(rt.run_with(f_seq, args=(1,), state=shared), str)
+    assert_type(await rt.arun_with(inc, args=(1,), state=shared), int)
+    assert_type(rt.run(log_none, 1), None)
+    assert_type(rt.override(validate=False, events=()), Runtime)
+    assert_type(current_runtime(), Runtime)
+
+    _seq: Sequence[int] = Sequence((inc,))
+    _par: Parallel[tuple[int]] = Parallel((inc,))
+    _each: Each[list[int]] = Each(inc)
+    _route: Route[int] = Route((("a", inc),))
+    _loop: Loop[int] = Loop(inc, max_steps=2)
+    _rk: RouteKey = "a"
+    _spec: NodeSpec = inc.spec
+    del _seq, _par, _each, _route, _loop, _rk, _spec
+
+
+async def check_combinator_and_state_inference() -> None:
+    f_loop = loop(
+        inc, until=lambda v: v.bit_length() > 3, max_steps=3, on_exhausted="raise"
     )
-    assert_type(render_mermaid(f_graph), str)
+    assert_type(f_loop, Flow[int])
 
-    ref = ArtifactRef(uri="mem://1", metadata={"k": "v"})
-    assert_type(ref.uri, str)
-    spec = TaskSpec(
-        id="t1",
-        name="fn",
-        fn=raw_sync,
-        kind="sync",
-        signature=inspect.signature(raw_sync),
+    f_par1 = parallel(inc)
+    assert_type(f_par1, Flow[tuple[int]])
+    f_par2 = parallel(inc, to_str)
+    assert_type(f_par2, Flow[tuple[int, str]])
+    f_par3 = parallel(inc, to_str, log_none)
+    assert_type(f_par3, Flow[tuple[int, str, None]])
+    f_par4 = parallel(inc, to_str, log_none, inc)
+    assert_type(f_par4, Flow[tuple[int, str, None, int]])
+    f_par5 = parallel(inc, to_str, log_none, inc, to_str)
+    assert_type(f_par5, Flow[tuple[int, str, None, int, str]])
+    f_par6 = parallel(inc, to_str, log_none, inc, to_str, inc)
+    assert_type(f_par6, Flow[tuple[int, str, None, int, str, int]])
+    f_par7 = parallel(inc, to_str, log_none, inc, to_str, inc, to_str)
+    assert_type(f_par7, Flow[tuple[Any, ...]])
+    assert_type(f_par2.run(1), tuple[int, str])
+
+    f_each = each(inc, concurrency=2)
+    assert_type(f_each, Flow[list[int]])
+    assert_type(f_each.run([1, 2]), list[int])
+    assert_type(await f_each.arun([1, 2]), list[int])
+    f_each_fb = each(inc.with_fallback(_async_fb_zero))
+    assert_type(f_each_fb, Flow[list[int | None]])
+
+    f_route = route({"a": inc, "b": inc}, key=lambda x: str(x), default=inc)
+    assert_type(f_route, Flow[int])
+    assert_type(f_route.run("a"), int)
+    f_route_no_def = route({"a": inc, "b": inc})
+    assert_type(f_route_no_def, Flow[int])
+    f_route_hetero = route({"a": inc}, default=to_str)
+    assert_type(f_route_hetero, Flow[int | str])
+    maybe_default: Flow[str] | None = to_str
+    f_route_opt_def = route({"a": inc}, default=maybe_default)
+    assert_type(f_route_opt_def, Flow[int | str])
+    mixed_branches: dict[str, Flow[int | str]] = {"a": inc, "b": to_str}
+    f_route_union = route(mixed_branches)
+    assert_type(f_route_union, Flow[int | str])
+
+    @node
+    def kw_node(a: int, *, flag: bool = False) -> str:
+        return f"{a}:{flag}"
+
+    assert_type(kw_node.run(1, flag=True), str)
+    assert_type(await kw_node.arun(1, flag=True), str)
+
+    err_rec = ErrorRecord.from_exception(ValueError("x"))
+    assert_type(err_rec, ErrorRecord)
+    assert_type(err_rec.to_dict(), dict[str, Any])
+    assert_type(err_rec.attempts, int)
+    assert_type(err_rec.exception, BaseException | None)
+
+    ctx = current_context()
+    assert_type(ctx, FlowContext)
+    assert_type(ctx.flow_name, str)
+    assert_type(ctx.node_name, str)
+    assert_type(ctx.node_path, str)
+    assert_type(ctx.attempt, int)
+    assert_type(ctx.args, tuple[Any, ...])
+    assert_type(ctx.kwargs, Mapping[str, Any])
+    assert_type(ctx.remaining_timeout(), float | None)
+    assert_type(ctx.is_cancelled(), bool)
+    assert_type(ctx.last_error, ErrorRecord | None)
+
+    timeout_err = NodeTimeoutError("t", timeout=1.0)
+    assert_type(timeout_err.timeout, float | None)
+    loop_err = LoopExhaustedError("exhausted", max_steps=5, last_value=10)
+    assert_type(loop_err.max_steps, int)
+    _ = resolve_node_ref
+    _ = run_node_callable
+
+    state = ctx.state
+    assert_type(state, RunState)
+    assert_type(state.store, StateStore)
+    assert_type(state.run_id, str)
+    assert_type(await state.get("k", 0), Any)
+    assert_type(await state.set("k", 1), None)
+    assert_type(await state.delete("k"), None)
+    assert_type(await state.keys(), list[str])
+    assert_type(await state.clear(), None)
+    assert_type(state.get_sync("k", 0), Any)
+    assert_type(state.set_sync("k", 1), None)
+    assert_type(state.delete_sync("k"), None)
+    assert_type(state.keys_sync(), list[str])
+    assert_type(state.clear_sync(), None)
+
+    _ = RetryPolicy(
+        delay=0.1,
+        max_delay=5.0,
+        max_total=10.0,
+        retry_if=lambda exc: isinstance(exc, ValueError),
     )
-    event = TaskEvent(
-        run_id="r1",
-        task_id="t1",
-        node_name="fn",
-        status=TaskStatus.COMPLETED,
+    _ = InputValidationError("i")
+    _ = OutputValidationError("o")
+    _ = RoutingError("r")
+    err_base = StreamletError("x")
+    assert_type(err_base.node_path, str | None)
+    err_retry = RetryExhaustedError("r")
+    assert_type(err_retry.attempt_errors, tuple[str, ...])
+    assert_type(err_retry.node_path, str | None)
+    _ = FlowDefinitionError("w")
+
+
+class _MyMiddleware:
+    async def __call__(self, call: NodeCall, call_next: NextCall) -> Any:
+        assert_type(call.node_path, str)
+        assert_type(call.attempt, int)
+        assert_type(call.last_error, ErrorRecord | None)
+        assert_type(call.state, RunState)
+        assert_type(call.metadata, Mapping[str, Any])
+        return await call_next(call)
+
+
+class _ZeroInheritStore:
+    def __init__(self) -> None:
+        self._data: dict[str, dict[str, Any]] = {}
+
+    async def get(self, namespace: str, key: str) -> tuple[bool, Any]:
+        bucket = self._data.get(namespace)
+        if bucket is None or key not in bucket:
+            return (False, None)
+        return (True, bucket[key])
+
+    async def set(self, namespace: str, key: str, value: Any) -> None:
+        self._data.setdefault(namespace, {})[key] = value
+
+    async def delete(self, namespace: str, key: str) -> None:
+        bucket = self._data.get(namespace)
+        if bucket is not None:
+            bucket.pop(key, None)
+
+    async def list_items(self, namespace: str) -> Mapping[str, Any]:
+        return dict(self._data.get(namespace, {}))
+
+    async def clear_namespace(self, namespace: str) -> None:
+        self._data.pop(namespace, None)
+
+
+class _ZeroInheritSink:
+    async def emit(self, event: FlowEvent) -> None:
+        assert_type(event.kind, EventKind)
+
+
+async def check_storage_events_and_plugins() -> None:
+    mem_store: StateStore = MemoryStore(max_namespaces=128)
+    custom_store: StateStore = _ZeroInheritStore()
+    assert isinstance(mem_store, StateStore)
+    assert isinstance(custom_store, StateStore)
+
+    tracker = RunTracker(custom_store, record_output=True)
+    sink_tracker: EventSink = tracker
+    sink_custom: EventSink = _ZeroInheritSink()
+    snap = await tracker.get_run("r1")
+    assert_type(snap, RunSnapshot | None)
+    sample_state = NodeState(node_path="/@inc", node_name="inc", status="succeeded")
+    sample_snap = RunSnapshot(
+        run_id="r1", flow_name="f", status="succeeded", nodes={"/@inc": sample_state}
     )
-    ctx = TaskContext(run_id="r1", task_id="t1", store=InMemoryStore())
-    assert_type(spec, TaskSpec)
-    assert_type(event, TaskEvent)
-    assert_type(ctx, TaskContext)
+    assert_type(sample_snap.nodes, Mapping[str, NodeState])
+    await tracker.clear_run("r1")
 
-    nxt: NextTaskCall | None = None
-    assert nxt is None
+    checkpoint = CheckpointMiddleware(custom_store, key_fn=lambda c: c.node_path)
+    mw_checkpoint: Middleware = checkpoint
+    mw_custom: Middleware = _MyMiddleware()
+    exec_: NodeExecutor = LocalExecutor(tags="cpu")
 
-    fn_check: Callable[[FlowGraph], str] = render_mermaid
-    assert_type(fn_check(f_graph), str)
+    sample_call = NodeCall(
+        "r1", "f", "/@inc", inc.spec, RunState(custom_store, "r1"), args=(1,)
+    )
+    assert_type(await run_node_callable(sample_call), Any)
+    rt = Runtime(
+        store=custom_store,
+        executors=[exec_],
+        middlewares=[mw_checkpoint, mw_custom],
+        events=[sink_tracker, sink_custom],
+    )
+    assert_type(rt.override(validate=False), Runtime)
 
 
-async def check_async_api(flow: Flow[str], target_node: Node[[int], int]) -> str:
-    res = await flow.arun("x")
-    assert_type(res, str)
-    n_res = await target_node.arun(1)
-    assert_type(n_res, int)
-    e_res = await Engine().arun(flow, "x")
-    assert_type(e_res, Any)
-    return res
+def check_negative_type_guards() -> None:
+    parallel()  # type: ignore[call-overload]
+    loop(inc, until=lambda v: v.upper())  # type: ignore[attr-defined]
+    loop(inc, on_exhausted="ignore")  # type: ignore[arg-type]
+    RetryPolicy(delay_seconds=0.1)  # type: ignore[call-arg]
+    RetryPolicy(max_duration=1.0)  # type: ignore[call-arg]
+    inc.run("bad")  # type: ignore[arg-type]
+    node(id="legacy")  # type: ignore[call-overload]
+    node(discard_output=True)  # type: ignore[call-overload]
+    RunTracker()  # type: ignore[call-arg]

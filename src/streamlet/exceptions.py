@@ -1,267 +1,178 @@
-"""Exception hierarchy for Streamlet v2."""
+"""Streamlet exception hierarchy and the JSON-friendly ErrorRecord snapshot."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any, Literal
+from dataclasses import field
+from typing import Annotated, Any, Final, cast
 
-__all__ = [
-    "MaxStepsError",
-    "NodeTimeoutError",
-    "NodeValidationError",
-    "RetryExhaustedError",
-    "StreamletError",
-    "WiringError",
-]
-
-
-def _reconstruct_streamlet_error(
-    cls: type[StreamletError],
-    message: str,
-    node_name: str | None,
-    context: dict[str, Any],
-) -> StreamletError:
-    return cls(message, node_name=node_name, context=context)
-
-
-def _reconstruct_validation_error(
-    cls: type[NodeValidationError],
-    message: str,
-    phase: Literal["input", "output"],
-    validation_error: Any,
-    node_name: str | None,
-    context: dict[str, Any],
-) -> NodeValidationError:
-    return cls(
-        message,
-        phase=phase,
-        validation_error=validation_error,
-        node_name=node_name,
-        context=context,
-    )
-
-
-def _reconstruct_timeout_error(
-    cls: type[NodeTimeoutError],
-    message: str,
-    node_name: str | None,
-    timeout_seconds: float | None,
-    context: dict[str, Any],
-) -> NodeTimeoutError:
-    return cls(
-        message,
-        node_name=node_name,
-        timeout_seconds=timeout_seconds,
-        context=context,
-    )
-
-
-def _reconstruct_retry_exhausted_error(
-    cls: type[RetryExhaustedError],
-    message: str,
-    node_name: str | None,
-    attempts: int | None,
-    last_exception: Exception | None,
-    context: dict[str, Any],
-) -> RetryExhaustedError:
-    return cls(
-        message,
-        node_name=node_name,
-        attempts=attempts,
-        last_exception=last_exception,
-        context=context,
-    )
-
-
-def _reconstruct_max_steps_error(
-    cls: type[MaxStepsError],
-    message: str,
-    node_name: str | None,
-    steps: int | None,
-    max_steps: int | None,
-    context: dict[str, Any],
-) -> MaxStepsError:
-    return cls(
-        message,
-        node_name=node_name,
-        steps=steps,
-        max_steps=max_steps,
-        context=context,
-    )
+from pydantic import ConfigDict, Field, TypeAdapter
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 
 class StreamletError(Exception):
-    """Base exception for all Streamlet framework errors.
-
-    Attributes:
-        retryable: Whether retries should attempt recovery by default.
-        node_name: Optional logical name of the node associated with the error.
-        context: Shallow copy of structured diagnostic metadata.
-    """
+    """Base exception for all Streamlet framework errors."""
 
     retryable: bool = False
 
     def __init__(
         self,
         message: str,
-        node_name: str | None = None,
         *,
-        context: Mapping[str, Any] | None = None,
+        node_name: str | None = None,
+        node_path: str | None = None,
+        retryable: bool | None = None,
     ) -> None:
         self.node_name = node_name
-        self.context: dict[str, Any] = dict(context) if context else {}
+        self.node_path = node_path
+        if retryable is not None:
+            self.retryable = retryable
         super().__init__(message)
 
-    def _message(self) -> str:
-        return str(self.args[0]) if self.args else ""
 
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (
-            _reconstruct_streamlet_error,
-            (type(self), self._message(), self.node_name, self.context),
-        )
+class FlowDefinitionError(StreamletError):
+    """Workflow definition, wiring, or configuration error (never retried)."""
 
 
-class WiringError(StreamletError):
-    """Build-time or routing-time dataflow wiring error."""
+class InputValidationError(StreamletError):
+    """Node input validation failure (never retried)."""
 
 
-class NodeValidationError(StreamletError):
-    """Pydantic input or output validation failure on a node boundary.
+class OutputValidationError(StreamletError):
+    """Node output validation failure (retried only when listed in ``retry_on``)."""
 
-    Attributes:
-        phase: Validation boundary that failed (``"input"`` or ``"output"``).
-        validation_error: Original validation error instance, when available.
-    """
 
-    def __init__(
-        self,
-        message: str,
-        *,
-        phase: Literal["input", "output"] = "input",
-        validation_error: Any = None,
-        node_name: str | None = None,
-        context: Mapping[str, Any] | None = None,
-    ) -> None:
-        if phase not in ("input", "output"):
-            raise ValueError(f"phase must be 'input' or 'output', got {phase!r}")
-        self.phase: Literal["input", "output"] = phase
-        self.validation_error = validation_error
-        super().__init__(message, node_name=node_name, context=context)
-
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (
-            _reconstruct_validation_error,
-            (
-                type(self),
-                self._message(),
-                self.phase,
-                self.validation_error,
-                self.node_name,
-                self.context,
-            ),
-        )
+class RoutingError(StreamletError):
+    """A route key matched no branch and no default branch was defined."""
 
 
 class NodeTimeoutError(StreamletError, TimeoutError):
-    """Node execution exceeded its configured timeout budget.
+    """A single node attempt exceeded ``@node(timeout=...)`` (retryable)."""
 
-    Subclasses both :class:`StreamletError` and built-in :class:`TimeoutError`
-    so callers may catch either base type.
-
-    Attributes:
-        timeout_seconds: Configured timeout budget in seconds, if known.
-    """
+    retryable: bool = True
 
     def __init__(
         self,
         message: str,
-        node_name: str | None = None,
-        timeout_seconds: float | None = None,
         *,
-        context: Mapping[str, Any] | None = None,
+        timeout: float | None = None,
+        node_name: str | None = None,
+        node_path: str | None = None,
     ) -> None:
-        self.timeout_seconds = timeout_seconds
-        super().__init__(message, node_name=node_name, context=context)
-
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (
-            _reconstruct_timeout_error,
-            (
-                type(self),
-                self._message(),
-                self.node_name,
-                self.timeout_seconds,
-                self.context,
-            ),
-        )
+        self.timeout = timeout
+        super().__init__(message, node_name=node_name, node_path=node_path)
 
 
 class RetryExhaustedError(StreamletError):
-    """Node still failed after exhausting all configured retry attempts.
-
-    Attributes:
-        attempts: Total number of attempts performed.
-        last_exception: Final exception raised on the last attempt, if any.
-    """
+    """A node failed after exhausting ``max_attempts`` or ``max_total``."""
 
     def __init__(
         self,
         message: str,
-        node_name: str | None = None,
-        attempts: int | None = None,
-        last_exception: Exception | None = None,
         *,
-        context: Mapping[str, Any] | None = None,
+        attempts: int = 1,
+        last_exception: Exception | None = None,
+        attempt_errors: tuple[str, ...] = (),
+        node_name: str | None = None,
+        node_path: str | None = None,
     ) -> None:
         self.attempts = attempts
         self.last_exception = last_exception
-        super().__init__(message, node_name=node_name, context=context)
-
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (
-            _reconstruct_retry_exhausted_error,
-            (
-                type(self),
-                self._message(),
-                self.node_name,
-                self.attempts,
-                self.last_exception,
-                self.context,
-            ),
-        )
+        self.attempt_errors = attempt_errors
+        super().__init__(message, node_name=node_name, node_path=node_path)
 
 
-class MaxStepsError(StreamletError):
-    """Loop or dynamic subflow execution exceeded its configured step limit.
-
-    Attributes:
-        steps: Step count observed when the limit was exceeded.
-        max_steps: Configured maximum allowed steps.
-    """
+class LoopExhaustedError(StreamletError):
+    """``loop(on_exhausted="raise")`` reached ``max_steps`` without ``until``."""
 
     def __init__(
         self,
         message: str,
-        node_name: str | None = None,
-        steps: int | None = None,
-        max_steps: int | None = None,
         *,
-        context: Mapping[str, Any] | None = None,
+        max_steps: int = 0,
+        last_value: Any = None,
+        node_path: str | None = None,
     ) -> None:
-        self.steps = steps
         self.max_steps = max_steps
-        super().__init__(message, node_name=node_name, context=context)
+        self.last_value = last_value
+        super().__init__(message, node_path=node_path)
 
-    def __reduce__(self) -> tuple[Any, ...]:
-        return (
-            _reconstruct_max_steps_error,
-            (
-                type(self),
-                self._message(),
-                self.node_name,
-                self.steps,
-                self.max_steps,
-                self.context,
-            ),
+
+@pydantic_dataclass(
+    frozen=True, slots=True, config=ConfigDict(arbitrary_types_allowed=True)
+)
+class ErrorRecord:
+    """Immutable error snapshot passed to fallbacks, ``ctx.last_error`` and events.
+
+    ``exception`` keeps the live exception in-process and is excluded from
+    ``to_dict()`` / ``TypeAdapter(...).dump_python(mode="json")``.
+    """
+
+    type_name: str
+    message: str
+    node_name: str | None = None
+    node_path: str | None = None
+    attempts: int = 1
+    exception: Annotated[BaseException | None, Field(exclude=True)] = field(
+        default=None, repr=False, compare=False
+    )
+
+    @classmethod
+    def from_exception(
+        cls,
+        exc: BaseException,
+        *,
+        attempts: int | None = None,
+        node_name: str | None = None,
+        node_path: str | None = None,
+    ) -> ErrorRecord:
+        """Capture ``exc`` (valid string node attribution on the exception wins)."""
+        exc_type = type(exc)
+        raw_attempts: object = (
+            exc.attempts
+            if attempts is None and isinstance(exc, RetryExhaustedError)
+            else attempts
         )
+        resolved_attempts = (
+            raw_attempts
+            if isinstance(raw_attempts, int) and not isinstance(raw_attempts, bool)
+            else 1
+        )
+        return cls(
+            type_name=f"{exc_type.__module__}.{exc_type.__qualname__}",
+            message=_safe_str(exc),
+            node_name=_opt_str(getattr(exc, "node_name", None)) or _opt_str(node_name),
+            node_path=_opt_str(getattr(exc, "node_path", None)) or _opt_str(node_path),
+            attempts=resolved_attempts,
+            exception=exc,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-compatible dict (``exception`` is never serialized)."""
+        return cast(dict[str, Any], _ERROR_ADAPTER.dump_python(self, mode="json"))
+
+
+_ERROR_ADAPTER: Final = TypeAdapter(ErrorRecord)
+
+
+def _opt_str(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _safe_str(obj: object) -> str:
+    try:
+        return str(obj)
+    except Exception as exc:
+        return f"<{type(obj).__name__}: __str__ raised {type(exc).__name__}>"
+
+
+__all__ = [
+    "ErrorRecord",
+    "FlowDefinitionError",
+    "InputValidationError",
+    "LoopExhaustedError",
+    "NodeTimeoutError",
+    "OutputValidationError",
+    "RetryExhaustedError",
+    "RoutingError",
+    "StreamletError",
+]
